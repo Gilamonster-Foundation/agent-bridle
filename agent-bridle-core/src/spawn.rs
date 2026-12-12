@@ -162,12 +162,52 @@ impl SandboxedWorkerChild {
         .map_err(ToolError::denied)?;
         control.send(payload, self.child.id(), timeout)
     }
+
+    /// Authenticate the worker, send one authority-bearing request, and then
+    /// delegate one separate Unix stream endpoint on the same take-once channel,
+    /// before the worker's ACK. The payload must tell the worker to expect it.
+    /// The control channel is still closed after that ACK: the worker never
+    /// sends requests on it. The captured caveats and strength floor are unchanged.
+    ///
+    /// `Ok` means the worker acknowledged the frame, not that it took the
+    /// endpoint. On `Err` the worker may still hold a working endpoint (for
+    /// example after an invalid or late ACK), so the caller must close or
+    /// disable the endpoint's peer.
+    ///
+    /// Staged: every worker spawn records its control channel as audited stdio
+    /// (ADR 0015 E7), on the premise that no descriptor crosses it. This stays
+    /// crate-private until broker activation can update that posture and the
+    /// ADR together.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "attach awaits broker activation and an ADR 0015 amendment"
+        )
+    )]
+    pub(crate) fn send_payload_with_control_channel<T: Serialize>(
+        &mut self,
+        payload: &T,
+        channel: std::os::unix::net::UnixStream,
+        timeout: Duration,
+    ) -> ToolResult<()> {
+        self.authenticate(timeout)?;
+        let mut control = std::mem::replace(
+            &mut self.control,
+            Err("trusted worker request was already sent"),
+        )
+        .map_err(ToolError::denied)?;
+        control.send_with_channel(payload, self.child.id(), timeout, Some(&channel))
+    }
 }
 
 /// The supervisor-owned end of a trusted worker's private control channel.
 ///
 /// The stream and authority are intentionally private. Callers can only send a
-/// non-authority payload through [`SandboxedWorkerChild::send_payload`].
+/// non-authority payload through [`SandboxedWorkerChild::send_payload`]. No
+/// endpoint crosses this channel until broker activation amends ADR 0015 E7:
+/// the attach, `send_payload_with_control_channel`, is crate-private and staged.
 #[derive(Debug)]
 struct TrustedWorkerControl {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -235,6 +275,17 @@ impl TrustedWorkerControl {
         child_pid: u32,
         timeout: Duration,
     ) -> ToolResult<()> {
+        self.send_with_channel(payload, child_pid, timeout, None)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn send_with_channel<T: Serialize>(
+        &mut self,
+        payload: &T,
+        child_pid: u32,
+        timeout: Duration,
+        channel: Option<&std::os::unix::net::UnixStream>,
+    ) -> ToolResult<()> {
         self.stream
             .set_read_timeout(Some(timeout))
             .map_err(ToolError::from)?;
@@ -269,6 +320,9 @@ impl TrustedWorkerControl {
         self.stream.write_all(&header).map_err(ToolError::from)?;
         self.stream.write_all(&body).map_err(ToolError::from)?;
         self.stream.flush().map_err(ToolError::from)?;
+        if let Some(channel) = channel {
+            crate::send_control_endpoint(&self.stream, channel)?;
+        }
         let mut ack = [0_u8; TRUSTED_WORKER_ACK.len()];
         self.stream.read_exact(&mut ack).map_err(ToolError::from)?;
         if ack != TRUSTED_WORKER_ACK {
@@ -434,6 +488,12 @@ pub struct TrustedWorkerRequest<P> {
 }
 
 impl<P> TrustedWorkerRequest<P> {
+    /// Borrow the authenticated tool payload without changing its authority envelope.
+    #[must_use]
+    pub fn payload(&self) -> &P {
+        &self.payload
+    }
+
     /// Consume the envelope into its nonce, core-authenticated authority, and
     /// payload.
     #[must_use]
@@ -571,7 +631,9 @@ pub enum ConfinedStdio {
     /// happens to drop its own end; no ordering between the two is assumed or
     /// required. It cannot be an ongoing XPC-style network deputy because the
     /// protocol riding it has no worker→host request at all, let alone one
-    /// that performs I/O. Constructible only by
+    /// that performs I/O. No endpoint crosses it either: the staged attach,
+    /// `SandboxedWorkerChild::send_payload_with_control_channel`, stays
+    /// crate-private until broker activation amends E7. Constructible only by
     /// [`SandboxedWorker::spawn_supported`] via [`WorkerControlHandle::new`]
     /// (private to this module, round-2 review item 3 — narrower than merely
     /// crate-private), so no other caller, in this crate or outside it, can
@@ -2514,34 +2576,117 @@ mod tests {
         );
     }
 
-    /// Once authentication fails, a later call and `send_payload` say so,
-    /// rather than reporting the request as already sent.
+    /// Once authentication fails, a later call, `send_payload` and
+    /// `send_payload_with_control_channel` say so, rather than reporting the
+    /// request as already sent, whether `authenticate` or the endpoint call
+    /// met the failure first.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_failed_worker_authentication_is_reported_by_later_calls() {
-        let (host, worker) = std::os::unix::net::UnixStream::pair().expect("private socketpair");
-        // Half a hello, then end of stream.
-        (&worker).write_all(&TRUSTED_WORKER_HELLO_MAGIC).unwrap();
-        worker.shutdown(std::net::Shutdown::Write).unwrap();
+        let timeout = Duration::from_secs(5);
+        let endpoint = || std::os::unix::net::UnixStream::pair().unwrap().0;
+        for endpoint_first in [false, true] {
+            let (host, worker) =
+                std::os::unix::net::UnixStream::pair().expect("private socketpair");
+            // Half a hello, then end of stream.
+            (&worker).write_all(&TRUSTED_WORKER_HELLO_MAGIC).unwrap();
+            worker.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut spawned = SandboxedWorkerChild {
+                child: Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap(),
+                sandbox_kind: SandboxKind::None,
+                mechanism: ConfinementMechanism::new(
+                    SandboxKind::None,
+                    crate::ChildNetworkPolicy::LandlockOnly,
+                ),
+                control: Ok(hello_control(host)),
+            };
+            if endpoint_first {
+                assert!(spawned
+                    .send_payload_with_control_channel(&(), endpoint(), timeout)
+                    .is_err());
+            } else {
+                assert!(spawned.authenticate(timeout).is_err());
+            }
+            let later = [
+                spawned.authenticate(timeout).unwrap_err(),
+                spawned.send_payload(&(), timeout).unwrap_err(),
+                spawned
+                    .send_payload_with_control_channel(&(), endpoint(), timeout)
+                    .unwrap_err(),
+            ];
+            for error in later {
+                assert_eq!(
+                    error.to_string(),
+                    "denied: trusted worker failed authentication",
+                    "endpoint first: {endpoint_first}"
+                );
+            }
+            spawned.child.wait().unwrap();
+        }
+    }
+
+    /// `send_payload_with_control_channel` sends the request and then one
+    /// endpoint on the control channel, before it reads the ACK. The worker
+    /// takes the endpoint before it acknowledges, the endpoint connects it to
+    /// the supervisor, and the supervisor keeps no copy of it. The control
+    /// stays take-once.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_delegated_endpoint_reaches_the_worker_before_its_ack() {
+        let timeout = Duration::from_secs(5);
+        let (host, mut worker) =
+            std::os::unix::net::UnixStream::pair().expect("private socketpair");
+        worker.set_read_timeout(Some(timeout)).unwrap();
+        let fake_worker = std::thread::spawn(move || {
+            let mut header = [0; TRUSTED_WORKER_FRAME_HEADER_LEN];
+            worker.read_exact(&mut header).unwrap();
+            let (len, _, _) = decode_trusted_worker_frame_header(&header).unwrap();
+            let mut body = vec![0; len];
+            worker.read_exact(&mut body).unwrap();
+            let request = decode_trusted_worker_request::<String>(&body).unwrap();
+            assert_eq!(request.payload(), "endpoint wanted");
+            let endpoint = crate::receive_control_endpoint(&worker).unwrap();
+            worker.write_all(&TRUSTED_WORKER_ACK).unwrap();
+            endpoint
+        });
+        let child = Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap();
+        let mut control = hello_control(host);
+        // Inject the verified hello; the `worker_hello_*` tests cover it.
+        control.hello = Some((child.id(), [0x5a; 32]));
         let mut spawned = SandboxedWorkerChild {
-            child: Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap(),
+            child,
             sandbox_kind: SandboxKind::None,
             mechanism: ConfinementMechanism::new(
                 SandboxKind::None,
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
-            control: Ok(hello_control(host)),
+            control: Ok(control),
         };
-        let timeout = Duration::from_secs(5);
-        assert!(spawned.authenticate(timeout).is_err());
+        let (endpoint, mut supervisor) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Before its peer closes: macOS refuses SO_RCVTIMEO on a socket whose
+        // peer is gone (EINVAL).
+        supervisor.set_read_timeout(Some(timeout)).unwrap();
+        spawned
+            .send_payload_with_control_channel(&"endpoint wanted", endpoint, timeout)
+            .unwrap();
+        let mut delegated = fake_worker.join().unwrap();
+        delegated.write_all(b"via endpoint").unwrap();
+        drop(delegated);
+        // End of stream only once every copy of the endpoint is closed.
+        let mut bytes = Vec::new();
+        supervisor.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"via endpoint");
+        let (again, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let later = [
-            spawned.authenticate(timeout).unwrap_err(),
-            spawned.send_payload(&(), timeout).unwrap_err(),
+            spawned
+                .send_payload_with_control_channel(&"again", again, timeout)
+                .unwrap_err(),
+            spawned.send_payload(&"again", timeout).unwrap_err(),
         ];
         for error in later {
             assert_eq!(
                 error.to_string(),
-                "denied: trusted worker failed authentication"
+                "denied: trusted worker request was already sent"
             );
         }
         spawned.child.wait().unwrap();

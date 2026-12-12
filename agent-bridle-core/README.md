@@ -19,13 +19,18 @@ closure: no worker image read grant is added. AppContainer and Noop declare
 no worker closure. These backends retain their platform launch routes without
 Linux's descriptor-execution path or its image-binding guarantee.
 
-On Linux and macOS, the private `delegated_control` module stages bounded
-transport of exactly one connected Unix stream. It is compiled and tested but
-has no runtime caller or public export. It neither authenticates peers nor grants
-authority. The receiver owns accepted descriptors and closes rejected descriptors,
-including complete ancillary batches on macOS. Worker bootstrap is unchanged;
-attaching an endpoint is deferred until broker activation can update the stdin
-posture and ADR 0015 together.
+On Linux and macOS, `send_control_endpoint` and `receive_control_endpoint`
+transport exactly one connected Unix stream; `send_descriptor` sends one
+descriptor the same way. They neither authenticate peers nor decide what is
+sent, but a delivered endpoint is authority: its receiver can use whatever the
+endpoint's peer serves. The receiver owns accepted descriptors and closes
+rejected descriptors, including complete ancillary batches on macOS.
+Attaching an endpoint to a worker's take-once bootstrap, before its ACK, is
+staged: `SandboxedWorkerChild::send_payload_with_control_channel` is
+crate-private and unused outside tests. ADR 0015 E7 counts the worker's control
+channel as audited stdio because no descriptor crosses it, so the attach stays
+private until broker activation can update the stdio posture and ADR 0015
+together.
 
 The non-bypassable invariant: a `Tool` can only act through a `ToolContext`,
 and a `ToolContext` can only be minted inside `Gate::authorize`. The tool
