@@ -55,7 +55,9 @@ impl ExecBoundary {
 /// gate new syscalls, not a descriptor the child already holds (agent-bridle#416
 /// round-2 review, item 1: the ADR claimed the spawn mechanism "supplies only
 /// pipe/null stdio", but the builder defaulted to inherited stdio and accepted
-/// an arbitrary [`std::process::Stdio`]).
+/// an arbitrary [`std::process::Stdio`]). Amendments E7 and E8 add the trusted
+/// worker's sockets: its control channel and, on Linux, its output sockets
+/// (see [`crate::ConfinedStdio`]).
 ///
 /// The conservative default is [`Self::Unaudited`]: a mechanism built without
 /// an explicit posture — every [`ConfinementMechanism::new`]/[`backend`](ConfinementMechanism::backend)
@@ -70,8 +72,9 @@ pub enum StdioPosture {
     /// some other descriptor this builder cannot vouch for.
     #[default]
     Unaudited,
-    /// Every one of stdin/stdout/stderr is a pipe this process created or
-    /// `/dev/null` — the shape the audit covers.
+    /// Every one of stdin/stdout/stderr is a shape the audit covers: a pipe
+    /// this process created, `/dev/null`, or a trusted-worker socket that
+    /// ADR 0015 amendments E7 and E8 name.
     Audited,
 }
 
@@ -501,7 +504,8 @@ pub fn enforcement_report(
             // The deny-all, zero-grant shape additionally requires the launch
             // shape and spawning privilege the audit actually measured
             // (agent-bridle#416 round-2 review, items 1/2): every one of
-            // stdin/stdout/stderr must be a pipe or `/dev/null` (never an
+            // stdin/stdout/stderr must be an audited shape (a pipe, `/dev/null`
+            // or an E7/E8 trusted-worker socket; never an
             // inherited or otherwise opaque descriptor that could already be a
             // connected endpoint Seatbelt's socket rules never see), and the
             // spawning process must not be root (the probes all ran

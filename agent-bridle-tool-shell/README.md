@@ -126,6 +126,13 @@ cannot be projected. `find -exec` is explicitly marked as delegated because the
 external `find` process—not Brush—spawns that child. This projection is approval
 metadata, not enforcement or a complete process graph.
 
+A here-document with a quoted delimiter (`<<'EOF'`) is reported as
+`literal_here_document`, and its body is opaque inline data. An unquoted
+delimiter's body is reported as `here_document` and inspected like a
+double-quoted word, except that quotes inside it stay literal characters. An
+expanding body that contains a backslash-newline fails closed, because POSIX
+shells continue the line there and Brush does not.
+
 Static executable and literal-argument classification models Brush's runtime.
 Unquoted extended-glob patterns, later expanding brace groups, and
 array-assignment words are dynamic. Quoted or escaped parentheses remain literal.

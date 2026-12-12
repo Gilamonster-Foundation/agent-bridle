@@ -118,7 +118,7 @@ pub struct ManagedSpawn {
 /// trusted supervisor.
 #[derive(Debug)]
 pub struct SandboxedWorkerChild {
-    /// The spawned worker process.
+    /// The spawned worker process, with socket readers in `stdout` and `stderr`.
     pub child: Child,
     /// The OS-level sandbox actually applied to the worker.
     pub sandbox_kind: SandboxKind,
@@ -402,7 +402,8 @@ pub fn decode_trusted_worker_request<P: DeserializeOwned>(
 /// audit covers — a descriptor this process just minted, which cannot already
 /// be a connected endpoint. [`Self::WorkerControl`] is the trusted-worker's
 /// one-shot authenticated control channel — audited for a DIFFERENT reason;
-/// see its own doc. [`Self::Other`] is everything else (inherited, a
+/// see its own doc. [`Self::WorkerOutput`] carries only worker output to
+/// the host, which cannot send through it. [`Self::Other`] is everything else (inherited, a
 /// redirected file, an existing fd) and is a legitimate, supported shape
 /// (shell redirects) — it just does not qualify a Seatbelt `net:none` spawn
 /// for the Kernel witness; see [`ConfinementMechanism::with_stdio_posture`].
@@ -432,6 +433,14 @@ pub enum ConfinedStdio {
     /// claim this credit for an arbitrary fd.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     WorkerControl(WorkerControlHandle),
+    /// A fresh worker output endpoint (ADR 0015 amendment E8): on Linux one
+    /// end of a socketpair whose host end has writes shut down, elsewhere the
+    /// write end of a fresh pipe. The host only drains bytes. There is no host
+    /// I/O service or request protocol on this channel.
+    /// Only this module's worker spawn can mint the opaque handle, so an
+    /// arbitrary connected descriptor cannot acquire audited stdio credit.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    WorkerOutput(WorkerOutputHandle),
     /// Any other descriptor: inherited, a redirected file, a raw or dup'd fd.
     Other(Stdio),
 }
@@ -451,6 +460,36 @@ impl WorkerControlHandle {
     }
 }
 
+/// Opaque owner of a fresh worker output endpoint. On Linux it is a socket,
+/// which `/proc/<pid>/fd` cannot reopen, and the only constructor shuts the
+/// host end's writes before either end reaches the child.
+#[cfg(all(unix, any(test, target_os = "linux", target_os = "macos")))]
+#[derive(Debug)]
+pub struct WorkerOutputHandle(std::os::fd::OwnedFd);
+
+#[cfg(all(unix, any(test, target_os = "linux", target_os = "macos")))]
+impl WorkerOutputHandle {
+    /// On macOS a plain `read(2)` on a Unix socket installs any descriptor the
+    /// peer attaches with `SCM_RIGHTS`. The host reads worker output with plain
+    /// reads, so off Linux the worker writes to a fresh pipe (E6's shape).
+    #[cfg(not(target_os = "linux"))]
+    fn pair() -> std::io::Result<(std::os::fd::OwnedFd, Self)> {
+        let (reader, writer) = std::io::pipe()?;
+        Ok((reader.into(), Self(writer.into())))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pair() -> std::io::Result<(std::os::fd::OwnedFd, Self)> {
+        use std::net::Shutdown;
+        let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
+        // This fresh pair has no queued parent bytes: closing parent writes
+        // also gives the child EOF. A redundant child Read shutdown can return
+        // ENOTCONN on macOS. Keep one shutdown and propagate every failure.
+        reader.shutdown(Shutdown::Write)?;
+        Ok((reader.into(), Self(writer.into())))
+    }
+}
+
 impl ConfinedStdio {
     fn into_stdio(self) -> Stdio {
         match self {
@@ -458,17 +497,22 @@ impl ConfinedStdio {
             Self::Null => Stdio::null(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::WorkerControl(handle) => Stdio::from(handle.0),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::WorkerOutput(handle) => Stdio::from(handle.0),
             Self::Other(stdio) => stdio,
         }
     }
 
-    /// `true` for [`Self::Piped`]/[`Self::Null`] (ADR 0015 amendment E6) and
-    /// [`Self::WorkerControl`] (ADR 0015 amendment E7) — the shapes the
-    /// Seatbelt audit covers.
+    /// `true` for [`Self::Piped`]/[`Self::Null`] (ADR 0015 amendment E6),
+    /// [`Self::WorkerControl`] (amendment E7) and [`Self::WorkerOutput`]
+    /// (amendment E8).
     fn is_audited(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            matches!(self, Self::Piped | Self::Null | Self::WorkerControl(_))
+            matches!(
+                self,
+                Self::Piped | Self::Null | Self::WorkerControl(_) | Self::WorkerOutput(_)
+            )
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -731,7 +775,7 @@ impl ConfinedCommand {
         // (Landlock `net:none` = Kernel only under `DenyDirect`) cannot diverge
         // from the mechanism actually applied to the spawn.
         // The stdio shape ADR 0015 amendment E6's Seatbelt audit assumed —
-        // every one of stdin/stdout/stderr a pipe or `/dev/null` — checked
+        // pipes/null or the sealed worker control/output transports — checked
         // against what THIS spawn actually configured, not assumed
         // (agent-bridle#416 round-2 review, item 1). Unset defaults to the
         // same inherited-stdio behavior `std::process::Command` always had,
@@ -1171,7 +1215,7 @@ impl SandboxedWorker {
         self
     }
 
-    /// Spawn the fixed worker with empty ambient environment, piped output, and
+    /// Spawn the fixed worker with empty ambient environment, one-way output, and
     /// a private authenticated-control transport in place of ordinary stdin.
     ///
     /// `nonce` binds the worker request carried over stdin to this launch. The
@@ -1220,6 +1264,11 @@ impl SandboxedWorker {
             ToolError::denied(format!("create worker control channel: {error}"))
         })?;
 
+        let (stdout, child_stdout) = WorkerOutputHandle::pair()
+            .map_err(|error| ToolError::denied(format!("create worker stdout channel: {error}")))?;
+        let (stderr, child_stderr) = WorkerOutputHandle::pair()
+            .map_err(|error| ToolError::denied(format!("create worker stderr channel: {error}")))?;
+
         let command = ConfinedCommand::new(executable)
             .held_read_roots(self.held_read_roots)
             .args([flag, kind])
@@ -1228,12 +1277,12 @@ impl SandboxedWorker {
             .stdin(ConfinedStdio::WorkerControl(WorkerControlHandle::new(
                 std::os::fd::OwnedFd::from(child_control),
             )))
-            .stdout(ConfinedStdio::Piped)
-            .stderr(ConfinedStdio::Piped)
+            .stdout(ConfinedStdio::WorkerOutput(child_stdout))
+            .stderr(ConfinedStdio::WorkerOutput(child_stderr))
             .new_process_group()
             .sandbox_policy(self.sandbox_policy);
 
-        let confined = if crate::is_unbridled() {
+        let mut confined = if crate::is_unbridled() {
             command.spawn_authorized(cx, Caveats::top(), SpawnAuthority::TrustedWorker)
         } else {
             // No user-namespace precondition: a thread under a Landlock
@@ -1242,6 +1291,14 @@ impl SandboxedWorker {
             let effective = cx.caveats().clone();
             command.spawn_authorized(cx, effective, SpawnAuthority::TrustedWorker)
         }?;
+        // Keep the existing Child reader interface for framing, diagnostics,
+        // EOF and supervisor ownership; only the underlying transport changes.
+        // std documents `From<OwnedFd>` for these types as taking a pipe. On
+        // Linux these are sockets, where a plain read discards any descriptor
+        // the worker attaches; macOS would install it, so `pair` makes pipes
+        // there (ADR 0015 E8).
+        confined.child.stdout = Some(std::process::ChildStdout::from(stdout));
+        confined.child.stderr = Some(std::process::ChildStderr::from(stderr));
         Ok(SandboxedWorkerChild {
             child: confined.child,
             sandbox_kind: confined.sandbox_kind,
@@ -1524,6 +1581,14 @@ mod tokio_spawn {
         /// or was already taken.
         pub fn take_stderr(&mut self) -> Option<pipe::Receiver> {
             self.stderr.take()
+        }
+
+        /// Read the child's exit status if available, without waiting or taking ownership.
+        pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.child
+                .as_mut()
+                .expect("child owned until drop")
+                .try_wait()
         }
 
         /// Whether this child's egress is fenced through the loopback proxy
@@ -1851,6 +1916,52 @@ mod tokio_spawn_tests {
         );
     }
 
+    /// `try_wait` reports a running child as `None` and its exit as `Some`,
+    /// without blocking. Held stdin keeps `cat` alive; dropping it lets `cat`
+    /// exit.
+    #[tokio::test]
+    async fn try_wait_reports_exit_without_blocking() {
+        let Some(cat) = find_cat() else {
+            eprintln!("skipping: no cat(1) found");
+            return;
+        };
+        let cx = ctx(Caveats::top());
+        let mut child = ConfinedCommand::new(cat)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn_tokio(&cx)
+            .expect("spawn_tokio cat");
+        let stdout = child.take_stdout().expect("stdout piped");
+        let stdin = child.take_stdin().expect("stdin piped");
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "cat is still waiting on its held stdin"
+        );
+
+        drop(stdin);
+        let mut lines = BufReader::new(stdout).lines();
+        let eof = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("EOF did not time out")
+            .expect("read ok");
+        assert_eq!(eof, None);
+        // Stdout can close just before the kernel lets the parent reap the child.
+        // The loop ends on the reaped status. The deadline is only a hang guard:
+        // a `try_wait` that never reports fails the test instead of hanging it.
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    break status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cat exited after its stdin closed");
+        assert!(status.success(), "{status}");
+        assert_eq!(child.try_wait().expect("try_wait again"), Some(status));
+    }
+
     // ── #257: spawn_tokio's egress-proxy wiring ─────────────────────────────
 
     /// A remote-host `net` grant whose backend CANNOT address-fence it (e.g.
@@ -1960,6 +2071,47 @@ mod tests {
             _cx: &ToolContext,
         ) -> ToolResult<serde_json::Value> {
             Ok(serde_json::Value::Null)
+        }
+    }
+
+    /// Real socket grounding for the sealed output handle's one-way contract.
+    /// Nonblocking I/O makes a missing half-close fail instead of hanging.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_output_pair_is_one_way() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (parent, child) = WorkerOutputHandle::pair().expect("worker output pair");
+        let mut parent = UnixStream::from(parent);
+        let mut child = UnixStream::from(child.0);
+        parent.set_nonblocking(true).unwrap();
+        child.set_nonblocking(true).unwrap();
+
+        assert!(parent.write(b"forbidden").is_err(), "parent cannot send");
+        let mut byte = [0];
+        assert_eq!(child.read(&mut byte).unwrap(), 0, "child only receives EOF");
+
+        child.write_all(b"result").unwrap();
+        let mut result = [0; 6];
+        parent.read_exact(&mut result).unwrap();
+        assert_eq!(&result, b"result");
+        drop(child);
+        assert_eq!(parent.read(&mut byte).unwrap(), 0, "parent receives EOF");
+    }
+
+    /// macOS installs a descriptor a peer attaches to a Unix socket even on a
+    /// plain read, so worker output is a socket on Linux only (ADR 0015 E8).
+    #[cfg(unix)]
+    #[test]
+    fn worker_output_is_a_socket_only_on_linux() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let (parent, child) = WorkerOutputHandle::pair().expect("worker output pair");
+        for end in [parent, child.0] {
+            let kind = std::fs::File::from(end).metadata().unwrap().file_type();
+            assert_eq!(kind.is_socket(), cfg!(target_os = "linux"), "{kind:?}");
+            assert_eq!(kind.is_fifo(), !cfg!(target_os = "linux"), "{kind:?}");
         }
     }
 
