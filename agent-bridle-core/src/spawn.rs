@@ -1526,6 +1526,14 @@ mod tokio_spawn {
             self.stderr.take()
         }
 
+        /// Read the child's exit status if available, without waiting or taking ownership.
+        pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.child
+                .as_mut()
+                .expect("child owned until drop")
+                .try_wait()
+        }
+
         /// Whether this child's egress is fenced through the loopback proxy
         /// (#257): kernel-fenced to loopback, per-host allow-list enforced by
         /// the proxy it is pointed at via `*_PROXY` env.
@@ -1849,6 +1857,50 @@ mod tokio_spawn_tests {
             eof, None,
             "kill-on-drop must terminate the child and close its stdout (EOF)"
         );
+    }
+
+    /// `try_wait` reports a running child as `None` and its exit as `Some`,
+    /// without blocking. Held stdin keeps `cat` alive; dropping it lets `cat`
+    /// exit.
+    #[tokio::test]
+    async fn try_wait_reports_exit_without_blocking() {
+        let Some(cat) = find_cat() else {
+            eprintln!("skipping: no cat(1) found");
+            return;
+        };
+        let cx = ctx(Caveats::top());
+        let mut child = ConfinedCommand::new(cat)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn_tokio(&cx)
+            .expect("spawn_tokio cat");
+        let stdout = child.take_stdout().expect("stdout piped");
+        let stdin = child.take_stdin().expect("stdin piped");
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "cat is still waiting on its held stdin"
+        );
+
+        drop(stdin);
+        let mut lines = BufReader::new(stdout).lines();
+        let eof = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("EOF did not time out")
+            .expect("read ok");
+        assert_eq!(eof, None);
+        // Stdout can close just before the kernel lets the parent reap the child.
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    break status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cat exited after its stdin closed");
+        assert!(status.success(), "{status}");
+        assert_eq!(child.try_wait().expect("try_wait again"), Some(status));
     }
 
     // ── #257: spawn_tokio's egress-proxy wiring ─────────────────────────────
