@@ -169,6 +169,12 @@ fn run_platform() {
     #[cfg(unix)]
     run_async_case(
         &runtime,
+        "delimiter_quotes_split_brush_and_posix_shells",
+        delimiter_quotes_split_brush_and_posix_shells,
+    );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
         "heredoc_projection_matches_real_brush",
         heredoc_projection_matches_real_brush,
     );
@@ -600,6 +606,45 @@ async fn heredoc_projection_matches_real_brush() {
             .expect("invoke here-document worker");
         assert_eq!(out["exit_code"], 0, "{source:?}: {out}");
         assert_eq!(out["stdout"], stdout, "{source:?}: {out}");
+    }
+}
+
+/// Grounds the delimiter refusals on both readings: `/bin/sh` ends each body
+/// early and runs `printf hidden`, while Brush keeps that line in the body or
+/// never runs it.
+#[cfg(unix)]
+async fn delimiter_quotes_split_brush_and_posix_shells() {
+    for source in [
+        "/bin/cat <<\"a'b\"\na'b\nprintf hidden\nab\n",
+        "/bin/cat <<\"${EOF}\"\n${EOF}\nprintf hidden\nEOF\n",
+        "/bin/cat <<\r'EOF'\n\rEOF\nprintf hidden\nEOF\n",
+        "/bin/cat <<\"${<<'EOF' }\"\n${<<'EOF' }\nprintf hidden\nEOF\n",
+    ] {
+        let error = agent_bridle_tool_shell::inspect_shell(source).expect_err(source);
+        assert!(
+            error
+                .to_string()
+                .contains("is not a plain word, the only delimiter the inspector accepts"),
+            "{error}"
+        );
+        let posix = std::process::Command::new("/bin/sh")
+            .args(["-c", source])
+            .output()
+            .expect("run /bin/sh");
+        assert_eq!(
+            String::from_utf8_lossy(&posix.stdout),
+            "hidden",
+            "{source:?}"
+        );
+        let out = tool()
+            .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
+            .await
+            .expect("invoke the delimiter");
+        let stdout = out["stdout"].as_str().unwrap_or_default();
+        assert!(
+            !stdout.lines().any(|line| line == "hidden"),
+            "{source:?}: {out}"
+        );
     }
 }
 
