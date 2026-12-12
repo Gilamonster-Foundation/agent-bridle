@@ -125,7 +125,8 @@ pub struct SandboxedWorkerChild {
     /// The mechanism the funnel admitted for the worker, stdio posture
     /// included (#492).
     pub mechanism: ConfinementMechanism,
-    control: Option<TrustedWorkerControl>,
+    /// The take-once control, or why it is gone.
+    control: Result<TrustedWorkerControl, &'static str>,
 }
 
 impl SandboxedWorkerChild {
@@ -133,13 +134,13 @@ impl SandboxedWorkerChild {
     /// Repeated calls reuse the same take-once hello; no authority is sent here.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn authenticate(&mut self, timeout: Duration) -> ToolResult<u32> {
-        let result = self
+        let control = self
             .control
             .as_mut()
-            .ok_or_else(|| ToolError::denied("trusted worker request was already sent"))?
-            .authenticate(self.child.id(), timeout);
+            .map_err(|gone| ToolError::denied(*gone))?;
+        let result = control.authenticate(self.child.id(), timeout);
         if result.is_err() {
-            self.control.take();
+            self.control = Err("trusted worker failed authentication");
         }
         result
     }
@@ -154,10 +155,11 @@ impl SandboxedWorkerChild {
     pub fn send_payload<T: Serialize>(&mut self, payload: &T, timeout: Duration) -> ToolResult<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.authenticate(timeout)?;
-        let mut control = self
-            .control
-            .take()
-            .ok_or_else(|| ToolError::denied("trusted worker request was already sent"))?;
+        let mut control = std::mem::replace(
+            &mut self.control,
+            Err("trusted worker request was already sent"),
+        )
+        .map_err(ToolError::denied)?;
         control.send(payload, self.child.id(), timeout)
     }
 }
@@ -201,21 +203,18 @@ impl TrustedWorkerControl {
         let (reported_pid, challenge) = decode_trusted_worker_hello(&hello)
             .map_err(|error| ToolError::denied(format!("invalid worker hello: {error}")))?;
         #[cfg(target_os = "linux")]
-        let pid = {
-            use std::os::unix::fs::MetadataExt;
-            // Only the kernel-attested coordinate is ever a procfs operand.
-            let status = std::fs::read_to_string(format!("/proc/{}/status", credentials.0))?;
-            let image = std::fs::metadata(format!("/proc/{}/exe", credentials.0))?;
-            verify_worker_hello(
-                child_pid,
-                None,
-                reported_pid,
-                credentials,
-                &status,
-                (image.dev(), image.ino()) == self.image,
-                rustix::process::getuid().as_raw(),
-            )?
-        };
+        let pid = verify_worker_hello(
+            child_pid,
+            reported_pid,
+            credentials,
+            rustix::process::getuid().as_raw(),
+            |pid| {
+                use std::os::unix::fs::MetadataExt;
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+                let image = std::fs::metadata(format!("/proc/{pid}/exe"))?;
+                Ok((status, (image.dev(), image.ino()) == self.image))
+            },
+        )?;
         #[cfg(target_os = "macos")]
         let pid = {
             if reported_pid != child_pid {
@@ -307,55 +306,48 @@ impl TrustedWorkerControl {
     }
 }
 
-// Harness-side only: the private worker is a descendant, so its SCM PID is
-// representable as rustix::Pid. Inside-to-ancestor zero credentials are handled
-// by the worker's existing private_control receiver instead.
+/// Receive the worker's hello and the kernel's record of who wrote it.
+///
+/// Every fragment must carry credentials, the same sender's each time, and no
+/// rights: returning drops a refused right, which closes it. A sender outside
+/// this process's PID namespace reads as pid 0 and is refused.
 #[cfg(target_os = "linux")]
 fn receive_worker_hello(
     stream: &std::os::unix::net::UnixStream,
     hello: &mut [u8],
 ) -> ToolResult<(u32, u32)> {
-    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
-    use std::mem::MaybeUninit;
+    use std::os::fd::AsFd;
     let mut offset = 0;
-    let mut identity = None;
+    let mut sender = None;
     while offset < hello.len() {
-        let mut space =
-            [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(253), ScmCredentials(1))];
-        let mut ancillary = RecvAncillaryBuffer::new(&mut space);
-        let received = rustix::net::recvmsg(
-            stream,
-            &mut [rustix::io::IoSliceMut::new(&mut hello[offset..])],
-            &mut ancillary,
-            RecvFlags::CMSG_CLOEXEC,
-        )
-        .map_err(std::io::Error::from)?;
-        let mut credentials = None;
-        let mut invalid = received.bytes == 0
-            || received
-                .flags
-                .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC);
-        for item in ancillary.drain() {
-            match item {
-                RecvAncillaryMessage::ScmCredentials(peer) => {
-                    invalid |= credentials
-                        .replace((peer.pid.as_raw_pid() as u32, peer.uid.as_raw()))
-                        .is_some();
-                }
-                // Owned ancillary rights are dropped even when the frame refuses.
-                _ => invalid = true,
-            }
+        let message = agent_bridle_fdguard::receive_message(stream.as_fd(), &mut hello[offset..])?;
+        if message.len == 0 {
+            return Err(ToolError::denied(
+                "worker closed its control channel before its hello",
+            ));
         }
-        if invalid
-            || credentials.is_none()
-            || identity.is_some_and(|previous| Some(previous) != credentials)
-        {
-            return Err(ToolError::denied("invalid worker hello kernel credentials"));
+        if !message.rights.is_empty() {
+            return Err(ToolError::denied("worker hello carried descriptors"));
         }
-        identity = credentials;
-        offset += received.bytes;
+        let (pid, uid) = message
+            .credentials
+            .ok_or_else(|| ToolError::denied("worker hello carried no kernel credentials"))?;
+        if pid <= 0 {
+            return Err(ToolError::denied(
+                "worker hello sender is outside this PID namespace",
+            ));
+        }
+        if sender.is_some_and(|sender| sender != (pid, uid)) {
+            return Err(ToolError::denied(
+                "worker hello came from more than one process",
+            ));
+        }
+        sender = Some((pid, uid));
+        offset += message.len;
     }
-    identity.ok_or_else(|| ToolError::denied("worker hello carried no kernel credentials"))
+    let (pid, uid) =
+        sender.ok_or_else(|| ToolError::denied("worker hello carried no kernel credentials"))?;
+    Ok((pid as u32, uid))
 }
 
 #[cfg(target_os = "linux")]
@@ -385,33 +377,28 @@ fn pid_namespace_ids(status: &str) -> ToolResult<Vec<u32>> {
     Ok(ids)
 }
 
+/// Check the kernel's record of who wrote the hello, then, for the spawned
+/// child only, the procfs facts `inspect` reads: its `/proc/<pid>/status`, and
+/// whether `/proc/<pid>/exe` is this executable.
 #[cfg(target_os = "linux")]
 fn verify_worker_hello(
     child_pid: u32,
-    payload_pid: Option<u32>,
     reported_pid: u32,
     credentials: (u32, u32),
-    status: &str,
-    image_matches: bool,
     own_uid: u32,
+    inspect: impl FnOnce(u32) -> ToolResult<(String, bool)>,
 ) -> ToolResult<u32> {
-    let ids = pid_namespace_ids(status)?;
-    let parent = process_field(status, "PPid:")?
-        .parse::<u32>()
-        .map_err(|_| ToolError::denied("invalid worker parent coordinate"))?;
-    let ancestry = match payload_pid {
-        Some(payload) => credentials.0 == payload && parent == child_pid && ids.len() == 2,
-        None => credentials.0 == child_pid,
-    };
-    if !ancestry
-        || credentials.1 != own_uid
-        || !image_matches
-        || ids.first() != Some(&credentials.0)
-        || ids.last() != Some(&reported_pid)
-    {
+    if credentials.0 != child_pid || credentials.1 != own_uid {
+        return Err(ToolError::denied(
+            "worker hello sender is not the spawned worker",
+        ));
+    }
+    let (status, image_matches) = inspect(child_pid)?;
+    // NSpid ends with the worker's pid in its own namespace, which it reports.
+    if !image_matches || pid_namespace_ids(&status)?.last() != Some(&reported_pid) {
         return Err(ToolError::denied("worker hello kernel identity mismatch"));
     }
-    Ok(credentials.0)
+    Ok(child_pid)
 }
 
 /// Version of the private trusted-worker authority envelope.
@@ -1471,7 +1458,7 @@ impl SandboxedWorker {
             child: confined.child,
             sandbox_kind: confined.sandbox_kind,
             mechanism: confined.mechanism,
-            control: Some(TrustedWorkerControl {
+            control: Ok(TrustedWorkerControl {
                 hello: None,
                 #[cfg(target_os = "linux")]
                 image,
@@ -2286,55 +2273,346 @@ mod tests {
         }
     }
 
-    /// Injected kernel facts; the private PID Brush probe grounds these checks.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn worker_hello_uses_the_kernel_payload_coordinate() {
-        let status = "PPid:\t40\nNSpid:\t42\t2\n";
-        assert_eq!(
-            verify_worker_hello(40, Some(42), 2, (42, 1000), status, true, 1000).unwrap(),
-            42
-        );
-    }
-
+    /// Injected kernel facts for the spawned child, pid 40. The real-kernel
+    /// `worker_hello_*` tests below drive the same checks through
+    /// `TrustedWorkerControl::authenticate`.
     #[cfg(target_os = "linux")]
     #[test]
     fn worker_hello_refuses_wrong_kernel_facts() {
-        for (payload, reported, credentials, status, image) in [
-            (Some(42), 2, (42, 1000), "PPid: 41\nNSpid: 42 2\n", true),
-            (Some(42), 2, (42, 1000), "PPid: 40\nNSpid: 42 3 2\n", true),
-            (Some(43), 2, (42, 1000), "PPid: 40\nNSpid: 42 2\n", true),
-            (Some(42), 3, (42, 1000), "PPid: 40\nNSpid: 42 2\n", true),
-            (Some(42), 2, (42, 1001), "PPid: 40\nNSpid: 42 2\n", true),
-            (Some(42), 2, (42, 1000), "PPid: 40\nNSpid: 42 2\n", false),
-            (None, 40, (41, 1000), "PPid: 20\nNSpid: 41\n", true),
-            (None, 40, (40, 1001), "PPid: 20\nNSpid: 40\n", true),
-            (None, 40, (40, 1000), "PPid: 20\nNSpid: 40\n", false),
-            (None, 40, (40, 1000), "PPid: 20\nNSpid: 39\n", true),
+        for (reported, credentials, status, image) in [
+            // Sender 41 is not the child, whichever pid it reports.
+            (40, (41, 1000), "PPid: 20\nNSpid: 41\n", true),
+            (41, (41, 1000), "PPid: 20\nNSpid: 41\n", true),
+            (40, (40, 1001), "PPid: 20\nNSpid: 40\n", true),
+            (40, (40, 1000), "PPid: 20\nNSpid: 40\n", false),
+            (40, (40, 1000), "PPid: 20\nNSpid: 39\n", true),
         ] {
-            assert!(verify_worker_hello(40, payload, reported, credentials, status, image, 1000).is_err(),
-                "payload={payload:?}, reported={reported}, credentials={credentials:?}, status={status:?}, image={image}");
+            let read = std::cell::Cell::new(false);
+            let result = verify_worker_hello(40, reported, credentials, 1000, |_| {
+                read.set(true);
+                Ok((status.to_string(), image))
+            });
+            assert!(
+                result.is_err(),
+                "reported={reported}, credentials={credentials:?}, status={status:?}, image={image}"
+            );
+            // Procfs is read only for the spawned child, as this uid.
+            assert_eq!(read.get(), credentials == (40, 1000), "{credentials:?}");
         }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn worker_hello_flat_coordinate_keeps_the_wire_identity() {
+        let facts = |_| Ok(("PPid: 20\nNSpid: 40\n".to_string(), true));
         assert_eq!(
-            verify_worker_hello(
-                40,
-                None,
-                40,
-                (40, 1000),
-                "PPid: 20\nNSpid: 40\n",
-                true,
-                1000
-            )
-            .unwrap(),
+            verify_worker_hello(40, 40, (40, 1000), 1000, facts).unwrap(),
             40
         );
         let hello = encode_trusted_worker_hello(40, [7; 32]);
         assert_eq!(decode_trusted_worker_hello(&hello).unwrap(), (40, [7; 32]));
+    }
+
+    /// A control on `host` that expects this executable, as
+    /// `SandboxedWorker::spawn` makes one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn hello_control(host: std::os::unix::net::UnixStream) -> TrustedWorkerControl {
+        #[cfg(target_os = "linux")]
+        let image = {
+            use std::os::unix::fs::MetadataExt;
+            let image = std::fs::metadata("/proc/self/exe").expect("this executable");
+            (image.dev(), image.ino())
+        };
+        TrustedWorkerControl {
+            hello: None,
+            #[cfg(target_os = "linux")]
+            image,
+            stream: host,
+            nonce: "nonce".to_string(),
+            caveats: Caveats::top(),
+            strength_floor: EnforcementFloor::DEFAULT,
+            fence: test_fence(SandboxKind::None),
+        }
+    }
+
+    /// The worker's end of a channel, and a control on a host end with
+    /// SO_PASSCRED on, as `SandboxedWorker::spawn` sets it.
+    #[cfg(target_os = "linux")]
+    fn hello_channel() -> (TrustedWorkerControl, std::os::unix::net::UnixStream) {
+        let (host, worker) = std::os::unix::net::UnixStream::pair().expect("private socketpair");
+        rustix::net::sockopt::set_socket_passcred(&host, true).unwrap();
+        (hello_control(host), worker)
+    }
+
+    /// A `/bin/sh` that writes to `out`, with its builtin `printf`, the bytes
+    /// [`shell_print`] sends it, so the shell itself is the kernel's sender.
+    /// It stays alive until its stdin closes.
+    #[cfg(target_os = "linux")]
+    fn shell_writer(out: &std::os::unix::net::UnixStream) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", r#"read -r f; printf "$f"; read -r _"#])
+            .stdin(Stdio::piped())
+            .stdout(std::os::fd::OwnedFd::from(out.try_clone().unwrap()))
+            .spawn()
+            .expect("spawn /bin/sh")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shell_print(shell: &mut Child, bytes: &[u8]) {
+        let line: String = bytes.iter().map(|byte| format!("\\{byte:03o}")).collect();
+        writeln!(shell.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+
+    /// The descriptors in this process that refer to the pipe `end` is part of.
+    #[cfg(target_os = "linux")]
+    fn pipe_holders(end: &impl std::os::fd::AsRawFd) -> Vec<std::os::fd::RawFd> {
+        let pipe = std::fs::read_link(format!("/proc/self/fd/{}", end.as_raw_fd())).unwrap();
+        let mut holders: Vec<std::os::fd::RawFd> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let fd = entry.file_name().to_str()?.parse().ok()?;
+                (std::fs::read_link(entry.path()).ok()? == pipe).then_some(fd)
+            })
+            .collect();
+        holders.sort_unstable();
+        holders
+    }
+
+    /// On the real kernel. This process runs this executable, so as the
+    /// spawned child its own hello is accepted. The spawned child is then
+    /// an idle copy of this executable, and this process writes its hello
+    /// instead: the kernel names this process as the sender, and the hello is
+    /// refused whichever pid it reports.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_from_another_process_is_refused() {
+        use std::io::BufRead;
+        const IDLE: &str = "BRIDLE_IDLE_WORKER";
+        if std::env::var_os(IDLE).is_some() {
+            eprintln!("\n{IDLE}");
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            return;
+        }
+        let own = std::process::id();
+        let timeout = Duration::from_secs(5);
+        let (mut control, worker) = hello_channel();
+        (&worker)
+            .write_all(&encode_trusted_worker_hello(own, [1; 32]))
+            .unwrap();
+        assert_eq!(control.authenticate(own, timeout).unwrap(), own);
+
+        let mut idle = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "spawn::tests::worker_hello_from_another_process_is_refused",
+                "--nocapture",
+            ])
+            .env(IDLE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Only an idle child that is alive and runs this executable leaves the
+        // sender check as the one refusal.
+        let mut lines = std::io::BufReader::new(idle.stderr.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap() == IDLE), "no idle child");
+        for reported in [idle.id(), own] {
+            let (mut control, worker) = hello_channel();
+            (&worker)
+                .write_all(&encode_trusted_worker_hello(reported, [1; 32]))
+                .unwrap();
+            let error = control.authenticate(idle.id(), timeout).unwrap_err();
+            assert!(
+                error.to_string().contains("not the spawned worker"),
+                "reported {reported}: {error}"
+            );
+        }
+        drop(idle.stdin.take());
+        lines.for_each(drop);
+        assert!(idle.wait().unwrap().success());
+    }
+
+    /// A hello carrying a right (a pipe's write end) is refused, and the right
+    /// is closed: afterwards the reader is the only descriptor in this process
+    /// on that pipe. (A read's EOF cannot show this: another test's fork may
+    /// hold a copy of the right until it execs.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_carrying_a_descriptor_is_refused_and_the_descriptor_closed() {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+        use std::os::fd::{AsFd, AsRawFd};
+        let own = std::process::id();
+        let (mut control, worker) = hello_channel();
+        let (reader, writer) = std::io::pipe().unwrap();
+        let hello = encode_trusted_worker_hello(own, [2; 32]);
+        {
+            let rights = [writer.as_fd()];
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut ancillary = SendAncillaryBuffer::new(&mut space);
+            assert!(ancillary.push(SendAncillaryMessage::ScmRights(&rights)));
+            let iov = [rustix::io::IoSlice::new(&hello)];
+            let sent =
+                rustix::net::sendmsg(&worker, &iov, &mut ancillary, SendFlags::empty()).unwrap();
+            assert_eq!(sent, hello.len());
+        }
+        drop(writer);
+        let error = control
+            .authenticate(own, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(error.to_string().contains("carried descriptors"), "{error}");
+        assert_eq!(pipe_holders(&reader), [reader.as_raw_fd()]);
+    }
+
+    /// A hello whose halves come from two processes is refused, whichever half
+    /// the other process (`/bin/sh`) writes. This process writes the rest.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_from_two_processes_is_refused() {
+        let own = std::process::id();
+        let hello = encode_trusted_worker_hello(own, [3; 32]);
+        let (head, tail) = hello.split_at(8);
+        for shell_writes_head in [true, false] {
+            let (mut control, worker) = hello_channel();
+            let mut shell = shell_writer(&worker);
+            if !shell_writes_head {
+                (&worker).write_all(head).unwrap();
+            }
+            shell_print(&mut shell, if shell_writes_head { head } else { tail });
+            drop(shell.stdin.take());
+            shell.wait().unwrap();
+            if shell_writes_head {
+                (&worker).write_all(tail).unwrap();
+            }
+            let error = control
+                .authenticate(own, Duration::from_secs(5))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("more than one process"),
+                "shell writes head: {shell_writes_head}: {error}"
+            );
+        }
+    }
+
+    /// The spawned child writes its own hello but runs another image
+    /// (`/bin/sh`): the image check refuses it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_from_another_image_is_refused() {
+        let (mut control, worker) = hello_channel();
+        let mut shell = shell_writer(&worker);
+        let pid = shell.id();
+        shell_print(&mut shell, &encode_trusted_worker_hello(pid, [4; 32]));
+        let result = control.authenticate(pid, Duration::from_secs(5));
+        drop(shell.stdin.take());
+        shell.wait().unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("kernel identity mismatch"),
+            "{error}"
+        );
+    }
+
+    /// Once authentication fails, a later call and `send_payload` say so,
+    /// rather than reporting the request as already sent.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_failed_worker_authentication_is_reported_by_later_calls() {
+        let (host, worker) = std::os::unix::net::UnixStream::pair().expect("private socketpair");
+        // Half a hello, then end of stream.
+        (&worker).write_all(&TRUSTED_WORKER_HELLO_MAGIC).unwrap();
+        worker.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut spawned = SandboxedWorkerChild {
+            child: Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap(),
+            sandbox_kind: SandboxKind::None,
+            mechanism: ConfinementMechanism::new(
+                SandboxKind::None,
+                crate::ChildNetworkPolicy::LandlockOnly,
+            ),
+            control: Ok(hello_control(host)),
+        };
+        let timeout = Duration::from_secs(5);
+        assert!(spawned.authenticate(timeout).is_err());
+        let later = [
+            spawned.authenticate(timeout).unwrap_err(),
+            spawned.send_payload(&(), timeout).unwrap_err(),
+        ];
+        for error in later {
+            assert_eq!(
+                error.to_string(),
+                "denied: trusted worker failed authentication"
+            );
+        }
+        spawned.child.wait().unwrap();
+    }
+
+    /// A hello written from outside the receiver's PID namespace. The kernel
+    /// reports its sender as pid 0, which rustix's `UCred` cannot hold
+    /// (rustix#1698); fdguard returns it raw, and the receipt refuses it. The
+    /// receiver is this test, re-executed by `unshare -Urp --fork` in a new
+    /// user and PID namespace, and the writer is this process, outside it. A
+    /// host that restricts unprivileged user namespaces skips, unless
+    /// `BRIDLE_REQUIRE_USERNS` is set (the `Userns Proofs` lane), which fails
+    /// instead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_from_outside_the_pid_namespace_is_refused() {
+        use std::os::fd::AsFd;
+        const RECEIVER: &str = "BRIDLE_NAMESPACED_HELLO_RECEIVER";
+        if std::env::var_os(RECEIVER).is_some() {
+            // Inside the namespace: stdin is the host end, with SO_PASSCRED on.
+            let host = std::os::unix::net::UnixStream::from(
+                std::io::stdin().as_fd().try_clone_to_owned().unwrap(),
+            );
+            let mut hello = [0; TRUSTED_WORKER_HELLO_LEN];
+            let sender = agent_bridle_fdguard::receive_message(host.as_fd(), &mut hello)
+                .unwrap()
+                .credentials;
+            assert_eq!(sender.map(|(pid, _)| pid), Some(0), "{sender:?}");
+            let error = receive_worker_hello(&host, &mut hello).unwrap_err();
+            assert!(
+                error.to_string().contains("outside this PID namespace"),
+                "{error}"
+            );
+            return;
+        }
+        let probe = Command::new("unshare")
+            .args(["-Urp", "--fork", "true"])
+            .output();
+        if !probe.as_ref().is_ok_and(|probe| probe.status.success()) {
+            assert!(
+                std::env::var_os("BRIDLE_REQUIRE_USERNS").is_none(),
+                "BRIDLE_REQUIRE_USERNS is set, but `unshare -Urp` failed: {probe:?}"
+            );
+            eprintln!("skipping: `unshare -Urp` failed here: {probe:?}");
+            return;
+        }
+        let (host, worker) = std::os::unix::net::UnixStream::pair().unwrap();
+        rustix::net::sockopt::set_socket_passcred(&host, true).unwrap();
+        // One hello for the raw receipt, one for the worker-hello receipt.
+        let hello = encode_trusted_worker_hello(std::process::id(), [9; 32]);
+        (&worker).write_all(&hello).unwrap();
+        (&worker).write_all(&hello).unwrap();
+        let output = Command::new("unshare")
+            .args(["-Urp", "--fork"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "spawn::tests::worker_hello_from_outside_the_pid_namespace_is_refused",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RECEIVER, "1")
+            .stdin(Stdio::from(std::os::fd::OwnedFd::from(host)))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "the namespaced receiver failed or did not run:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// Mint a `ToolContext` the only legitimate way — through the gate.
@@ -2498,7 +2776,8 @@ mod tests {
         let captured = test_fence(SandboxKind::Landlock);
         let control = TrustedWorkerControl {
             // Inject the verified hello: this test is about authority freezing
-            // and consumption; kernel identity has its own pure and real probes.
+            // and consumption. The `worker_hello_*` tests cover kernel identity,
+            // with injected facts and on the real kernel (Linux).
             hello: Some((child_pid, [0x5a; 32])),
             #[cfg(target_os = "linux")]
             image: (7, 11),
@@ -2515,7 +2794,7 @@ mod tests {
                 SandboxKind::None,
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
-            control: Some(control),
+            control: Ok(control),
         };
         let forged_payload = serde_json::json!({
             "cmd": "echo ok",

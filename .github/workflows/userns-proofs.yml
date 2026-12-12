@@ -5,10 +5,12 @@
 # namespace and mount inside it. Ubuntu restricts that by default, so the proof
 # skips there and proves nothing. This lane turns user namespaces on and sets
 # BRIDLE_REQUIRE_USERNS, so the positive control must mount: a run where the
-# control cannot mount fails, it does not skip.
+# control cannot mount fails, it does not skip. The same holds for the proof
+# that a worker hello written from outside the receiver's PID namespace (its
+# sender reads as pid 0) is refused: its receiver needs `unshare -Urp`.
 #
 # HOOK PARITY: intentionally NONE. `.githooks/pre-push` cannot change a sysctl,
-# and `just check` runs the same test in skip mode on a host that restricts
+# and `just check` runs the same tests in skip mode on a host that restricts
 # user namespaces. This lane is the proof; the hook is not.
 
 name: Userns Proofs
@@ -23,6 +25,7 @@ on:
       - ".github/workflows/userns-proofs.yml"
       - "agent-bridle-core/src/spawn.rs"
       - "agent-bridle-core/src/sandbox.rs"
+      - "agent-bridle-fdguard/src/lib.rs"
       - "agent-bridle-tool-shell/tests/brush_real.rs"
 
 permissions:
@@ -56,7 +59,7 @@ jobs:
         run: >-
           cargo test -p agent-bridle-core --all-features --lib --
           bind_mount_in_a_new_user_namespace --nocapture
-      # Runs even when the proof above fails, so one run reports both.
+      # These run even when a step above fails, so one run reports every proof.
       - name: An fs-restricted Brush command runs (user namespaces on)
         if: always()
         env:
@@ -64,3 +67,10 @@ jobs:
         run: >-
           cargo test -p agent-bridle-tool-shell --all-features --test brush_real --
           fs_restricted_command_runs_under_landlock
+      - name: A worker hello from outside the PID namespace is refused
+        if: always()
+        env:
+          BRIDLE_REQUIRE_USERNS: "1"
+        run: >-
+          cargo test -p agent-bridle-core --all-features --lib -- --exact
+          spawn::tests::worker_hello_from_outside_the_pid_namespace_is_refused --nocapture
