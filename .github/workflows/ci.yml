@@ -101,11 +101,12 @@ jobs:
       # agent-bridle-core stops being publishable (a git dep, a path-only
       # required dep), which would strand external consumers like newt-agent.
       # HOOK PARITY: mirrors the `publish-check` recipe in justfile, including
-      # its tolerance for an internal dependency that is not yet on crates.io at
+      # its handling of an internal dependency that is not yet on crates.io at
       # the workspace version — the normal state of every lockstep version bump,
       # since release.yml publishes the workspace in topological order after the
-      # tag. Inlined rather than shelling out to `just`, which this job does not
-      # install; when editing, change the justfile recipe to match.
+      # tag. Then both crates are packaged together and each compiles from its
+      # tarball. Inlined rather than shelling out to `just`, which this job does
+      # not install; when editing, change the justfile recipe to match.
       - name: Publishability gate (agent-bridle-core dry-run)
         run: |
           set -uo pipefail
@@ -116,8 +117,8 @@ jobs:
           fi
           cat "${err}" >&2
           if grep -qiE 'no matching package named|failed to select a version for the requirement' "${err}"; then
-            echo "::notice::an internal dependency is not on crates.io at the workspace version yet — expected during a lockstep bump; manifest publishability is unaffected"
-            exit 0
+            echo "::notice::an internal dependency is not on crates.io at the workspace version yet (a lockstep bump); packaging agent-bridle-fdguard and agent-bridle-core together instead"
+            exec cargo package --allow-dirty --locked -p agent-bridle-fdguard -p agent-bridle-core
           fi
           exit 1
 

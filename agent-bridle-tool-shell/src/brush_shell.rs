@@ -1,22 +1,22 @@
 //! The carried **brush engine** (agent-bridle#20 / Track 2): a bash-in-Rust
 //! shell run in a dedicated worker behind the L3-aware spawn funnel and the
-//! worker-local `CommandInterceptor` L2 leash.
+//! worker-local static command and file-open L2 policies.
 //!
 //! Unlike [`HostShellTool`](crate::HostShellTool) — which *refuses* a restricted
 //! `exec`/`net` grant because it cannot bound a real `/bin/sh`'s forked children
 //! — this engine's interceptor fires on every resolved program name and path
-//! opened through Brush itself (`before_exec` at Brush's external-spawn funnel,
-//! `before_open` at `Shell::open_file`). It records each denial into the worker
+//! opened through Brush itself (`authorize_external_cmd` at Brush's external-spawn funnel,
+//! `pre_open_file` at `Shell::open_file`). It records each denial into the worker
 //! response surfaced as structured `denials` on the envelope. A permitted
 //! external child's own syscalls — including carried-uutils file opens and
 //! delegated descendants such as `find -exec` — do not re-enter those hooks and
 //! rely on the inherited L3 boundary.
 //!
-//! It uses the temporary `brush-ocap-*` fork carrying the upstream hook PR
-//! (reubeno/brush#1184). The worker is born through `SandboxedWorker`; when an
+//! It uses the `brush-ocap-*` fork based on the upstream static-filter design
+//! (reubeno/brush#1314). The worker is born through `SandboxedWorker`; when an
 //! effective native backend engages, carried commands and descendants inherit
-//! it. The curated builtin set removes `exec` (the one builtin that spawns
-//! outside the `before_exec` funnel — a proven bypass).
+//! it. The curated builtin set removes `exec`: replacing the authenticated
+//! worker would destroy its framed response protocol.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -34,6 +34,7 @@ use async_trait::async_trait;
 use brush_builtins::{default_builtins, BuiltinSet};
 use brush_core::builtins::Registration;
 use brush_core::extensions::{DefaultErrorFormatter, ShellExtensionsImpl};
+use brush_core::filter::NoOpSourceFilter;
 use brush_core::openfiles::{OpenFile, OpenFiles};
 use brush_core::variables::ShellVariable;
 use brush_core::{Shell, ShellFd};
@@ -49,16 +50,13 @@ const ENGINE_NAME: &str = "brush";
 /// [`BrushShellTool::with_limits`] for the 1 MiB `LimitsPolicy` default.
 const DEFAULT_MAX_OUTPUT: usize = 64 * 1024;
 /// Minimal, standard `PATH` used when `exec` is RESTRICTED: external commands
-/// must still *resolve* so they reach the interceptor's `before_exec` gate
+/// must still *resolve* so they reach the interceptor's `authorize_external_cmd` gate
 /// (which then denies the out-of-scope ones). Under full-access the full ambient
 /// path is used instead (see [`BrushShellTool::invoke`]).
 const RESTRICTED_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
-/// Builtins removed from the confined shell because they reach `spawn`/`exec`
-/// *without* going through the interceptor funnels. The brush-fork audit found
-/// exactly one: `exec` (its non-subshell branch calls `cmd.exec()` directly). A
-/// confined shell needs nothing to replace into, so removing it closes a live
-/// authority leak at zero cost. Every other spawn/open path funnels through a
-/// hook and is intentionally kept.
+/// `exec` replaces the authenticated worker process and prevents it from
+/// completing the private framed response protocol. The fork authorizes exec,
+/// but this embedding cannot let its worker be replaced.
 const REMOVED_BUILTINS: &[&str] = &["exec"];
 
 /// Default wall-clock ceiling for a confined run (FIX 3). Sourced from the shared
@@ -71,7 +69,12 @@ fn default_timeout() -> Duration {
 
 /// The brush [`ShellExtensions`](brush_core::extensions::ShellExtensions) carried
 /// by this engine: the default error formatter plus the capability interceptor.
-type LeashedExtensions = ShellExtensionsImpl<DefaultErrorFormatter, CaveatInterceptor>;
+type LeashedExtensions = ShellExtensionsImpl<
+    DefaultErrorFormatter,
+    CaveatInterceptor,
+    NoOpSourceFilter,
+    CaveatInterceptor,
+>;
 
 /// The engine's input schema (shared `cmd`/`env`/`cwd` contract with the other
 /// engines), parsed once from the embedded data file — knowledge in data, not an
@@ -85,7 +88,7 @@ static DEFAULT_SCHEMA: LazyLock<Arc<serde_json::Value>> = LazyLock::new(|| {
 
 /// The carried brush engine — a [`Tool`] that runs a free-form command string
 /// through a worker-hosted bash-in-Rust shell with a worker-local
-/// `CommandInterceptor` leash and any L3 boundary engaged by the effective
+/// static-filter leash and any L3 boundary engaged by the effective
 /// caveats. Registered under `"shell"` (the ADR 0005 D2 seam), a peer of
 /// [`ShellTool`](crate::ShellTool) / [`HostShellTool`](crate::HostShellTool).
 #[derive(Clone)]
@@ -270,7 +273,7 @@ impl Tool for BrushShellTool {
         // PATH parity: the FULL ambient path when `exec` is unrestricted (so the
         // agent's own tools — `~/.cargo/bin`, `/opt/homebrew/bin`, … — resolve
         // like a host shell); a minimal standard path when `exec` is RESTRICTED,
-        // so externals still resolve to reach the `before_exec` gate that denies
+        // so externals still resolve to reach the `authorize_external_cmd` gate that denies
         // the out-of-scope ones. The host env is never inherited otherwise.
         let path_value = if matches!(cx.caveats().exec, Scope::All) {
             default_exec_path()
@@ -422,13 +425,13 @@ fn supervise_worker(
             .child
             .stdout
             .take()
-            .ok_or_else(|| ToolError::denied("brush worker stdout was not piped"))?;
+            .ok_or_else(|| ToolError::denied("brush worker stdout reader is missing"))?;
         let stderr = worker
             .confined
             .child
             .stderr
             .take()
-            .ok_or_else(|| ToolError::denied("brush worker stderr was not piped"))?;
+            .ok_or_else(|| ToolError::denied("brush worker stderr reader is missing"))?;
         let protocol_cap = max_output.saturating_mul(4).saturating_add(1024 * 1024);
         let stdout_reader = std::thread::spawn(move || read_capped(stdout, protocol_cap));
         let stderr_reader =
@@ -451,13 +454,13 @@ fn supervise_worker(
         .child
         .stdout
         .take()
-        .ok_or_else(|| ToolError::denied("brush worker stdout was not piped"))?;
+        .ok_or_else(|| ToolError::denied("brush worker stdout reader is missing"))?;
     let stderr = worker
         .confined
         .child
         .stderr
         .take()
-        .ok_or_else(|| ToolError::denied("brush worker stderr was not piped"))?;
+        .ok_or_else(|| ToolError::denied("brush worker stderr reader is missing"))?;
 
     let limits = stream_limits(max_output)?;
     let stdout_reader = std::thread::spawn(move || {
@@ -715,7 +718,7 @@ pub(crate) struct Captured {
 /// [`CaveatInterceptor`] so Brush-originated exec/open operations are gated.
 /// IO must be enabled on the runtime (not just time): `$(...)` sets up real
 /// pipes via tokio's IO driver, and with IO enabled the inner program hits the
-/// `before_exec` funnel (a legible recorded denial) rather than panicking.
+/// `authorize_external_cmd` funnel (a legible recorded denial) rather than panicking.
 pub(crate) fn run_in_brush(
     cmd: String,
     cwd: Option<String>,
@@ -735,7 +738,7 @@ pub(crate) fn run_in_brush(
     // reports its captured output over a channel (FIX 4) rather than via
     // `JoinHandle::join`: a `join` blocks the caller for the ENTIRE lifetime of
     // any background child that inherited a dup of the write pipe (brush hands
-    // each child a real `dup(2)`; there is no kill-on-drop), which would pin a
+    // each child a real `dup(2)`), which would pin a
     // scarce `spawn_blocking` worker — so `collect_drained` bounded-waits then
     // DETACHES instead.
     let (out_tx, out_rx) = std::sync::mpsc::channel();
@@ -784,11 +787,13 @@ pub(crate) fn run_in_brush(
 
         let mut shell: Shell<LeashedExtensions> =
             Shell::builder_with_extensions::<LeashedExtensions>()
-                .command_interceptor(interceptor)
+                .cmd_exec_filter(interceptor.clone())
+                .file_open_filter(interceptor)
                 .builtins(confined_builtins())
                 .do_not_inherit_env(true)
                 .no_editing(true)
                 .interactive(false)
+                .kill_external_commands_on_drop(true)
                 .fds(fds)
                 .maybe_working_dir(working_dir)
                 .build()
@@ -798,7 +803,7 @@ pub(crate) fn run_in_brush(
         // Register the carried coreutils shims (issue #206). They re-exec
         // `<self> --invoke-bundled <name>`, so they resolve ONLY when
         // the host binary is dispatch-capable (calls `maybe_dispatch()` in main).
-        // The re-exec still funnels through the `before_exec` interceptor.
+        // The re-exec still funnels through the `authorize_external_cmd` interceptor.
         #[cfg(feature = "carried-coreutils")]
         {
             crate::coreutils_dispatch::install_default_providers();
@@ -847,7 +852,7 @@ pub(crate) fn run_in_brush(
         // Import the caller-provided env (the schema's `env` seam) LAST, so a
         // caller `PATH` (e.g. a venv-prepended one) wins over the exec-scope
         // seed above — matching the host and safe-subset engines. This does NOT
-        // widen authority: `before_exec` gates the RESOLVED PROGRAM against the
+        // widen authority: `authorize_external_cmd` gates the RESOLVED PROGRAM against the
         // caveats regardless of `PATH` (brush_shell.schema.json). Nothing ambient
         // is inherited; only these explicitly-passed vars cross the boundary.
         for (key, val) in &env {
@@ -876,14 +881,9 @@ pub(crate) fn run_in_brush(
         #[cfg(unix)]
         let cmd = crate::with_posix_command_discovery(&cmd);
         let result = shell.run_dash_c_command(cmd).await.map_err(|e| {
-            // FIX 2: the interceptor's `before_command` answers a cancelled
-            // run with a TERMINATING `CommandDenied`, which the interpreter
-            // propagates out of the run instead of folding into an exit
-            // status an enclosing loop would shrug off. That is the only
-            // terminating error we can provoke, so it is exactly this run's
-            // clean cancellation.
+            // A policy-marked terminating error must retain its actual reason.
             if e.is_terminating() {
-                ToolError::denied("brush run cancelled (timeout or interrupt)")
+                ToolError::denied(format!("brush run terminated: {e}"))
             } else {
                 ToolError::Exec(brush_io("run command", &e))
             }
@@ -1013,7 +1013,7 @@ mod schema_tests {
 /// process to exercise its per-run cancellation hook; production timeout
 /// supervision instead terminates the dedicated worker from outside. They are
 /// real-spawn by nature, with no mock. Unix-only for the fixed `/bin/*` external
-/// paths that force the `before_exec` funnel.
+/// paths that force the `authorize_external_cmd` funnel.
 #[cfg(all(test, unix))]
 mod cancel_tests {
     use super::*;
@@ -1088,7 +1088,7 @@ mod cancel_tests {
     }
 
     /// A pre-tripped flag makes the run abort at the very first external-spawn
-    /// boundary (`before_exec`) instead of completing — and the abort is recorded
+    /// boundary (`authorize_external_cmd`) instead of completing — and the abort is recorded
     /// as a structured `exec` denial, i.e. it REFUSED the spawn (OCAP-preserving),
     /// never allowed one.
     #[test]
@@ -1123,7 +1123,7 @@ mod cancel_tests {
     /// (report open-Q #4) — returning a cancellation error rather than panicking.
     ///
     /// Hermetic by construction: the caveats grant no exec authority, so a loop
-    /// body that *is* an external is refused at `before_exec` (a cheap recorded
+    /// body that *is* an external is refused at `authorize_external_cmd` (a cheap recorded
     /// denial, no real subprocess) while still cycling the interpreter.
     ///
     /// Returns the recorded denials so a caller can assert on them.
@@ -1157,7 +1157,7 @@ mod cancel_tests {
             "the {what} loop should still be spinning before cancel"
         );
 
-        // Trip the flag: the next `before_command` observes it and terminates.
+        // Trip the flag: the next `pre_simple_cmd` observes it and terminates.
         cancel.store(true, Ordering::SeqCst);
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1181,9 +1181,9 @@ mod cancel_tests {
     }
 
     /// **The headline bound.** A loop of PURE BUILTINS reaches no external-spawn
-    /// and no file-open boundary, so before `before_command` existed it had no
+    /// and no file-open boundary, so before `pre_simple_cmd` existed it had no
     /// observation point at all: the timeout fired, the caller got exit 124, and
-    /// the detached worker span a CPU until process exit. `before_command` fires
+    /// the detached worker span a CPU until process exit. `pre_simple_cmd` fires
     /// once per command — builtins included — and its `Deny` terminates the run
     /// instead of being folded into an exit status the enclosing loop shrugs off.
     #[test]
@@ -1192,7 +1192,7 @@ mod cancel_tests {
     }
 
     /// The external-command shape: unchanged behavior, now observed one hook
-    /// earlier (`before_command` precedes `before_exec` on every path).
+    /// earlier (`pre_simple_cmd` precedes `authorize_external_cmd` on every path).
     #[test]
     fn tripping_cancel_stops_a_loop_of_an_external_command() {
         assert_loop_is_cancellable(
@@ -1206,9 +1206,9 @@ mod cancel_tests {
     /// CARRIED util (`cat`, registered as a shim builtin) must remain
     /// cancellable — the same property the shapes above pin.
     ///
-    /// This now holds for the strongest reason: `before_command` fires for the
+    /// This now holds for the strongest reason: `pre_simple_cmd` fires for the
     /// shim itself, so cancellation no longer depends on the shim's re-exec
-    /// crossing `before_exec`. It remains a regression guard for the carried
+    /// crossing `authorize_external_cmd`. It remains a regression guard for the carried
     /// re-exec path: the denial assertion below pins that a carried utility
     /// crosses the leash.
     #[cfg(feature = "carried-coreutils")]

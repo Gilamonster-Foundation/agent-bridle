@@ -31,12 +31,12 @@ verifier-webauthn-es256 = ["agent-bridle-core/verifier-webauthn-es256"]
 # the `"shell"` name). Off by default.
 host-shell = ["dep:agent-bridle-tool-shell", "agent-bridle-tool-shell/host-shell"]
 # The carried brush engine (agent-bridle#20 / Track 2): exposes `BrushShellTool`,
-# a bash-in-Rust shell run in a dedicated sandboxed worker. Its
-# CommandInterceptor provides the worker-local L2 leash; when the effective
+# a bash-in-Rust shell run in a dedicated sandboxed worker. Its static filters
+# (`CaveatInterceptor`) provide the worker-local L2 leash; when the effective
 # caveats engage an available L3 backend, the worker and descendants inherit it.
 # Complementary to `shell` (ADR 0005 D2 seam); the embedder selects it at
-# registry construction. Off by default. Uses the temporary `brush-ocap-*` fork
-# published to crates.io; retire once reubeno/brush#1184 ships upstream.
+# registry construction. Off by default. Uses the temporary `brush-ocap-*`
+# prereleases on crates.io; retire them once reubeno/brush#1314 ships upstream.
 brush = ["dep:agent-bridle-tool-shell", "agent-bridle-tool-shell/brush"]
 # Carried coreutils (issue #206): the Brush engine carries bundled uu_* coreutils
 # so an embedded shell runs `ls`/`cat`/… with no host tools. This is the facade's

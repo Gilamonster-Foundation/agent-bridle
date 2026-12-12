@@ -11,18 +11,19 @@ mod execution;
 
 /// Which kind of capability operation the leash refused.
 ///
-/// Mirrors the brush `CommandInterceptor` hooks: an `exec` denial comes from
-/// `before_exec` (an out-of-scope program, including a path-separator-spelled
-/// one like `/bin/rm`), an `open` denial from `before_open` (a redirection or
-/// `source` target outside `fs_read`/`fs_write`). A `net` denial comes from the
+/// Mirrors Brush's static filters: an `exec` denial comes from
+/// `authorize_external_cmd` (an out-of-scope program or carried utility,
+/// including a path-separator-spelled one like `/bin/rm`), an `open` denial
+/// from `pre_open_file` (a redirection or `source` target outside
+/// `fs_read`/`fs_write`). A `net` denial comes from the
 /// loopback egress proxy refusing an out-of-allow-list host (#196) — the one
 /// axis observed *during* the run rather than at pre-spawn admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenialKind {
-    /// An external command spawn was denied (`before_exec`).
+    /// An external command spawn was denied (`authorize_external_cmd`).
     Exec,
-    /// A file open (redirection/`source`) was denied (`before_open`).
+    /// A file open (redirection/`source`) was denied (`pre_open_file`).
     Open,
     /// A network egress to an out-of-allow-list host was refused by the egress
     /// proxy (#196). The [`Denial::target`] is the CONNECT host, so a consumer

@@ -27,7 +27,7 @@
 //!
 //! Cribbed from our brush fork's `brush-shell/src/bundled.rs` (same license); to
 //! be upstreamed to reubeno/brush as the dispatch-as-a-library follow-up to the
-//! CommandInterceptor hook (reubeno/brush#1184).
+//! static command filters (reubeno/brush#1314).
 
 #[cfg(feature = "carried-coreutils")]
 use std::collections::HashMap;
@@ -71,7 +71,10 @@ use brush_core::extensions::ShellExtensions;
     feature = "carried-coreutils",
     any(target_os = "linux", target_os = "macos")
 ))]
-use brush_core::extensions::{CommandInterceptor, ExecDecision, OpenDecision};
+use brush_core::filter::{
+    CmdExecFilter, ExternalCmdOutput, ExternalCmdParams, FileOpenAccess, FileOpenFilter,
+    FileOpenParams, PostFilterResult, PreFilterResult,
+};
 use brush_core::ExecutionExitCode;
 
 /// The leading flag that signals a bundled-command dispatch. Deliberately
@@ -85,7 +88,7 @@ pub const DISPATCH_FLAG: &str = "--invoke-bundled";
 /// over a fresh private socket whose actual peer is the same executable and
 /// whose challenge response binds the exact utility argv.
 #[cfg(feature = "carried-coreutils")]
-const LIVE_PARENT_FLAG: &str = "--agent-bridle-live-parent-v1";
+pub(crate) const LIVE_PARENT_FLAG: &str = "--agent-bridle-live-parent-v1";
 
 /// Signature of a bundled command's entry point — matches `uu_*::uumain`.
 #[cfg(feature = "carried-coreutils")]
@@ -256,10 +259,9 @@ fn shim_content(
 }
 
 /// Builtin execute function shared by all shims: re-exec the running executable
-/// as `<self> --invoke-bundled <name> <args>`. The path separator in the exe
-/// path routes `SimpleCommand::execute` straight to the external-exec path
-/// (which funnels through the `before_exec` interceptor — the leash still holds)
-/// and inherits the shell's redirection state.
+/// as `<self> --invoke-bundled <name> <args>`. This private spawn uses the same
+/// transform and final authorization filters as normal external commands, then
+/// attaches the authenticated channel and inherits the shell's redirections.
 #[cfg(feature = "carried-coreutils")]
 fn shim_execute<SE: ShellExtensions>(
     context: ExecutionContext<'_, SE>,
@@ -295,106 +297,151 @@ fn shim_execute<SE: ShellExtensions>(
             child_args.push(LIVE_PARENT_FLAG.to_string());
             child_args.extend(user_args.iter().cloned());
 
-            // This custom spawn remains behind the same Brush interceptor decision
-            // as an ordinary external command. Its fd 2 is a fresh duplex socket:
-            // the child authenticates its actual parent and the parent authenticates
-            // the actual frame sender before either side accepts the exact argv.
-            if let ExecDecision::Deny(reason) = context
-                .shell
-                .command_interceptor()
-                .before_exec(&exe_path, &child_args)
-            {
-                return Err(brush_core::ErrorKind::ExecDenied(bundled_name, reason).into());
-            }
-            for arg in &user_args {
-                let path = std::path::Path::new(arg);
-                if crate::caveat_interceptor::is_private_descriptor_path(path) {
-                    if let OpenDecision::Deny(reason) =
-                        context.shell.command_interceptor().before_open(path, false)
-                    {
-                        return Err(brush_core::ErrorKind::ExecDenied(
-                            bundled_name.clone(),
-                            reason,
-                        )
-                        .into());
-                    }
-                }
-            }
-
-            let mut cmd = commands::compose_std_command(
-                &context,
+            let command = commands::compose_external_command(
+                context.shell,
                 &exe_path,
                 &bundled_name,
                 &child_args,
                 false,
-            )?;
-            let (parent_control, child_control) =
-                UnixStream::pair().map_err(brush_core::Error::from)?;
-            crate::private_control::prepare_carried_parent(&parent_control)
-                .map_err(|error| brush_core::Error::from(std::io::Error::other(error)))?;
-            let child_control = OwnedFd::from(child_control);
-            cmd.stderr(std::process::Stdio::from(child_control));
-            // #319: close ambient descriptors >= 3 in the child. The authenticated
-            // control channel rides in as stderr (fd 2) and is preserved; only
-            // un-delegated ambient capabilities are closed. Enforced on Linux
-            // (close_range) and macOS (planned FD_CLOEXEC sweep, refusing the
-            // spawn when the descriptor universe cannot be bounded, #352).
-            #[cfg(unix)]
-            agent_bridle_fdguard::deny_inherited_fds(&mut cmd);
-            let mut child = cmd.spawn().map_err(|error| {
-                brush_core::ErrorKind::FailedToExecuteCommand(bundled_name.clone(), error)
-            })?;
-            // `Command` retains the configured child endpoint after `spawn` on
-            // some standard-library implementations. Drop it before authentication
-            // so model-visible code cannot inherit or duplicate that endpoint.
-            drop(cmd);
-
-            let identity_args: Vec<OsString> = user_args.into_iter().map(OsString::from).collect();
-            let identity =
-                crate::private_control::carried_identity(bundled_name.as_ref(), &identity_args);
-            let child_pid = child.id();
-            let mut child_stderr = match crate::private_control::authorize_carried_child(
-                parent_control,
-                child_pid,
-                &identity,
-            ) {
-                Ok(stderr) => stderr,
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(std::io::Error::other(format!(
-                        "carried command private authentication failed: {error}"
-                    ))
-                    .into());
+            );
+            let filter = context.shell.cmd_exec_filter().clone();
+            let params =
+                ExternalCmdParams::with_original_command(context.shell, &bundled_name, command);
+            let params = match filter.pre_external_cmd(params).await {
+                PreFilterResult::Continue(params) => params,
+                PreFilterResult::Return(output) => return wait_filtered_output(output).await,
+                _ => {
+                    return brush_core::error::unimp(
+                        "unrecognized carried-command filter result; refusing private dispatch",
+                    );
                 }
             };
+            filter.authorize_external_cmd(&params).await?;
+            // Bind the private authentication frame to the final program/argv.
+            // A filter may change utility arguments but cannot repurpose this
+            // authenticated transport as a launch path for another executable.
+            let protocol_args: Vec<String> = params
+                .command
+                .args()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let bundled_name = logical_carried_command(
+                &params.command.program().to_string_lossy(), &protocol_args,
+            ).ok_or_else(|| crate::caveat_interceptor::exec_denied(
+                &bundled_name,
+                "transformed carried command no longer identifies the authenticated utility protocol"
+                    .to_string(),
+            ))?;
+            let identity_args = params.command.args()[3..].to_vec();
+            let output: ExternalCmdOutput = async {
+                for arg in &identity_args {
+                    let path = std::path::Path::new(arg);
+                    if crate::caveat_interceptor::is_private_descriptor_path(path) {
+                        context
+                            .shell
+                            .file_open_filter()
+                            .pre_open_file(FileOpenParams::new(
+                                context.shell,
+                                path,
+                                path,
+                                FileOpenAccess::Read,
+                            ))
+                            .map_err(|error| {
+                                crate::caveat_interceptor::open_refuses_exec(&bundled_name, error)
+                            })?;
+                    }
+                }
+                // Preserve the exact authorized env, cwd, argv0 and argv. Only
+                // descriptors are attached after final authorization.
+                let mut cmd = commands::compose_filtered_std_command(&context, params.command)?;
+                let (parent_control, child_control) =
+                    UnixStream::pair().map_err(brush_core::Error::from)?;
+                crate::private_control::prepare_carried_parent(&parent_control)
+                    .map_err(|error| brush_core::Error::from(std::io::Error::other(error)))?;
+                let child_control = OwnedFd::from(child_control);
+                cmd.stderr(std::process::Stdio::from(child_control));
+                // #319: close ambient descriptors >= 3 in the child. The authenticated
+                // control channel rides in as stderr (fd 2) and is preserved; only
+                // un-delegated ambient capabilities are closed. Enforced on Linux
+                // (close_range) and macOS (planned FD_CLOEXEC sweep, refusing the
+                // spawn when the descriptor universe cannot be bounded, #352).
+                #[cfg(unix)]
+                agent_bridle_fdguard::deny_inherited_fds(&mut cmd);
+                let mut child = cmd.spawn().map_err(|error| {
+                    brush_core::ErrorKind::FailedToExecuteCommand(bundled_name.clone(), error)
+                })?;
+                // `Command` retains the configured child endpoint after `spawn` on
+                // some standard-library implementations. Drop it before authentication
+                // so model-visible code cannot inherit or duplicate that endpoint.
+                drop(cmd);
 
-            // Authentication consumed only binary frames. From here on the socket
-            // is a transparent proxy for the utility's actual stderr. Stdin and
-            // stdout retain the redirection state composed by Brush.
-            let mut command_stderr = context.stderr();
-            let stderr_proxy = std::thread::spawn(move || {
-                let _ = std::io::copy(&mut child_stderr, &mut command_stderr);
-            });
+                let identity =
+                    crate::private_control::carried_identity(bundled_name.as_ref(), &identity_args);
+                let child_pid = child.id();
+                let mut child_stderr = match crate::private_control::authorize_carried_child(
+                    parent_control,
+                    child_pid,
+                    &identity,
+                ) {
+                    Ok(stderr) => stderr,
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(std::io::Error::other(format!(
+                            "carried command private authentication failed: {error}"
+                        ))
+                        .into());
+                    }
+                };
 
-            let status = tokio::task::spawn_blocking(move || child.wait())
-                .await
-                .map_err(|error| {
-                    brush_core::Error::from(std::io::Error::other(format!(
-                        "join carried command: {error}"
-                    )))
-                })?
-                .map_err(brush_core::Error::from)?;
-            let _ = stderr_proxy.join();
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "shell exit status is conventionally the low 8 bits"
-            )]
-            let exit_code = status.code().map_or(127, |code| (code & 0xff) as u8);
-            Ok(brush_core::ExecutionResult::new(exit_code))
+                // Authentication consumed only binary frames. From here on the socket
+                // is a transparent proxy for the utility's actual stderr. Stdin and
+                // stdout retain the redirection state composed by Brush.
+                let mut command_stderr = context.stderr();
+                let stderr_proxy = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut child_stderr, &mut command_stderr);
+                });
+
+                let status = tokio::task::spawn_blocking(move || child.wait())
+                    .await
+                    .map_err(|error| {
+                        brush_core::Error::from(std::io::Error::other(format!(
+                            "join carried command: {error}"
+                        )))
+                    })?
+                    .map_err(brush_core::Error::from)?;
+                let _ = stderr_proxy.join();
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "shell exit status is conventionally the low 8 bits"
+                )]
+                let exit_code = status.code().map_or(127, |code| (code & 0xff) as u8);
+                Ok(brush_core::ExecutionResult::new(exit_code).into())
+            }
+            .await;
+            match filter.post_external_cmd(output).await {
+                PostFilterResult::Return(output) => wait_filtered_output(output).await,
+                _ => brush_core::error::unimp("unrecognized carried-command post-filter result"),
+            }
         }
     })
+}
+
+#[cfg(all(
+    feature = "carried-coreutils",
+    any(target_os = "linux", target_os = "macos")
+))]
+async fn wait_filtered_output(
+    output: ExternalCmdOutput,
+) -> Result<brush_core::ExecutionResult, brush_core::Error> {
+    match output?.wait().await? {
+        brush_core::results::ExecutionWaitResult::Completed(result) => Ok(result),
+        brush_core::results::ExecutionWaitResult::Stopped(_) => {
+            brush_core::error::unimp("filter returned a stopped process from carried dispatch")
+        }
+    }
 }
 
 /// A [`Registration`] for the shim builtin (reused for every bundled name).

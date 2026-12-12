@@ -1,17 +1,11 @@
 //! [`CaveatInterceptor`] — the worker-local capability hook for free-form shell.
 //!
-//! Upstream brush 0.5 cannot be gated by a cleared `PATH` + a builtin
-//! allow-list: any command whose name contains a path separator (e.g.
-//! `/bin/rm`, `./payload`) bypasses both `PATH` and the builtin table and runs
-//! directly (DESIGN §6). Our brush fork closes this by exposing
-//! [`brush_core::extensions::CommandInterceptor`], whose `before_exec` /
-//! `before_open` hooks fire at the **single external-spawn funnel** and at
-//! `Shell::open_file`, so Brush-originated operations cannot bypass the L2 gate
-//! merely by spelling a command or redirect differently. Once an admitted
-//! external program runs, its own opens and delegated children do not re-enter
-//! these hooks; the worker's inherited L3 boundary is their confinement.
-//! A third hook, `before_command`, fires once per command — builtins included —
-//! and is where **cancellation** is observed; see the impl below.
+//! Static [`CmdExecFilter`] and [`FileOpenFilter`] policies gate the final
+//! external command and every shell-originated file open. Execution admission
+//! follows command transformations and checks the final program, not its source
+//! spelling or argv[0]. A simple-command filter observes cancellation even for
+//! builtin-only loops. Admitted external programs do not re-enter these filters
+//! for their own opens or descendants; their inherited L3 boundary confines them.
 //!
 //! [`CaveatInterceptor`] carries one invocation's **effective** caveats (the
 //! `ToolContext` minted by the gate) and delegates every decision to the
@@ -27,7 +21,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_bridle_core::{Denial, DenialKind, ToolContext};
-use brush_core::extensions::{CommandDecision, CommandInterceptor, ExecDecision, OpenDecision};
+use brush_core::extensions::ShellExtensions;
+use brush_core::filter::{
+    CmdExecFilter, ExternalCmdParams, FileOpenAccess, FileOpenFilter, FileOpenParams,
+    PreFilterResult, SimpleCmdOutput, SimpleCmdParams,
+};
 
 /// Whether a path names the process descriptor namespace rather than a normal
 /// filesystem object.
@@ -102,15 +100,14 @@ pub(crate) type DenialSink = Arc<Mutex<Vec<Denial>>>;
 ///    nothing.
 /// 3. **Only `Allow` is memoized.** Denials are recomputed and re-recorded every
 ///    time, exactly as before, so the denial log and its telemetry are unchanged.
-/// 4. **Cancellation is observed strictly earlier.** `before_command` fires (and
-///    terminates a cancelled run) before control can ever reach `before_exec`,
-///    so no memoized `Allow` can outlive a cancellation. See `before_command`.
+/// 4. **Cancellation is checked before the memo.** Both the simple-command
+///    filter and final authorization observe the invocation's cancellation flag.
 ///
 /// `Arc<Mutex<_>>` for the same reason as [`DenialSink`]: brush clones the
 /// interceptor internally, and every clone must consult the one shared memo.
 pub(crate) type AllowCache = Arc<Mutex<HashSet<String>>>;
 
-/// A brush [`CommandInterceptor`] that enforces an invocation's effective
+/// A brush command and file-open policy that enforces an invocation's effective
 /// caveats inside the dedicated Brush worker **and records each denial it
 /// makes** into a shared sink.
 ///
@@ -138,8 +135,8 @@ pub struct CaveatInterceptor {
     /// it never reaches a live shell).
     sink: Option<DenialSink>,
     /// Per-run cancellation flag (FIX 2). When an outer caller (the wall-clock
-    /// timeout, or a future interrupt) trips this, the next `before_command` —
-    /// or `before_open`, for a redirect opened outside any command — terminates
+    /// timeout, or a future interrupt) trips this, the next `pre_simple_cmd` —
+    /// or `pre_open_file`, for a redirect opened outside any command — terminates
     /// the run. `None` (the default) means "no cancellation wired".
     cancel: Option<Arc<AtomicBool>>,
     /// Per-invocation memo of programs already admitted under `cx` (B1.3).
@@ -186,7 +183,7 @@ impl CaveatInterceptor {
     }
 
     /// Wire a per-run cancellation flag (FIX 2). When tripped, the next
-    /// `before_command` terminates the run.
+    /// `pre_simple_cmd` terminates the run.
     #[must_use]
     pub(crate) fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
@@ -227,25 +224,25 @@ impl CaveatInterceptor {
     }
 }
 
-impl CommandInterceptor for CaveatInterceptor {
+impl CaveatInterceptor {
     /// **The cancellation seam.** Fires once per command — builtin, function,
     /// and external alike — so a run can be stopped wherever it is, and returns
     /// a `Deny` that *terminates* the run rather than becoming an exit status an
     /// enclosing loop would shrug off (`brush_core::error::Error::is_terminating`).
     ///
     /// This is what bounds a PURE-BUILTIN runaway (`while true; do :; done`),
-    /// which reaches neither the external-spawn funnel (`before_exec`) nor the
-    /// file-open one (`before_open`) and so had no observation point at all.
+    /// which reaches neither the external-spawn funnel (`authorize_external_cmd`) nor the
+    /// file-open one (`pre_open_file`) and so had no observation point at all.
     ///
-    /// It makes **no capability decision**: admission stays in `before_exec` /
-    /// `before_open`, which have the resolved program path and the canonicalized
+    /// It makes **no capability decision**: admission stays in `authorize_external_cmd` /
+    /// `pre_open_file`, which have the resolved program path and the canonicalized
     /// file path this hook does not. Uncancelled runs always `Allow` — the hot
     /// path is one relaxed atomic load, no allocation.
-    fn before_command(&self, name: &str) -> CommandDecision {
+    fn check_cancelled(&self, name: &str) -> Result<(), brush_core::Error> {
         if self.is_cancelled() {
-            return CommandDecision::Deny(self.cancelled(DenialKind::Exec, name));
+            return Err(cancelled_error(self.cancelled(DenialKind::Exec, name)));
         }
-        CommandDecision::Allow
+        Ok(())
     }
 
     /// Deny unless the effective `exec` caveat allows `program`.
@@ -259,13 +256,10 @@ impl CommandInterceptor for CaveatInterceptor {
     /// neither `rm` nor `/bin/rm` is granted (the path-separator bypass stays
     /// closed at the funnel).
     ///
-    /// Carries no cancellation check: `before_command` fires first on *every*
-    /// path that reaches here (`ExecutionContext::execute` consults it before
-    /// dispatching to `execute_via_external`, the sole caller of the
-    /// `before_exec` site), so a cancelled run is already terminated. That is
-    /// also what keeps the allow memo below sound —
-    /// `memoized_allow_does_not_outlive_cancellation` pins it.
-    fn before_exec(&self, program: &str, args: &[String]) -> ExecDecision {
+    /// Cancellation is checked before the memo even when a custom carried
+    /// dispatch calls final authorization directly.
+    fn check_exec(&self, program: &str, args: &[String]) -> Result<(), brush_core::Error> {
+        self.check_cancelled(program)?;
         #[cfg(feature = "carried-coreutils")]
         let logical = crate::coreutils_dispatch::logical_carried_command(program, args);
         #[cfg(feature = "carried-coreutils")]
@@ -273,7 +267,7 @@ impl CommandInterceptor for CaveatInterceptor {
         #[cfg(not(feature = "carried-coreutils"))]
         let _ = args;
         if self.is_memoized_allow(program) {
-            return ExecDecision::Allow;
+            return Ok(());
         }
         match &self.cx {
             Some(cx) => match cx.check_exec(program) {
@@ -282,20 +276,20 @@ impl CommandInterceptor for CaveatInterceptor {
                     // recomputed and re-recorded every time (below), so the
                     // denial log is bit-for-bit what it was before B1.3.
                     self.memoize_allow(program);
-                    ExecDecision::Allow
+                    Ok(())
                 }
                 Err(e) => {
                     let reason = e.to_string();
                     // Record the denial as a structured signal BEFORE returning.
                     self.record(DenialKind::Exec, program, &reason);
-                    ExecDecision::Deny(reason)
+                    Err(exec_denied(program, reason))
                 }
             },
             // Fail-closed default: no caveats means no authority.
             None => {
                 let reason = "no effective caveats (default interceptor); exec denied".to_string();
                 self.record(DenialKind::Exec, program, &reason);
-                ExecDecision::Deny(reason)
+                Err(exec_denied(program, reason))
             }
         }
     }
@@ -306,14 +300,16 @@ impl CommandInterceptor for CaveatInterceptor {
     /// reject paths that escape the granted scope via `..` or a symlink — that
     /// logic is the shared one in `agent-bridle-core`, reused here, not copied.
     ///
-    /// Keeps its cancellation check, unlike `before_exec`: a redirect on a
+    /// Checks cancellation before any special-path allowance: a redirect on a
     /// COMPOUND command (`while …; done > f`) is opened by the interpreter's
-    /// redirect setup, outside any command dispatch, so `before_command` is not
+    /// redirect setup, outside any command dispatch, so `pre_simple_cmd` is not
     /// provably ahead of this hook. Checked before the /dev/null allowance below
     /// so cancellation wins outright. Fail-closed and cheap.
-    fn before_open(&self, path: &Path, write: bool) -> OpenDecision {
+    fn check_open(&self, path: &Path, write: bool) -> Result<(), brush_core::Error> {
         if self.is_cancelled() {
-            return OpenDecision::Deny(self.cancelled(DenialKind::Open, path.to_string_lossy()));
+            return Err(cancelled_error(
+                self.cancelled(DenialKind::Open, path.to_string_lossy()),
+            ));
         }
         // newt#969: the standard sinks are ALWAYS-permitted write targets.
         // `2>/dev/null` is the most common idiom in shell training data, and
@@ -326,18 +322,18 @@ impl CommandInterceptor for CaveatInterceptor {
                 Some("/dev/null" | "/dev/stdout" | "/dev/stderr")
             )
         {
-            return OpenDecision::Allow;
+            return Ok(());
         }
         if is_private_descriptor_path(path) {
             let reason =
                 "raw process descriptor paths are reserved for private control".to_string();
             self.record(DenialKind::Open, path.to_string_lossy(), &reason);
-            return OpenDecision::Deny(reason);
+            return Err(permission_error(reason));
         }
         let Some(cx) = &self.cx else {
             let reason = "no effective caveats (default interceptor); open denied".to_string();
             self.record(DenialKind::Open, path.to_string_lossy(), &reason);
-            return OpenDecision::Deny(reason);
+            return Err(permission_error(reason));
         };
         let result = if write {
             cx.check_path_write(path)
@@ -345,11 +341,139 @@ impl CommandInterceptor for CaveatInterceptor {
             cx.check_path_read(path)
         };
         match result {
-            Ok(()) => OpenDecision::Allow,
+            Ok(()) => Ok(()),
             Err(e) => {
                 let reason = e.to_string();
                 self.record(DenialKind::Open, path.to_string_lossy(), &reason);
-                OpenDecision::Deny(reason)
+                Err(permission_error(reason))
+            }
+        }
+    }
+}
+
+fn permission_error(reason: String) -> brush_core::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason).into()
+}
+
+/// A refused exec reads as a command that cannot execute, so Brush exits 126
+/// and names the program, as it does for a non-executable file.
+pub(crate) fn exec_denied(program: &str, reason: String) -> brush_core::Error {
+    brush_core::ErrorKind::FailedToExecuteCommand(
+        program.to_owned(),
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason),
+    )
+    .into()
+}
+
+/// An open refused on an exec's behalf (its working directory, or a raw
+/// descriptor path a carried utility would read) refuses that exec: exit 126,
+/// naming the program. The `open` denial is already recorded. A terminating
+/// error (cancellation) is returned unchanged.
+pub(crate) fn open_refuses_exec(program: &str, error: brush_core::Error) -> brush_core::Error {
+    match error.as_io_error() {
+        Some(io) if !error.is_terminating() => exec_denied(program, io.to_string()),
+        _ => error,
+    }
+}
+
+fn cancelled_error(reason: String) -> brush_core::Error {
+    brush_core::Error::from(std::io::Error::new(std::io::ErrorKind::Interrupted, reason))
+        .into_terminating()
+}
+
+impl CmdExecFilter for CaveatInterceptor {
+    async fn pre_simple_cmd<'a, SE: ShellExtensions>(
+        &self,
+        params: SimpleCmdParams<'a, SE>,
+    ) -> PreFilterResult<SimpleCmdParams<'a, SE>, SimpleCmdOutput> {
+        match self.check_cancelled(params.command_name()) {
+            Ok(()) => PreFilterResult::Continue(params),
+            Err(error) => PreFilterResult::Return(Err(error)),
+        }
+    }
+
+    async fn authorize_external_cmd<SE: ShellExtensions>(
+        &self,
+        params: &ExternalCmdParams<'_, SE>,
+    ) -> Result<(), brush_core::Error> {
+        // A transform can replace program, cwd, argv, and environment. Admit
+        // this final launch state; original_command() and argv0 are metadata.
+        self.check_cancelled(&params.original_command().to_string_lossy())?;
+        // Only the carried protocol's fixed ASCII fields are inspected here.
+        // Actual OsString arguments and the prepared environment are forwarded
+        // unchanged by the launch path after authorization.
+        let args: Vec<String> = params
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        // A refusal names the program as `check_exec` does: a carried utility
+        // by its logical name, not the host executable it re-execs.
+        let name = || {
+            let program = params.command.program().to_string_lossy();
+            #[cfg(feature = "carried-coreutils")]
+            if let Some(logical) =
+                crate::coreutils_dispatch::logical_carried_command(&program, &args)
+            {
+                return logical;
+            }
+            program.into_owned()
+        };
+        let deny = |reason: &str| {
+            let name = name();
+            self.record(DenialKind::Exec, name.as_str(), reason);
+            exec_denied(&name, reason.to_owned())
+        };
+        let cwd = params
+            .command
+            .current_dir()
+            .filter(|cwd| cwd.is_absolute())
+            .ok_or_else(|| {
+                deny("final executable requires an explicit absolute working directory")
+            })?;
+        self.check_open(cwd, false)
+            .map_err(|error| open_refuses_exec(&name(), error))?;
+        if !params.command.env_clear() {
+            return Err(deny(
+                "final executable must not inherit the worker's ambient environment",
+            ));
+        }
+        // Only a transform delegates descriptors, and this interceptor has none.
+        #[cfg(unix)]
+        if !params.command.delegated_fds().is_empty() {
+            return Err(deny(
+                "final executable must not receive delegated descriptors",
+            ));
+        }
+        let supplied = Path::new(params.command.program());
+        let program = if supplied.is_absolute() {
+            supplied.to_path_buf()
+        } else if supplied.components().count() > 1 {
+            cwd.join(supplied).components().collect()
+        } else {
+            return Err(deny(
+                "final executable is unresolved; an explicit program path is required",
+            ));
+        };
+        let program = program
+            .to_str()
+            .ok_or_else(|| deny("executable path is not representable by the exec grant"))?;
+        self.check_exec(program, &args)
+    }
+}
+
+impl FileOpenFilter for CaveatInterceptor {
+    fn pre_open_file<SE: ShellExtensions>(
+        &self,
+        params: FileOpenParams<'_, SE>,
+    ) -> Result<(), brush_core::Error> {
+        match params.access {
+            FileOpenAccess::Read => self.check_open(params.path, false),
+            FileOpenAccess::Write => self.check_open(params.path, true),
+            FileOpenAccess::ReadWrite => {
+                self.check_open(params.path, false)?;
+                self.check_open(params.path, true)
             }
         }
     }
@@ -401,30 +525,18 @@ mod tests {
     #[test]
     fn default_is_fail_closed() {
         let interceptor = CaveatInterceptor::default();
-        assert!(matches!(
-            interceptor.before_exec("echo", &[]),
-            ExecDecision::Deny(_)
-        ));
-        assert!(matches!(
-            interceptor.before_open(Path::new("/tmp"), false),
-            OpenDecision::Deny(_)
-        ));
+        assert!(interceptor.check_exec("echo", &[]).is_err());
+        assert!(interceptor.check_open(Path::new("/tmp"), false).is_err());
     }
 
     #[test]
-    fn before_exec_allows_in_scope_denies_out_of_scope() {
+    fn exec_allows_in_scope_denies_out_of_scope() {
         let (interceptor, sink) = interceptor_with_sink(Caveats {
             exec: Scope::only(["echo".to_string()]),
             ..Caveats::top()
         });
-        assert!(matches!(
-            interceptor.before_exec("echo", &[]),
-            ExecDecision::Allow
-        ));
-        assert!(matches!(
-            interceptor.before_exec("rm", &["-rf".to_string()]),
-            ExecDecision::Deny(_)
-        ));
+        assert!(matches!(interceptor.check_exec("echo", &[]), Ok(())));
+        assert!(interceptor.check_exec("rm", &["-rf".to_string()]).is_err());
         // An Allow records nothing; only the Deny is in the sink.
         let recorded = drain(&sink);
         assert_eq!(
@@ -438,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn before_exec_denies_path_separator_spelled_command() {
+    fn exec_denies_path_separator_spelled_command() {
         // The load-bearing case the hook exists for: `/bin/rm` is denied because
         // `/bin/rm` is not within `exec: Only{echo}` — the path-separator bypass
         // is closed, since the hook fires even for path-separator commands.
@@ -446,10 +558,9 @@ mod tests {
             exec: Scope::only(["echo".to_string()]),
             ..Caveats::top()
         });
-        assert!(matches!(
-            interceptor.before_exec("/bin/rm", &["-rf".to_string()]),
-            ExecDecision::Deny(_)
-        ));
+        assert!(interceptor
+            .check_exec("/bin/rm", &["-rf".to_string()])
+            .is_err());
         // The denial records the path-separator program verbatim.
         let recorded = drain(&sink);
         assert_eq!(recorded.len(), 1);
@@ -465,10 +576,7 @@ mod tests {
             exec: Scope::only(["echo".to_string()]),
             ..Caveats::top()
         });
-        assert!(matches!(
-            interceptor.before_exec("echo", &[]),
-            ExecDecision::Allow
-        ));
+        assert!(matches!(interceptor.check_exec("echo", &[]), Ok(())));
         assert!(drain(&sink).is_empty(), "an Allow must record nothing");
     }
 
@@ -479,27 +587,18 @@ mod tests {
         // interceptor), the three standard sinks stay writable; everything
         // else keeps failing closed.
         let i = CaveatInterceptor::default();
+        assert!(matches!(i.check_open(Path::new("/dev/null"), true), Ok(())));
         assert!(matches!(
-            i.before_open(Path::new("/dev/null"), true),
-            OpenDecision::Allow
+            i.check_open(Path::new("/dev/stdout"), true),
+            Ok(())
         ));
         assert!(matches!(
-            i.before_open(Path::new("/dev/stdout"), true),
-            OpenDecision::Allow
-        ));
-        assert!(matches!(
-            i.before_open(Path::new("/dev/stderr"), true),
-            OpenDecision::Allow
+            i.check_open(Path::new("/dev/stderr"), true),
+            Ok(())
         ));
         // Not a general /dev grant, and reads are unaffected by the whitelist.
-        assert!(matches!(
-            i.before_open(Path::new("/dev/sda"), true),
-            OpenDecision::Deny(_)
-        ));
-        assert!(matches!(
-            i.before_open(Path::new("/etc/passwd"), true),
-            OpenDecision::Deny(_)
-        ));
+        assert!(i.check_open(Path::new("/dev/sda"), true).is_err());
+        assert!(i.check_open(Path::new("/etc/passwd"), true).is_err());
     }
 
     #[test]
@@ -513,22 +612,19 @@ mod tests {
             "/proc/1234/fd/5",
         ] {
             assert!(
-                matches!(
-                    interceptor.before_open(Path::new(path), false),
-                    OpenDecision::Deny(_)
-                ),
+                interceptor.check_open(Path::new(path), false).is_err(),
                 "{path} must not duplicate a private descriptor"
             );
         }
         assert_eq!(drain(&sink).len(), 5);
         assert!(matches!(
-            interceptor.before_open(Path::new("/proc/self/status"), false),
-            OpenDecision::Allow
+            interceptor.check_open(Path::new("/proc/self/status"), false),
+            Ok(())
         ));
     }
 
     #[test]
-    fn before_open_write_uses_fs_write_axis() {
+    fn open_write_uses_fs_write_axis() {
         let dir = std::env::temp_dir();
         let (interceptor, _sink) = interceptor_with_sink(Caveats {
             fs_write: Scope::only([dir.to_string_lossy().into_owned()]),
@@ -536,24 +632,23 @@ mod tests {
         });
         // A new file under the allowed dir: write allowed.
         assert!(matches!(
-            interceptor.before_open(&dir.join("ab-interceptor-ok.txt"), true),
-            OpenDecision::Allow
+            interceptor.check_open(&dir.join("ab-interceptor-ok.txt"), true),
+            Ok(())
         ));
         // Clearly outside the allowed dir: write denied.
-        assert!(matches!(
-            interceptor.before_open(Path::new("/etc/shadow"), true),
-            OpenDecision::Deny(_)
-        ));
+        assert!(interceptor
+            .check_open(Path::new("/etc/shadow"), true)
+            .is_err());
     }
 
     #[test]
-    fn before_open_denial_is_recorded_as_open_kind() {
+    fn open_denial_is_recorded_as_open_kind() {
         let dir = std::env::temp_dir();
         let (interceptor, sink) = interceptor_with_sink(Caveats {
             fs_write: Scope::only([dir.to_string_lossy().into_owned()]),
             ..Caveats::top()
         });
-        let _ = interceptor.before_open(Path::new("/etc/shadow"), true);
+        let _ = interceptor.check_open(Path::new("/etc/shadow"), true);
         let recorded = drain(&sink);
         assert_eq!(recorded.len(), 1, "one open denial expected: {recorded:?}");
         assert_eq!(recorded[0].kind, DenialKind::Open);
@@ -571,14 +666,8 @@ mod tests {
             ..Caveats::top()
         });
         for _ in 0..5 {
-            assert!(matches!(
-                interceptor.before_exec("echo", &[]),
-                ExecDecision::Allow
-            ));
-            assert!(matches!(
-                interceptor.before_exec("rm", &[]),
-                ExecDecision::Deny(_)
-            ));
+            assert!(matches!(interceptor.check_exec("echo", &[]), Ok(())));
+            assert!(interceptor.check_exec("rm", &[]).is_err());
         }
     }
 
@@ -592,7 +681,7 @@ mod tests {
             ..Caveats::top()
         });
         for _ in 0..5 {
-            let _ = interceptor.before_exec("rm", &[]);
+            let _ = interceptor.check_exec("rm", &[]);
         }
         let recorded = drain(&sink);
         assert_eq!(
@@ -614,10 +703,7 @@ mod tests {
             ..Caveats::top()
         });
         // Warm the permissive interceptor's memo.
-        assert!(matches!(
-            permissive.before_exec("echo", &[]),
-            ExecDecision::Allow
-        ));
+        assert!(matches!(permissive.check_exec("echo", &[]), Ok(())));
 
         // A DIFFERENT invocation, whose caveats do not grant `echo`.
         let (restrictive, sink) = interceptor_with_sink(Caveats {
@@ -625,7 +711,7 @@ mod tests {
             ..Caveats::top()
         });
         assert!(
-            matches!(restrictive.before_exec("echo", &[]), ExecDecision::Deny(_)),
+            restrictive.check_exec("echo", &[]).is_err(),
             "a memoized Allow must never cross into an invocation with different caveats"
         );
         assert_eq!(drain(&sink).len(), 1, "and the denial is recorded");
@@ -640,19 +726,13 @@ mod tests {
             exec: Scope::only(["echo".to_string()]),
             ..Caveats::top()
         });
-        assert!(matches!(
-            interceptor.before_exec("echo", &[]),
-            ExecDecision::Allow
-        ));
+        assert!(matches!(interceptor.check_exec("echo", &[]), Ok(())));
         let clone = interceptor.clone();
         assert!(
             clone.is_memoized_allow("echo"),
             "a clone must see the memo its sibling warmed"
         );
-        assert!(matches!(
-            clone.before_exec("echo", &[]),
-            ExecDecision::Allow
-        ));
+        assert!(matches!(clone.check_exec("echo", &[]), Ok(())));
     }
 
     /// The fail-closed default keeps no memo and still denies everything.
@@ -660,20 +740,14 @@ mod tests {
     fn default_interceptor_memoizes_nothing() {
         let interceptor = CaveatInterceptor::default();
         for _ in 0..3 {
-            assert!(matches!(
-                interceptor.before_exec("echo", &[]),
-                ExecDecision::Deny(_)
-            ));
+            assert!(interceptor.check_exec("echo", &[]).is_err());
         }
         assert!(!interceptor.is_memoized_allow("echo"));
     }
 
     /// **The cancellation-ordering guard.** A program already memoized as
-    /// allowed must not outlive a cancellation. The memo lives in `before_exec`,
-    /// which brush only reaches AFTER `before_command` has allowed the same
-    /// command — so a cancelled run is terminated one hook earlier and the memo
-    /// is never consulted. Without that ordering, the very loop the memo speeds
-    /// up would become uncancellable from its second iteration onward.
+    /// allowed must not outlive a cancellation, including custom dispatch that
+    /// enters final authorization directly.
     #[test]
     fn memoized_allow_does_not_outlive_cancellation() {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -682,21 +756,18 @@ mod tests {
             .with_cancel(Arc::clone(&cancel));
 
         // Warm the memo: `/bin/echo` is now a memoized Allow.
-        assert!(matches!(
-            interceptor.before_exec("/bin/echo", &[]),
-            ExecDecision::Allow
-        ));
+        assert!(matches!(interceptor.check_exec("/bin/echo", &[]), Ok(())));
         assert!(interceptor.is_memoized_allow("/bin/echo"));
 
-        // Trip cancellation; the gate the memoized program must pass first is
-        // `before_command`, and it terminatingly refuses.
+        // Trip cancellation; even direct final admission must terminate before
+        // consulting a previously warmed allow memo.
         cancel.store(true, Ordering::SeqCst);
         assert!(
-            matches!(
-                interceptor.before_command("/bin/echo"),
-                CommandDecision::Deny(_)
-            ),
-            "a cancelled run must be denied even for a memoized-Allow program"
+            interceptor
+                .check_exec("/bin/echo", &[])
+                .unwrap_err()
+                .is_terminating(),
+            "a cancelled run must terminate even for a memoized-Allow program"
         );
 
         // The cancellation is recorded as a structured exec denial — the memo
@@ -706,16 +777,257 @@ mod tests {
         assert_eq!(recorded[0].kind, DenialKind::Exec);
     }
 
-    /// An uncancelled run's `before_command` makes no capability decision: it
-    /// allows everything, leaving admission to `before_exec`/`before_open`.
+    /// An uncancelled run's `pre_simple_cmd` makes no capability decision: it
+    /// allows everything, leaving admission to `authorize_external_cmd`/`pre_open_file`.
     #[test]
-    fn before_command_allows_when_not_cancelled() {
+    fn simple_command_allows_when_not_cancelled() {
         let (interceptor, sink) = interceptor_with_sink(Caveats::default());
-        assert!(matches!(
-            interceptor.before_command("rm"),
-            CommandDecision::Allow
-        ));
+        assert!(matches!(interceptor.check_cancelled("rm"), Ok(())));
         assert!(drain(&sink).is_empty(), "an Allow records no denial");
+    }
+
+    async fn policy_test_shell() -> brush_core::Shell {
+        brush_core::Shell::builder()
+            .do_not_inherit_env(true)
+            .profile(brush_core::ProfileLoadBehavior::Skip)
+            .rc(brush_core::RcLoadBehavior::Skip)
+            .build()
+            .await
+            .expect("isolated shell")
+    }
+
+    #[tokio::test]
+    async fn final_authorization_checks_final_program_and_cwd_not_source_or_argv0() {
+        let shell = policy_test_shell().await;
+        let cwd = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory");
+        let allowed = cwd.join("allowed-program");
+        let (policy, sink) = interceptor_with_sink(Caveats {
+            exec: Scope::only([allowed.to_string_lossy().into_owned()]),
+            fs_read: Scope::only([cwd.to_string_lossy().into_owned()]),
+            ..Caveats::top()
+        });
+        let prepared = |program: &Path, cwd: &Path| {
+            let mut command = brush_core::filter::ExternalCommand::new(program);
+            command.set_current_dir(cwd);
+            command.clear_env();
+            command.set_argv0("allowed-program");
+            ExternalCmdParams::with_original_command(&shell, "allowed-program", command)
+        };
+        assert!(policy
+            .authorize_external_cmd(&prepared(&allowed, &cwd))
+            .await
+            .is_ok());
+        assert!(
+            policy
+                .authorize_external_cmd(&prepared(Path::new("./allowed-program"), &cwd))
+                .await
+                .is_ok(),
+            "separator-relative commands resolve against final cwd"
+        );
+        assert!(
+            policy
+                .authorize_external_cmd(&prepared(&cwd.join("denied-program"), &cwd))
+                .await
+                .is_err(),
+            "an allowed original spelling and argv0 are not exec authority"
+        );
+        let outside = cwd.parent().expect("temporary directory has a parent");
+        assert!(
+            policy
+                .authorize_external_cmd(&prepared(&allowed, outside))
+                .await
+                .is_err(),
+            "final cwd must pass the existing fs read policy"
+        );
+        assert!(
+            policy
+                .authorize_external_cmd(&prepared(Path::new("allowed-program"), &cwd))
+                .await
+                .is_err(),
+            "do not silently redo PATH resolution after final filters"
+        );
+        assert_eq!(drain(&sink).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn final_authorization_rejects_implicit_launch_state() {
+        let shell = policy_test_shell().await;
+        let cwd = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory");
+        let program = cwd.join("fixture-program");
+        let (policy, sink) = interceptor_with_sink(Caveats::top());
+        let mut command = brush_core::filter::ExternalCommand::new(&program);
+        command.clear_env();
+        let params = ExternalCmdParams::new(&shell, command);
+        assert!(policy
+            .authorize_external_cmd(&params)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("absolute working directory"));
+        let mut command = brush_core::filter::ExternalCommand::new(&program);
+        command.set_current_dir(cwd);
+        let params = ExternalCmdParams::new(&shell, command);
+        assert!(policy
+            .authorize_external_cmd(&params)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("ambient environment"));
+        assert_eq!(drain(&sink).len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn final_authorization_refuses_delegated_descriptors() {
+        let shell = policy_test_shell().await;
+        let cwd = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory");
+        let (policy, sink) = interceptor_with_sink(Caveats::top());
+        let mut command = brush_core::filter::ExternalCommand::new(cwd.join("fixture-program"));
+        command.clear_env();
+        command.set_current_dir(&cwd);
+        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        command
+            .delegate_fd(brush_core::filter::DelegatedFd::new(3, null.into()).expect("delegation"))
+            .expect("delegate");
+        let params = ExternalCmdParams::new(&shell, command);
+        let error = policy.authorize_external_cmd(&params).await.unwrap_err();
+        assert!(
+            error.to_string().contains("delegated descriptors"),
+            "{error}"
+        );
+        assert_eq!(drain(&sink).len(), 1);
+    }
+
+    /// A working directory outside `fs_read` refuses the exec as a command
+    /// that cannot execute (exit 126, naming the program), with the one `open`
+    /// denial recorded. Cancellation stays terminating.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_working_directory_refuses_the_exec_with_126() {
+        let shell = policy_test_shell().await;
+        let cwd = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory");
+        let (policy, sink) = interceptor_with_sink(Caveats {
+            fs_read: Scope::none(),
+            ..Caveats::top()
+        });
+        let mut command = brush_core::filter::ExternalCommand::new(cwd.join("fixture-program"));
+        command.clear_env();
+        command.set_current_dir(&cwd);
+        let params = ExternalCmdParams::new(&shell, command);
+        let error = policy.authorize_external_cmd(&params).await.unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                brush_core::ErrorKind::FailedToExecuteCommand(program, _)
+                    if program.ends_with("fixture-program")
+            ),
+            "{error}"
+        );
+        let recorded = drain(&sink);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, DenialKind::Open);
+        let cancelled = open_refuses_exec("cat", cancelled_error("cancelled".to_string()));
+        assert!(cancelled.is_terminating(), "{cancelled}");
+    }
+
+    /// A carried utility refused before exec admission is named as
+    /// `check_exec` names it: the utility, not the host executable it
+    /// re-execs. That holds for an unreadable working directory (an `open`
+    /// denial) and for an inherited environment (an `exec` denial).
+    #[cfg(feature = "carried-coreutils")]
+    #[tokio::test]
+    async fn a_carried_utility_refused_before_admission_is_named_logically() {
+        use crate::coreutils_dispatch::{
+            install_default_providers, DISPATCH_FLAG, LIVE_PARENT_FLAG,
+        };
+        install_default_providers();
+        let shell = policy_test_shell().await;
+        let readable = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory");
+        let outside = readable.parent().expect("temporary directory has a parent");
+        let (policy, sink) = interceptor_with_sink(Caveats {
+            fs_read: Scope::only([readable.to_string_lossy().into_owned()]),
+            ..Caveats::top()
+        });
+        // The carried shim's re-exec of this executable for `cat /dev/null`.
+        let carried = |cwd: &Path, clear_env: bool| {
+            let program = std::env::current_exe().expect("test executable");
+            let mut command = brush_core::filter::ExternalCommand::new(program);
+            command.args_extend([DISPATCH_FLAG, "cat", LIVE_PARENT_FLAG, "/dev/null"]);
+            command.set_current_dir(cwd);
+            if clear_env {
+                command.clear_env();
+            }
+            ExternalCmdParams::with_original_command(&shell, "cat", command)
+        };
+        let names_cat = |error: &brush_core::Error| {
+            matches!(
+                error.kind(),
+                brush_core::ErrorKind::FailedToExecuteCommand(program, _) if program == "cat"
+            )
+        };
+
+        let error = policy
+            .authorize_external_cmd(&carried(outside, true))
+            .await
+            .unwrap_err();
+        assert!(names_cat(&error), "{error}");
+        let recorded = drain(&sink);
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].kind, DenialKind::Open);
+        assert_eq!(recorded[0].target, outside.to_string_lossy());
+
+        let error = policy
+            .authorize_external_cmd(&carried(&readable, false))
+            .await
+            .unwrap_err();
+        assert!(names_cat(&error), "{error}");
+        let recorded = drain(&sink);
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[1].kind, DenialKind::Exec);
+        assert_eq!(recorded[1].target, "cat");
+    }
+
+    #[tokio::test]
+    async fn file_filter_read_write_requires_both_capability_axes() {
+        let shell = policy_test_shell().await;
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory")
+            .join("read-write-filter-fixture");
+        for (read, write) in [(Scope::All, Scope::none()), (Scope::none(), Scope::All)] {
+            let (policy, _) = interceptor_with_sink(Caveats {
+                fs_read: read,
+                fs_write: write,
+                ..Caveats::top()
+            });
+            assert!(policy
+                .pre_open_file(FileOpenParams::new(
+                    &shell,
+                    &path,
+                    &path,
+                    FileOpenAccess::ReadWrite,
+                ))
+                .is_err());
+        }
+        let (policy, _) = interceptor_with_sink(Caveats::top());
+        assert!(policy
+            .pre_open_file(FileOpenParams::new(
+                &shell,
+                &path,
+                &path,
+                FileOpenAccess::ReadWrite,
+            ))
+            .is_ok());
     }
 
     #[test]
@@ -728,8 +1040,8 @@ mod tests {
             ..Caveats::top()
         });
         let clone = interceptor.clone();
-        let _ = interceptor.before_exec("rm", &[]);
-        let _ = clone.before_exec("curl", &[]);
+        let _ = interceptor.check_exec("rm", &[]);
+        let _ = clone.check_exec("curl", &[]);
         let recorded = drain(&sink);
         assert_eq!(
             recorded.len(),
