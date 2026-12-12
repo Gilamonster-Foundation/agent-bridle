@@ -148,8 +148,8 @@ other delimiter fails closed, because Brush and POSIX shells can end its body
 at different lines: Brush removes every quote character (`<<"a'b"` ends at `ab`
 in Brush and at `a'b` in bash and dash), splits a tag at `${`, `$(` or `$((`,
 and drops a leading carriage return or form feed from the tag. A here-document
-whose tag Brush finds inside another word, as in a one-line `$(cat <<'EOF')`,
-fails closed too.
+whose tag lies inside any other token Brush reads, as in a one-line
+`$(cat <<'EOF')`, fails closed too, wherever the parse puts that token.
 
 Static executable and literal-argument classification models Brush's runtime.
 Unquoted extended-glob patterns, later expanding brace groups, and

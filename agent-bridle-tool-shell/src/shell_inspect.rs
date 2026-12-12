@@ -240,7 +240,7 @@ fn inspect_shell_at_depth(
     let mut nodes = Vec::new();
     let mut control_warnings = Vec::new();
     collect_inspection_nodes(&program, &mut nodes, &mut control_warnings)?;
-    refuse_here_tags_inside_words(&nodes, source)?;
+    refuse_here_tags_inside_words(&nodes, source, &options)?;
 
     let mut constructs = Vec::new();
     let mut warnings = control_warnings;
@@ -644,7 +644,9 @@ fn inspect_redirect(
             if !is_plain_here_document_tag(&document.here_end, source) {
                 let tag = &document.here_end;
                 let written = source_between_words(tag, tag, source)
-                    .map_or_else(String::new, |written| format!(" `{written}`"));
+                    .map_or_else(String::new, |written| {
+                        format!(" `{}`", escape_control_characters(&written))
+                    });
                 return Err(ShellInspectionError::new(format!(
                     "here-document delimiter{written} is not a plain word, the only delimiter \
                      the inspector accepts"
@@ -966,50 +968,76 @@ fn parameter_reference(expression: &ParameterExpr) -> Option<(&Parameter, bool)>
     }
 }
 
-/// Refuses a here-document whose tag lies inside a word parsed at this depth,
-/// in its own command or in another. Brush's tokenizer can take a token
-/// inside a `${…}` or `$(…)` as the tag, and a `<<` there as the operator: it
-/// ends `cat <<"${<<'EOF' }"` at `EOF` where bash and dash end it at
+/// Refuses a here-document whose tag lies inside any other token of the
+/// source at this depth. Brush's tokenizer can take a token inside a `${…}`
+/// or `$(…)` as the tag, and a `<<` there as the operator: it ends
+/// `cat <<"${<<'EOF' }"` at `EOF` where bash and dash end it at
 /// `${<<'EOF' }`, and gives the one-line `echo $(cat <<'EOF')` a body that
-/// dash runs as commands.
+/// dash runs as commands. The spans come from the tokens, not the parse tree:
+/// after `; for` or `; y=(` the word that holds the tag becomes a for-loop
+/// name or an array element, and the tree keeps no span for either.
 fn refuse_here_tags_inside_words(
     nodes: &[InspectNode<'_>],
     source: &str,
+    options: &ParserOptions,
 ) -> Result<(), ShellInspectionError> {
-    let mut words = Vec::new();
     let mut tags = Vec::new();
     for node in nodes {
-        match node {
-            InspectNode::ControlWord(word) => words.extend(word.location()),
-            InspectNode::Simple(simple) => {
-                words.extend(simple.word_or_name.as_ref().and_then(Word::location));
-                let prefix = simple.prefix.iter().flat_map(|prefix| &prefix.0);
-                for item in prefix.chain(simple.suffix.iter().flat_map(|suffix| &suffix.0)) {
-                    include_item_words(item, &mut |word: &Word| words.extend(word.location()));
-                    if let CommandPrefixOrSuffixItem::IoRedirect(IoRedirect::HereDocument(
-                        _,
-                        document,
-                    )) = item
-                    {
-                        tags.extend(document.here_end.location());
-                    }
+        if let InspectNode::Simple(simple) = node {
+            let prefix = simple.prefix.iter().flat_map(|prefix| &prefix.0);
+            for item in prefix.chain(simple.suffix.iter().flat_map(|suffix| &suffix.0)) {
+                if let CommandPrefixOrSuffixItem::IoRedirect(IoRedirect::HereDocument(
+                    _,
+                    document,
+                )) = item
+                {
+                    tags.extend(document.here_end.location());
                 }
             }
         }
     }
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let tokens = brush_parser::tokenize_str_with_options(source, &options.tokenizer_options())
+        .map_err(|error| ShellInspectionError::new(format!("malformed shell syntax: {error}")))?;
     for tag in tags {
-        if let Some(word) = words
+        if let Some(word) = tokens
             .iter()
-            .find(|word| word.start.index <= tag.start.index && tag.end.index <= word.end.index)
+            .map(brush_parser::Token::location)
+            .find(|word| {
+                (word.start.index, word.end.index) != (tag.start.index, tag.end.index)
+                    && word.start.index <= tag.start.index
+                    && tag.end.index <= word.end.index
+            })
         {
             return Err(ShellInspectionError::new(format!(
                 "here-document delimiter lies inside the word `{}`, which is not a plain word, \
                  the only delimiter the inspector accepts",
-                slice_char_range(source, word.start.index, word.end.index)?
+                escape_control_characters(slice_char_range(
+                    source,
+                    word.start.index,
+                    word.end.index
+                )?)
             )));
         }
     }
     Ok(())
+}
+
+/// Source text for a refusal message, as written except that each control
+/// character is escaped: a raw carriage return lets the rest of the message
+/// overwrite its start, and a raw newline splits it.
+fn escape_control_characters(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            escaped.extend(c.escape_debug());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
 }
 
 /// Whether a here-document tag, as written in `source`, is a plain word that
@@ -1969,6 +1997,11 @@ mod tests {
             "echo `echo 😀 é$(cat <<'EOF')\nprintf hidden\nEOF\n`",
             // Only bash: dash stops at the bad substitution.
             "x=\"${<<'EOF' }\" cat\n${<<'EOF' }\nprintf hidden\nEOF\n",
+            // After `; for` or `; y=(` the word that holds the tag becomes a
+            // for-loop name or an array element, which the parse tree keeps
+            // without a span. bash and dash run the line in both.
+            "cat <<\"${<<'EOF' ; for }\"\n${<<'EOF' ; for }\nprintf hidden; cat <<'Z'\nEOF\ndo true; done\nZ\n",
+            "cat <<\"${<<'EOF' ; y=( }\"\n${<<'EOF' ; y=( }\nprintf hidden; cat <<'Z'\nEOF\n)\nZ\n",
         ] {
             let error = inspect_shell(source).expect_err(source);
             assert!(
@@ -2020,6 +2053,28 @@ mod tests {
         assert!(!is_plain_here_document_tag(&tag("EOX", 6, 9), source));
         assert!(!is_plain_here_document_tag(&tag("EOF", 15, 18), source));
         assert!(!is_plain_here_document_tag(&tag("EO", 6, 8), source));
+    }
+
+    /// A refusal quotes the delimiter, or the word that holds it, as written
+    /// except for control characters, which it escapes: a raw carriage return
+    /// lets the rest of the message overwrite its start, and a backslash-newline
+    /// splits it over two lines.
+    #[test]
+    fn heredoc_refusals_escape_the_text_they_quote() {
+        for (source, quoted) in [
+            ("cat <<\r'EOF'\n\rEOF\nprintf hidden\nEOF\n", r"`\r'EOF'`"),
+            ("cat <<E\\\nOF\nbody\nEOF\n", r"`E\\nOF`"),
+            (
+                "cat <<\"${<<'EOF' \r}\"\n${<<'EOF' \r}\nprintf hidden\nEOF\n",
+                r#"`"${<<'EOF' \r}"`"#,
+            ),
+            // A plain quoted delimiter is quoted exactly as written.
+            ("cat <<\"a'b\"\na'b\nprintf hidden\nab\n", r#"`"a'b"`"#),
+        ] {
+            let error = inspect_shell(source).expect_err(source).to_string();
+            assert!(error.contains(quoted), "{error:?}");
+            assert!(!error.contains(char::is_control), "{error:?}");
+        }
     }
 
     #[test]
