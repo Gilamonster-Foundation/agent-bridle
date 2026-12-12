@@ -2850,33 +2850,60 @@ print(
     }
 
     /// `alias` is another spelling of the object `granted` already names: the
-    /// same device and inode, with no group- or other-writable component on
-    /// either path. Listing it grants nothing. Landlock ties a rule to the
-    /// object, so the rule for `granted` admits this name whether or not it is
-    /// listed; listing it keeps the projection honest about that.
+    /// same device and inode, through components that the caller cannot
+    /// change. Listing it grants nothing. Landlock ties a rule to the object,
+    /// so the rule for `granted` admits this name whether or not it is listed;
+    /// listing it keeps the projection honest about that. The rule is opened
+    /// by name later, so no component of either path may be writable by group
+    /// or other, or owned by the caller unless the caller is root.
     ///
-    /// Ownership is not consulted here and no uid stands in for root. Identity
-    /// is the whole claim: a DIFFERENT object at this path, whatever its owner
-    /// or bytes, is admitted only by the root-owned same-image rule in
-    /// [`git_exec_path_binaries`]. A confined build reaches this arm because
-    /// its harness bound the verified Git over the alias before the user
-    /// namespace hid host owners ([`held_git_alias_binds`]); a hard-linked
-    /// install reaches it anywhere.
+    /// Root ownership is not required here and no uid stands in for root.
+    /// Identity is the whole claim: a DIFFERENT object at this path, whatever
+    /// its owner or bytes, is admitted only by the root-owned same-image rule
+    /// in [`git_exec_path_binaries`]. A confined build reaches this arm
+    /// because its harness bound the verified Git over the alias before the
+    /// user namespace hid host owners ([`held_git_alias_binds`]); a
+    /// hard-linked install reaches it anywhere.
     fn is_spelling_of_granted_object(granted: &std::path::Path, alias: &std::path::Path) -> bool {
         use std::os::unix::fs::MetadataExt;
-        let unwritable = |path: &std::path::Path| {
+        spelling_passes(
+            granted,
+            alias,
+            rustix::process::geteuid().as_raw(),
+            &|path| {
+                std::fs::metadata(path)
+                    .ok()
+                    .map(|meta| (meta.dev(), meta.ino()))
+            },
+            &|path| {
+                std::fs::symlink_metadata(path).ok().map(|meta| OwnerMode {
+                    uid: meta.uid(),
+                    mode: meta.mode(),
+                })
+            },
+        )
+    }
+
+    /// [`is_spelling_of_granted_object`]'s rule over injected lookups, as
+    /// [`ancestry_passes`] is the named walk's: `object` gives the device and
+    /// inode a path reaches, and `lookup` the owner and mode of the path
+    /// itself.
+    fn spelling_passes(
+        granted: &std::path::Path,
+        alias: &std::path::Path,
+        euid: u32,
+        object: &dyn Fn(&std::path::Path) -> Option<(u64, u64)>,
+        lookup: &dyn Fn(&std::path::Path) -> Option<OwnerMode>,
+    ) -> bool {
+        let out_of_reach = |path: &std::path::Path| {
             path.ancestors().all(|component| {
-                std::fs::symlink_metadata(component).is_ok_and(|meta| meta.mode() & 0o022 == 0)
+                lookup(component)
+                    .is_some_and(|meta| meta.mode & 0o022 == 0 && (euid == 0 || meta.uid != euid))
             })
         };
-        let object = |path| {
-            std::fs::metadata(path)
-                .ok()
-                .map(|meta| (meta.dev(), meta.ino()))
-        };
         object(granted).is_some_and(|id| Some(id) == object(alias))
-            && unwritable(granted)
-            && unwritable(alias)
+            && out_of_reach(granted)
+            && out_of_reach(alias)
     }
 
     /// The same-object bindings a private build is given, prepared in the HOST
@@ -3456,6 +3483,74 @@ print(
                 assert!(!is_spelling_of_granted_object(&git, git.parent().unwrap()));
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The spelling rule through its seam: a passing baseline, then one
+        /// change at a time on one side. Every component starts owned by the
+        /// overflow uid, as host root looks from inside a private build, and
+        /// the caller is uid 1000.
+        #[test]
+        fn the_spelling_rule_weighs_identity_modes_and_the_callers_own_components() {
+            use std::path::{Path, PathBuf};
+            let (granted, alias) = (
+                Path::new("/usr/bin/git"),
+                Path::new("/usr/lib/git-core/git"),
+            );
+            let overflow = OwnerMode {
+                uid: 65534,
+                mode: 0o755,
+            };
+            let spelled = |(changed, meta): (&str, OwnerMode), euid: u32, alias_inode: u64| {
+                let mut owners: std::collections::HashMap<PathBuf, OwnerMode> = granted
+                    .ancestors()
+                    .chain(alias.ancestors())
+                    .map(|path| (path.to_path_buf(), overflow))
+                    .collect();
+                owners.insert(PathBuf::from(changed), meta);
+                spelling_passes(
+                    granted,
+                    alias,
+                    euid,
+                    &|path| Some((1, if path == alias { alias_inode } else { 7 })),
+                    &|path| owners.get(path).copied(),
+                )
+            };
+            let caller = 1000;
+            let writable = OwnerMode {
+                uid: 65534,
+                mode: 0o775,
+            };
+            let callers = OwnerMode {
+                uid: caller,
+                mode: 0o755,
+            };
+            let roots = OwnerMode {
+                uid: 0,
+                mode: 0o755,
+            };
+            assert!(spelled(("/", overflow), caller, 7), "the baseline passes");
+            assert!(!spelled(("/", overflow), caller, 8), "a different object");
+            assert!(
+                !spelled(("/usr/lib/git-core", writable), caller, 7),
+                "a group-writable component on the alias's side"
+            );
+            assert!(
+                !spelled(("/usr/bin", writable), caller, 7),
+                "a group-writable component on the granted side"
+            );
+            assert!(
+                !spelled(("/usr/lib/git-core/git", callers), caller, 7),
+                "an alias the caller owns"
+            );
+            assert!(
+                !spelled(("/usr/bin/git", callers), caller, 7),
+                "a granted file the caller owns"
+            );
+            assert!(spelled(("/usr/bin", roots), caller, 7), "root's component");
+            assert!(
+                spelled(("/usr/bin", roots), 0, 7),
+                "root's component, for a caller that is root"
+            );
         }
 
         /// The walk on held descriptors reaches the verdict of the walk by
