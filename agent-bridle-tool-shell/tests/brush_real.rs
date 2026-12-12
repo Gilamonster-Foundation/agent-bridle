@@ -3,7 +3,7 @@
 //! Proves the engine's whole thesis: it runs a **dynamic construct the
 //! safe-subset engine refuses** (`$(...)`) inside its dedicated worker, AND —
 //! unlike the sandbox-host engine, which refuses a restricted `exec` grant — it
-//! **confines** a restricted `exec` grant there via the `CommandInterceptor`,
+//! **confines** a restricted `exec` grant there via the static command and file-open filters,
 //! denying an out-of-scope command (structured `denied:true`) while it never
 //! runs.
 //!
@@ -187,6 +187,34 @@ fn run_platform() {
         &runtime,
         "restricted_exec_denies_out_of_scope_command_in_worker",
         restricted_exec_denies_out_of_scope_command_in_worker,
+    );
+    #[cfg(feature = "carried-coreutils")]
+    run_async_case(
+        &runtime,
+        "restricted_exec_refuses_a_carried_utility_in_worker",
+        restricted_exec_refuses_a_carried_utility_in_worker,
+    );
+    #[cfg(feature = "carried-coreutils")]
+    run_async_case(
+        &runtime,
+        "restricted_descriptor_argument_refuses_a_carried_utility_in_worker",
+        restricted_descriptor_argument_refuses_a_carried_utility_in_worker,
+    );
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    run_async_case(
+        &runtime,
+        "restricted_fs_write_denies_a_redirect_in_worker",
+        restricted_fs_write_denies_a_redirect_in_worker,
+    );
+    #[cfg(all(
+        target_os = "linux",
+        feature = "linux-landlock",
+        feature = "carried-coreutils"
+    ))]
+    run_async_case(
+        &runtime,
+        "restricted_cwd_refuses_a_carried_utility_by_name_in_worker",
+        restricted_cwd_refuses_a_carried_utility_by_name_in_worker,
     );
     // The Brush production path installs the DenyDirect seccomp egress floor via
     // core's ConfinedCommand `Sandbox::apply` (same seam the safe-subset engine
@@ -882,8 +910,11 @@ async fn restricted_exec_denies_out_of_scope_command_in_worker() {
     };
     let sentinel = unique_temp("exec-sentinel");
     let _ = std::fs::remove_file(&sentinel);
-    // Path-separator form goes straight to the external-spawn funnel → before_exec.
-    let cmd = format!("/bin/touch {}", sentinel.to_string_lossy());
+    // Path-separator form goes straight to the external-spawn funnel.
+    let cmd = format!(
+        "/bin/touch {}; echo \"status=$?\"",
+        sentinel.to_string_lossy()
+    );
 
     let out = tool()
         .invoke(serde_json::json!({ "cmd": cmd }), &ctx(caveats))
@@ -902,6 +933,148 @@ async fn restricted_exec_denies_out_of_scope_command_in_worker() {
         !sentinel.exists(),
         "the denied command must not have run: {out}"
     );
+    assert_eq!(
+        out["stdout"], "status=126\n",
+        "a refused exec exits 126: {out}"
+    );
+}
+
+/// A carried utility outside the `exec` grant is refused by the same final
+/// authorization as an external program: one `exec` denial naming it, exit
+/// 126, and none of its output. (A builtin's error inside a pipeline ends the
+/// rest of that line in Brush, so the status is read on the next line.)
+#[cfg(feature = "carried-coreutils")]
+async fn restricted_exec_refuses_a_carried_utility_in_worker() {
+    let caveats = Caveats {
+        exec: Scope::only(["echo".to_string()]),
+        ..Caveats::top()
+    };
+    let out = tool()
+        .invoke(
+            serde_json::json!({ "cmd": "printf 'x\\n' | cat\necho \"status=$?\"" }),
+            &ctx(caveats),
+        )
+        .await
+        .expect("invoke");
+    assert_eq!(out["denied"], true, "{out}");
+    let denials = out["denials"].as_array().expect("denials");
+    assert_eq!(denials.len(), 1, "{out}");
+    assert_eq!(denials[0]["kind"], "exec", "{out}");
+    // The logical name: only the carried shim produces it, not a PATH `cat`.
+    assert_eq!(denials[0]["target"], "cat", "{out}");
+    assert_eq!(out["stdout"], "status=126\n", "{out}");
+}
+
+/// A carried utility handed a raw `/dev/fd` path, as process substitution
+/// does, is refused at the open filter on the utility's behalf: one `open`
+/// denial for the path, and exit 126 naming the utility, as the fork did.
+#[cfg(feature = "carried-coreutils")]
+async fn restricted_descriptor_argument_refuses_a_carried_utility_in_worker() {
+    let out = tool()
+        .invoke(
+            serde_json::json!({ "cmd": "cat <(echo hi)\necho \"status=$?\"" }),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("invoke");
+    let denials = out["denials"].as_array().expect("denials");
+    assert_eq!(denials.len(), 1, "{out}");
+    assert_eq!(denials[0]["kind"], "open", "{out}");
+    assert!(
+        denials[0]["target"]
+            .as_str()
+            .is_some_and(|target| target.starts_with("/dev/fd/")),
+        "{out}"
+    );
+    assert_eq!(out["stdout"], "status=126\n", "{out}");
+    assert!(
+        out["stderr"]
+            .as_str()
+            .is_some_and(|stderr| stderr.contains("'cat'")),
+        "{out}"
+    );
+}
+
+/// A redirect outside the `fs_write` grant is refused at Brush's open filter
+/// as a structured `open` denial, and the file is not created. A restricted
+/// `fs_write` needs the kernel backend, or the tool refuses to spawn at all.
+#[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+async fn restricted_fs_write_denies_a_redirect_in_worker() {
+    if !agent_bridle_core::landlock_is_supported() {
+        assert!(
+            std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none(),
+            "BRIDLE_REQUIRE_LANDLOCK is set, but this kernel lacks Landlock"
+        );
+        eprintln!("skipping: kernel lacks Landlock");
+        return;
+    }
+    let (granted, outside) = (unique_temp("write-granted"), unique_temp("write-outside"));
+    std::fs::create_dir_all(&granted).expect("granted dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let target = outside.join("written");
+    let caveats = Caveats {
+        fs_write: Scope::only([granted.to_string_lossy().into_owned()]),
+        ..Caveats::top()
+    };
+    let cmd = format!("echo hi > {}", target.to_string_lossy());
+    let out = tool()
+        .invoke(serde_json::json!({ "cmd": cmd }), &ctx(caveats))
+        .await
+        .expect("invoke");
+    assert_eq!(out["denied"], true, "{out}");
+    assert_eq!(out["denials"][0]["kind"], "open", "{out}");
+    assert!(
+        !target.exists(),
+        "the refused redirect must not write: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&granted);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// A carried utility whose working directory is outside `fs_read` is refused
+/// by its own name, not the host executable it re-execs: exit 126, `'cat'` on
+/// stderr, and one `open` denial for the directory. A restricted `fs_read`
+/// needs the kernel backend, or the tool refuses to spawn at all.
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-landlock",
+    feature = "carried-coreutils"
+))]
+async fn restricted_cwd_refuses_a_carried_utility_by_name_in_worker() {
+    if !agent_bridle_core::landlock_is_supported() {
+        assert!(
+            std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none(),
+            "BRIDLE_REQUIRE_LANDLOCK is set, but this kernel lacks Landlock"
+        );
+        eprintln!("skipping: kernel lacks Landlock");
+        return;
+    }
+    // Every entry of `/` except `/var`.
+    let fs_read = std::fs::read_dir("/")
+        .expect("list /")
+        .map(|entry| entry.expect("entry of /").path())
+        .filter(|path| path != std::path::Path::new("/var"))
+        .map(|path| path.to_string_lossy().into_owned());
+    let caveats = Caveats {
+        fs_read: Scope::only(fs_read),
+        ..Caveats::top()
+    };
+    let out = tool()
+        .invoke(
+            serde_json::json!({ "cmd": "cd /var\ncat /dev/null\necho \"status=$?\"" }),
+            &ctx(caveats),
+        )
+        .await
+        .expect("invoke");
+    assert_eq!(out["stdout"], "status=126\n", "{out}");
+    let stderr = out["stderr"].as_str().unwrap_or_default();
+    assert!(stderr.contains("'cat'"), "{out}");
+    let executable = std::env::current_exe().expect("test executable");
+    assert!(!stderr.contains(&*executable.to_string_lossy()), "{out}");
+    let denials = out["denials"].as_array().expect("denials");
+    assert_eq!(denials.len(), 1, "{out}");
+    assert_eq!(denials[0]["kind"], "open", "{out}");
+    assert_eq!(denials[0]["target"], "/var", "{out}");
 }
 
 /// The Brush production path (worker → core `ConfinedCommand` → `Sandbox::apply`)
