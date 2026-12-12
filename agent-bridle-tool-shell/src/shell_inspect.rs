@@ -55,7 +55,7 @@ pub struct InspectedRedirect {
     pub fd: Option<i32>,
     /// The redirection operation.
     pub operation: RedirectOperation,
-    /// The raw target word or descriptor.
+    /// The raw target word or descriptor, or inline here-document body.
     pub target: String,
 }
 
@@ -610,9 +610,32 @@ fn inspect_redirect(
                 target,
             })
         }
-        IoRedirect::HereDocument(_, _) => Err(ShellInspectionError::new(
-            "here-document inspection is not yet represented by the stable inspection projection",
-        )),
+        IoRedirect::HereDocument(fd, document) => {
+            if document.requires_expansion {
+                // Heredoc quotes are literal characters, unlike argv words.
+                // Reuse the same parser as Brush's basic heredoc expansion;
+                // quoted delimiters leave the entire body opaque.
+                let pieces =
+                    word::parse_heredoc(&document.doc.value, options).map_err(|error| {
+                        ShellInspectionError::new(format!(
+                            "cannot inspect expanding here-document: {error}"
+                        ))
+                    })?;
+                inspect_word_pieces(
+                    &document.doc.value,
+                    &pieces,
+                    true,
+                    depth,
+                    constructs,
+                    warnings,
+                )?;
+            }
+            Ok(InspectedRedirect {
+                fd: *fd,
+                operation: RedirectOperation::HereDocument,
+                target: document.doc.value.clone(),
+            })
+        }
         IoRedirect::HereString(fd, word) => {
             inspect_word_constructs(word, options, depth, constructs, warnings)?;
             Ok(InspectedRedirect {
@@ -1661,6 +1684,79 @@ mod tests {
             .check_exec(&inspected.commands[0].descendant_execs[0].program)
             .is_err());
         assert_eq!(cx.caveats(), &before);
+    }
+
+    #[test]
+    fn heredoc_quoted_body_is_inline_data_without_executable_words() {
+        let body = "literal $(touch never) `touch neither` 'unmatched\n";
+        let source = format!("cat <<'EOF'\n{body}EOF\n");
+        let inspected = inspect_shell(&source).expect("quoted heredoc inspection");
+        assert_eq!(inspected.commands.len(), 1);
+        assert_eq!(inspected.commands[0].program.as_deref(), Some("cat"));
+        assert_eq!(
+            inspected.commands[0].redirects,
+            vec![InspectedRedirect {
+                fd: None,
+                operation: RedirectOperation::HereDocument,
+                target: body.to_owned(),
+            }]
+        );
+        assert!(inspected.constructs.is_empty());
+    }
+
+    #[test]
+    fn heredoc_unquoted_body_inspects_expansion_with_literal_quotes() {
+        let source = "cat <<EOF\n'$(printf nested)' `printf backquoted`\nEOF\n";
+        let inspected = inspect_shell(source).expect("expanding heredoc inspection");
+        assert_eq!(inspected.constructs.len(), 2);
+        assert_eq!(
+            inspected.constructs[0].kind,
+            ShellConstructKind::CommandSubstitution
+        );
+        assert_eq!(
+            inspected.constructs[1].kind,
+            ShellConstructKind::BackquoteSubstitution
+        );
+        for construct in &inspected.constructs {
+            assert_eq!(
+                construct.inspection.as_ref().unwrap().commands[0]
+                    .program
+                    .as_deref(),
+                Some("printf")
+            );
+        }
+        assert_eq!(
+            inspected.commands[0].redirects[0].operation,
+            RedirectOperation::HereDocument
+        );
+    }
+
+    #[test]
+    fn heredoc_nested_in_commit_preserves_complete_inspection() {
+        let source = "git branch --show-current && git commit -m \"$(cat <<'EOF'\nsubject\n\nbody\nEOF\n)\" 2>&1 | tail -5";
+        let inspected = inspect_shell(source).expect("compound heredoc inspection");
+        assert_eq!(
+            inspected
+                .commands
+                .iter()
+                .map(|command| command.program.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("git"), Some("git"), Some("tail")]
+        );
+        let nested = inspected.constructs[0].inspection.as_ref().unwrap();
+        assert_eq!(nested.commands[0].program.as_deref(), Some("cat"));
+        assert_eq!(nested.commands[0].redirects[0].target, "subject\n\nbody\n");
+
+        for source in [
+            "cat <<EOF\n$(if)\nEOF\n",
+            "cat <<EOF\n$(printf -v target value)\nEOF\n",
+            "cat <<EOF\n${value@P}\nEOF\n",
+        ] {
+            assert!(
+                inspect_shell(source).is_err(),
+                "must retain nested refusal: {source}"
+            );
+        }
     }
 
     #[test]
