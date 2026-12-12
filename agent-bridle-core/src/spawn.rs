@@ -1889,6 +1889,8 @@ mod tokio_spawn_tests {
             .expect("read ok");
         assert_eq!(eof, None);
         // Stdout can close just before the kernel lets the parent reap the child.
+        // The loop ends on the reaped status. The deadline is only a hang guard:
+        // a `try_wait` that never reports fails the test instead of hanging it.
         let status = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(status) = child.try_wait().expect("try_wait") {
