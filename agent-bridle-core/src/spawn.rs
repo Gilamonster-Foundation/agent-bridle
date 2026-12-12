@@ -2043,27 +2043,27 @@ mod read_resource_tests {
         std::os::unix::fs::symlink(exe(), writable.join("hop")).unwrap();
         let relative = dir.dir("relative");
         let up = "../".repeat(relative.components().count() - 1);
-        let mut aliases = vec![
+        let proc_exe =
+            cfg!(target_os = "linux").then(|| (dir.dir("proc"), PathBuf::from("/proc/self/exe")));
+        let outcomes: Vec<String> = [
             (dir.dir("chain"), writable.join("hop")),
             (
                 relative,
                 Path::new(&up).join(exe().strip_prefix("/").unwrap()),
             ),
-        ];
-        #[cfg(target_os = "linux")]
-        aliases.push((dir.dir("proc"), PathBuf::from("/proc/self/exe")));
-        let outcomes: Vec<String> = aliases
-            .into_iter()
-            .map(|(resource, target)| {
-                let helper = resource.join("helper");
-                std::os::unix::fs::symlink(&target, &helper).unwrap();
-                assert_eq!(helper.canonicalize().unwrap(), exe(), "{target:?}");
-                match resolve(&[resource], only(&writable)) {
-                    Ok(_) => format!("{target:?}: accepted"),
-                    Err(error) => format!("{target:?}: {error}"),
-                }
-            })
-            .collect();
+        ]
+        .into_iter()
+        .chain(proc_exe)
+        .map(|(resource, target)| {
+            let helper = resource.join("helper");
+            std::os::unix::fs::symlink(&target, &helper).unwrap();
+            assert_eq!(helper.canonicalize().unwrap(), exe(), "{target:?}");
+            match resolve(&[resource], only(&writable)) {
+                Ok(_) => format!("{target:?}: accepted"),
+                Err(error) => format!("{target:?}: {error}"),
+            }
+        })
+        .collect();
         assert!(
             outcomes
                 .iter()
