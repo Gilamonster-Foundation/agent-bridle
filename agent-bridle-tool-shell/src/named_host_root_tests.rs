@@ -104,6 +104,21 @@ fn a_source_that_panics_the_parser_is_an_error() {
     }
 }
 
+/// brush-parser's parse time grows exponentially with nesting, and the
+/// parent parses before any worker. At f761402, one level shallower than
+/// these, the first took 0.4 s and the second 1.2 s in a debug build.
+#[test]
+fn deep_nesting_is_refused_or_left_to_the_worker() {
+    let index = format!("{}0{}", "${a[".repeat(5), "]}".repeat(5));
+    let error = lower_named_host_root_command(&format!("a[{index}]=1 '{ROOT}'"))
+        .expect_err("a deeply nested array index must fail closed");
+    assert!(error.message().contains("nests too deeply"), "{error}");
+    let braces = format!("{}}}", "{a,".repeat(13));
+    assert!(lower_named_host_root_command(&format!("'{ROOT}' {braces}"))
+        .unwrap()
+        .is_none());
+}
+
 #[test]
 fn quoted_literals_preserve_empty_words_unicode_and_metacharacters() {
     let command = format!(r#"'{ROOT}' '' 'résumé' "literal * ${{not_expanded}}" '# ignored?'"#);

@@ -2,19 +2,28 @@
 
 use brush_parser::ast::{
     AndOr, ArithmeticExpr, Command, CommandPrefixOrSuffixItem, CompoundCommand, CompoundList,
-    IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, SeparatorOperator, SimpleCommand,
-    SourceLocation, Word,
+    IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, Program, SeparatorOperator,
+    SimpleCommand, SourceLocation, Word,
 };
 use brush_parser::word::{
     self, BraceExpressionOrText, Parameter, ParameterExpr, ParameterTransformOp, WordPiece,
     WordPieceWithSource,
 };
-use brush_parser::{Parser, ParserOptions};
+use brush_parser::{Parser, ParserOptions, Token};
 use serde::Serialize;
 
 const INSPECTION_SCHEMA_VERSION: u8 = 1;
 pub(crate) const MAX_SOURCE_BYTES: usize = 32 * 1024;
 const MAX_INSPECTION_DEPTH: usize = 32;
+
+/// brush-parser 0.4.0 parses with a PEG grammar that does not memoize, so
+/// each failed alternative parses again everything nested in it, and parse
+/// time multiplies with each level of nesting. Measured in a debug build, a
+/// level costs about 2x for `${`, `$[` and `(`, 3x for `$(` and `{`, and
+/// 10 to 20x for a subscript. Each open frame weighs about twice the log2
+/// of its factor, and a string whose open frames ever weigh more than this
+/// is refused before it is parsed; at the limit a parse takes milliseconds.
+const MAX_NESTING_WEIGHT: usize = 20;
 
 /// A stable, serializable, flattened inventory of a shell command's source.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -250,10 +259,7 @@ fn inspect_shell_at_depth(
     }
 
     let options = ParserOptions::default();
-    let mut parser = Parser::new(std::io::Cursor::new(source.as_bytes()), &options);
-    let program = parser
-        .parse_program()
-        .map_err(|error| ShellInspectionError::new(format!("malformed shell syntax: {error}")))?;
+    let program = parse_shell_program(source, &options)?;
     let mut nodes = Vec::new();
     let mut control_warnings = Vec::new();
     collect_inspection_nodes(&program, &mut nodes, &mut control_warnings)?;
@@ -288,6 +294,123 @@ fn inspect_shell_at_depth(
         constructs,
         warnings,
     })
+}
+
+/// Parse `source` as a program. While doing so brush-parser parses one kind
+/// of word further, an assignment to an array element, whose index it reads
+/// as arithmetic; that index's nesting is bounded first.
+pub(crate) fn parse_shell_program(
+    source: &str,
+    options: &ParserOptions,
+) -> Result<Program, ShellInspectionError> {
+    let tokens = brush_parser::tokenize_str_with_options(source, &options.tokenizer_options())
+        .unwrap_or_default();
+    for token in &tokens {
+        if let Token::Word(text, _) = token {
+            let index = text.trim_start_matches(|c: char| c == '_' || c.is_ascii_alphanumeric());
+            if index.len() < text.len() && index.starts_with('[') {
+                ensure_nesting_is_bounded(index, Reading::Arithmetic)?;
+            }
+        }
+    }
+    Parser::new(std::io::Cursor::new(source.as_bytes()), options)
+        .parse_program()
+        .map_err(|error| ShellInspectionError::new(format!("malformed shell syntax: {error}")))
+}
+
+/// How brush-parser reads the text it is about to parse.
+#[derive(Clone, Copy)]
+enum Reading {
+    /// A shell word: quotes delimit text, and `{` can open a brace expression.
+    Word,
+    /// A here-document body or a parameter operand: top-level quotes are text.
+    HereDocument,
+    /// An array index: `[` opens a subscript and `(` a group.
+    Arithmetic,
+}
+
+/// Refuse `text` before brush-parser parses it if its nesting could make the
+/// parse exponential (see [`MAX_NESTING_WEIGHT`]). A quote stops a closer
+/// from closing a frame opened outside it, but it never hides an opener, so
+/// a reading that pairs quotes differently can only raise the count.
+fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellInspectionError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Frame {
+        /// Single quotes, ANSI-C quotes or backquotes.
+        Quote,
+        /// Double quotes, and the top level of a here-document body.
+        Double,
+        /// `${…}`.
+        Parameter,
+        /// `$(…)` and the groups in it.
+        Command,
+        /// `$((…))`, `$[…]`, a subscript and the groups in them.
+        Arithmetic,
+        /// `{…}`, and the top level of a word.
+        Brace,
+    }
+    use Frame::{Arithmetic, Brace, Command, Double, Parameter, Quote};
+
+    let bytes = text.as_bytes();
+    // Each open frame, with the byte that closes it and its weight.
+    let mut open: Vec<(Frame, u8, usize)> = Vec::new();
+    let (mut weight, mut index) = (0, 0);
+    while let Some(&byte) = bytes.get(index) {
+        let next = bytes.get(index + 1).copied();
+        index += 1;
+        if byte == b'\\' {
+            index += 1;
+            continue;
+        }
+        if let Some(&(_, close, frame_weight)) = open.last() {
+            if byte == close {
+                open.pop();
+                weight -= frame_weight;
+                continue;
+            }
+        }
+        let context = open.last().map_or(
+            match reading {
+                Reading::Word => Brace,
+                Reading::HereDocument => Double,
+                Reading::Arithmetic => Arithmetic,
+            },
+            |&(frame, ..)| frame,
+        );
+        let quotes = matches!(context, Parameter | Command | Arithmetic | Brace);
+        // (frame, closing byte, weight, opener length)
+        let opened = match (byte, next) {
+            (b'$', Some(b'{')) => Some((Parameter, b'}', 2, 2)),
+            (b'$', Some(b'(')) if bytes.get(index + 1) == Some(&b'(') => {
+                Some((Arithmetic, b')', 3, 2))
+            }
+            (b'$', Some(b'(')) => Some((Command, b')', 3, 2)),
+            (b'$', Some(b'[')) => Some((Arithmetic, b']', 2, 2)),
+            (b'$', Some(b'\'')) if quotes => Some((Quote, b'\'', 0, 2)),
+            (b'$', Some(b'"')) if quotes => Some((Double, b'"', 0, 2)),
+            (b'\'', _) if quotes => Some((Quote, b'\'', 0, 1)),
+            (b'"', _) if quotes => Some((Double, b'"', 0, 1)),
+            (b'`', _) if context != Quote => Some((Quote, b'`', 0, 1)),
+            (b'[', _) if matches!(context, Parameter | Arithmetic) => {
+                Some((Arithmetic, b']', 8, 1))
+            }
+            (b'(', _) if matches!(context, Command | Arithmetic) => Some((context, b')', 2, 1)),
+            (b'{', _) if context == Brace => Some((Brace, b'}', 3, 1)),
+            _ => None,
+        };
+        if let Some((frame, close, frame_weight, length)) = opened {
+            index += length - 1;
+            open.push((frame, close, frame_weight));
+            weight += frame_weight;
+            if weight > MAX_NESTING_WEIGHT {
+                return Err(ShellInspectionError::new(
+                    "shell syntax nests too deeply to inspect in bounded time; assign an inner \
+                     value to a variable first",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 enum InspectNode<'a> {
@@ -649,6 +772,7 @@ fn inspect_redirect(
                 // Heredoc quotes are literal characters, unlike argv words.
                 // Reuse the same parser as Brush's basic heredoc expansion;
                 // quoted delimiters leave the entire body opaque.
+                ensure_nesting_is_bounded(&document.doc.value, Reading::HereDocument)?;
                 let pieces =
                     word::parse_heredoc(&document.doc.value, options).map_err(|error| {
                         ShellInspectionError::new(format!(
@@ -703,6 +827,7 @@ fn inspect_word_constructs(
     constructs: &mut Vec<InspectedConstruct>,
     warnings: &mut Vec<String>,
 ) -> Result<(), ShellInspectionError> {
+    ensure_nesting_is_bounded(&word.value, Reading::Word)?;
     let pieces = word::parse(&word.value, options).map_err(|error| {
         ShellInspectionError::new(format!(
             "cannot inspect shell word `{}`: {error}",
@@ -727,6 +852,7 @@ fn ensure_brace_expansion_is_inert(
     if !word.contains(['$', '`']) || !may_contain_brace_expansion(word) {
         return Ok(());
     }
+    ensure_nesting_is_bounded(word, Reading::Word)?;
     let has_expression = word::parse_brace_expansions(word, options).map_or(true, |pieces| {
         pieces.is_some_and(|pieces| {
             pieces
@@ -939,6 +1065,7 @@ fn ensure_parameter_operand_is_non_executing(
             "parameter expansion exceeded the maximum nesting depth of {MAX_INSPECTION_DEPTH}"
         )));
     }
+    ensure_nesting_is_bounded(operand, Reading::HereDocument)?;
     let options = ParserOptions::default();
     let pieces = word::parse_heredoc(operand, &options).map_err(|error| {
         ShellInspectionError::new(format!(
@@ -1157,6 +1284,7 @@ pub(crate) fn static_shell_word(
     word: &Word,
     options: &ParserOptions,
 ) -> Result<String, ShellInspectionError> {
+    ensure_nesting_is_bounded(&word.value, Reading::Word)?;
     if may_contain_brace_expansion(&word.value)
         && word::parse_brace_expansions(&word.value, options)
             .map_err(|error| {
@@ -2363,7 +2491,45 @@ mod tests {
 
         let nested = format!("echo {}x{}", "${a:-".repeat(40), "}".repeat(40));
         let error = inspect_shell(&nested).expect_err("unbounded operand nesting");
-        assert!(error.message().contains("maximum nesting depth"), "{error}");
+        assert!(error.message().contains("nests too deeply"), "{error}");
+    }
+
+    /// brush-parser 0.4.0 backtracks without memoizing, so parse time grows
+    /// exponentially with nesting. At f761402 each refused row took 3 to 15
+    /// seconds in a debug build; the guard refuses each before any parse.
+    /// The approved rows are the deepest idioms found in real scripts.
+    #[test]
+    fn deep_nesting_is_refused_before_parsing() {
+        let subscripts = format!("{}0{}", "${a[".repeat(5), "]}".repeat(5));
+        for source in [
+            format!("echo ${{u:-'{}'}}", "${a-".repeat(20)),
+            format!("echo ${{u:-'{}'}}", r#"${a-"}""#.repeat(18)),
+            format!("cat <<EOF\n{}\nEOF\n", "${a-".repeat(20)),
+            format!("cat <<EOF\nit's {}\nEOF\n", "${a-".repeat(20)),
+            format!("cat <<EOF\n{}\nEOF\n", "${a-$(".repeat(9)),
+            format!("echo {subscripts}"),
+            format!("a[{subscripts}]=1"),
+            format!("echo $(( {}0 ))", "a[".repeat(5)),
+            format!("{}}}", "{a,".repeat(13)),
+        ] {
+            let error = inspect_shell(&source).expect_err("deep nesting must fail closed");
+            assert!(
+                error.message().contains("nests too deeply"),
+                "`{source}`: {error}"
+            );
+        }
+        for source in [
+            r#"dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)""#,
+            r#"dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)""#,
+            r#"echo "$(basename "$(dirname "$(dirname "$(pwd)")")")""#,
+            r#"echo "${a:-${b:-${c:-${d:-x}}}}""#,
+            r#"echo "${x//[[:space:]]/_}""#,
+            r#"curl -d '{"a":{"b":{"c":{"d":{"e":{"f":1}}}}}}' http://localhost/"#,
+            "echo $(( (1 + 2) * (3 + 4) ))",
+            "cat <<EOF\n{\n  \"a\": {\"b\": {\"c\": {\"d\": {\"e\": {\"f\": 1}}}}}\n}\nEOF\n",
+        ] {
+            inspect_shell(source).unwrap_or_else(|error| panic!("`{source}`: {error}"));
+        }
     }
 
     /// brush-parser 0.4.0 unwraps out-of-range numbers in brace sequences

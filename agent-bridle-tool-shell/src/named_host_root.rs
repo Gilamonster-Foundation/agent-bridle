@@ -4,10 +4,11 @@ use std::path::{Component, Path};
 
 use agent_bridle_core::{Caveats, Scope};
 use brush_parser::ast::{Command, CommandPrefixOrSuffixItem, SeparatorOperator};
-use brush_parser::{Parser, ParserOptions};
+use brush_parser::ParserOptions;
 
 use crate::shell_inspect::{
-    refuse_parser_panic, static_shell_word, ShellInspectionError, MAX_SOURCE_BYTES,
+    parse_shell_program, refuse_parser_panic, static_shell_word, ShellInspectionError,
+    MAX_SOURCE_BYTES,
 };
 
 /// Lower one synchronous, literal, absolute command without evaluating it.
@@ -37,10 +38,7 @@ fn lower_literal_command(
         return Ok(None);
     }
     let options = ParserOptions::default();
-    let mut parser = Parser::new(std::io::Cursor::new(source.as_bytes()), &options);
-    let program = parser
-        .parse_program()
-        .map_err(|error| ShellInspectionError::new(format!("malformed shell syntax: {error}")))?;
+    let program = parse_shell_program(source, &options)?;
     let [complete] = program.complete_commands.as_slice() else {
         return Ok(None);
     };
