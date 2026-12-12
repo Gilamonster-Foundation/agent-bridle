@@ -3,7 +3,7 @@
 //! Proves the engine's whole thesis: it runs a **dynamic construct the
 //! safe-subset engine refuses** (`$(...)`) inside its dedicated worker, AND —
 //! unlike the sandbox-host engine, which refuses a restricted `exec` grant — it
-//! **confines** a restricted `exec` grant there via the `CommandInterceptor`,
+//! **confines** a restricted `exec` grant there via the static command and file-open filters,
 //! denying an out-of-scope command (structured `denied:true`) while it never
 //! runs.
 //!

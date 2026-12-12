@@ -111,12 +111,12 @@ serde_bytes = { version = "0.11", optional = true }
 # conservative update does exactly that from an old lock) → unresolved imports
 # in a published crate (broke newt-agent's mesh contract job, newt-agent#1327).
 # The requirement must name the API floor we compile against.
-brush-ocap-core = { version = "0.5.1", optional = true }
-brush-ocap-builtins = { version = "0.2", optional = true }
-brush-parser = { version = "0.4.0", optional = true }
+brush-ocap-core = { version = "=0.6.0-rc.1", optional = true }
+brush-ocap-builtins = { version = "=0.3.0-rc.1", optional = true }
+brush-parser = { package = "brush-ocap-parser", version = "=0.5.0-rc.1", optional = true }
 # A focused carried coreutils set — enough for common inspection pipelines
 # without the ~100-crate `coreutils.all` build.
-brush-ocap-coreutils-builtins = { version = "0.1", features = [
+brush-ocap-coreutils-builtins = { version = "=0.2.0-rc.1", features = [
     "coreutils.ls",
     "coreutils.cat",
     "coreutils.echo",

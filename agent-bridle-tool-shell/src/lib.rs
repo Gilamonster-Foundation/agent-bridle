@@ -7,7 +7,7 @@
 //! `exec`/`fs` leash, spawns directly, and refuses dynamic constructs by
 //! design (command substitution `$(...)`, arithmetic expansion `$((...))`,
 //! backticks, and subshells). [`BrushShellTool`] instead carries full Brush
-//! grammar in a dedicated worker; its interceptor gates the worker's own
+//! grammar in a dedicated worker; its static policies gate the worker's own
 //! external spawns and opens. When effective caveats engage an available
 //! Landlock, Seatbelt, or AppContainer backend, the worker/process tree
 //! inherits that L3 boundary; otherwise the run honestly reports
@@ -145,12 +145,12 @@ pub use shell_tool::ShellTool;
 pub use host_shell::HostShellTool;
 
 /// The carried **brush** engine (agent-bridle#20 / Track 2): a bash-in-Rust
-/// shell run in a dedicated sandboxed worker. Its `CommandInterceptor` provides
-/// the worker-local L2 leash; when an effective native backend engages, the
+/// shell run in a dedicated sandboxed worker. Its static command and file-open
+/// filters provide the worker-local L2 leash; when a native backend engages, the
 /// worker and descendants inherit that L3 boundary. Opt-in via the `brush`
 /// feature; a construction-time alternative to [`ShellTool`] behind the ADR
-/// 0005 D2 seam, using the temporary `brush-ocap-*` fork
-/// (reubeno/brush#1184).
+/// 0005 D2 seam, using the `brush-ocap-*` fork based on the upstream static-filter
+/// design (reubeno/brush#1314).
 #[cfg(feature = "brush")]
 pub use brush_shell::BrushShellTool;
 #[cfg(feature = "brush")]
