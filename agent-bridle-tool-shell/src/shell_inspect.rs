@@ -240,6 +240,7 @@ fn inspect_shell_at_depth(
     let mut nodes = Vec::new();
     let mut control_warnings = Vec::new();
     collect_inspection_nodes(&program, &mut nodes, &mut control_warnings)?;
+    refuse_here_tags_inside_words(&nodes, source)?;
 
     let mut constructs = Vec::new();
     let mut warnings = control_warnings;
@@ -641,11 +642,12 @@ fn inspect_redirect(
             // (which can also split the tag from the rest of its word) and
             // on leading whitespace, so accept only a plain word.
             if !is_plain_here_document_tag(&document.here_end, source) {
+                let tag = &document.here_end;
+                let written = source_between_words(tag, tag, source)
+                    .map_or_else(String::new, |written| format!(" `{written}`"));
                 return Err(ShellInspectionError::new(format!(
-                    "here-document delimiter `{}` is not a plain word; only a plain word, bare, \
-                     quoted whole or after one backslash, ends the body at the same line in \
-                     Brush and POSIX shells",
-                    document.here_end.value
+                    "here-document delimiter{written} is not a plain word, the only delimiter \
+                     the inspector accepts"
                 )));
             }
             let operation = if document.requires_expansion {
@@ -964,10 +966,57 @@ fn parameter_reference(expression: &ParameterExpr) -> Option<(&Parameter, bool)>
     }
 }
 
+/// Refuses a here-document whose tag lies inside a word parsed at this depth,
+/// in its own command or in another. Brush's tokenizer can take a token
+/// inside a `${…}` or `$(…)` as the tag, and a `<<` there as the operator: it
+/// ends `cat <<"${<<'EOF' }"` at `EOF` where bash and dash end it at
+/// `${<<'EOF' }`, and gives the one-line `echo $(cat <<'EOF')` a body that
+/// dash runs as commands.
+fn refuse_here_tags_inside_words(
+    nodes: &[InspectNode<'_>],
+    source: &str,
+) -> Result<(), ShellInspectionError> {
+    let mut words = Vec::new();
+    let mut tags = Vec::new();
+    for node in nodes {
+        match node {
+            InspectNode::ControlWord(word) => words.extend(word.location()),
+            InspectNode::Simple(simple) => {
+                words.extend(simple.word_or_name.as_ref().and_then(Word::location));
+                let prefix = simple.prefix.iter().flat_map(|prefix| &prefix.0);
+                for item in prefix.chain(simple.suffix.iter().flat_map(|suffix| &suffix.0)) {
+                    include_item_words(item, &mut |word: &Word| words.extend(word.location()));
+                    if let CommandPrefixOrSuffixItem::IoRedirect(IoRedirect::HereDocument(
+                        _,
+                        document,
+                    )) = item
+                    {
+                        tags.extend(document.here_end.location());
+                    }
+                }
+            }
+        }
+    }
+    for tag in tags {
+        if let Some(word) = words
+            .iter()
+            .find(|word| word.start.index <= tag.start.index && tag.end.index <= word.end.index)
+        {
+            return Err(ShellInspectionError::new(format!(
+                "here-document delimiter lies inside the word `{}`, which is not a plain word, \
+                 the only delimiter the inspector accepts",
+                slice_char_range(source, word.start.index, word.end.index)?
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a here-document tag, as written in `source`, is a plain word that
-/// Brush and POSIX shells read alike: letters, digits, `_`, `.` and `-`; bare,
-/// wholly in single or double quotes, or after one backslash. It must follow `<<` or `<<-` (blanks allowed) and end its
-/// word, so a tag Brush split from the rest of its word fails.
+/// Brush and POSIX shells read alike: letters, digits, `_`, `.` and `-`;
+/// bare, wholly in single or double quotes, or after one backslash. It must
+/// follow `<<` or `<<-` (blanks allowed) and end its word, so a tag Brush
+/// split from the rest of its word fails.
 fn is_plain_here_document_tag(tag: &Word, source: &str) -> bool {
     let Some(span) = &tag.loc else {
         return false;
@@ -1873,9 +1922,9 @@ mod tests {
         }
     }
 
-    /// Without this check each source inspects as a lone `cat`, while bash
-    /// ends the body at an earlier line and runs `printf hidden`. dash does
-    /// too, except where a comment says otherwise.
+    /// Without these checks the inspector accepts each source with
+    /// `printf hidden` inside a here-document body, while bash and dash run
+    /// that line as a command, except where a comment says only one does.
     #[test]
     fn heredoc_delimiters_that_are_not_plain_words_fail_closed() {
         for source in [
@@ -1904,10 +1953,26 @@ mod tests {
             "cat <<\x0c'EOF'\n\x0cEOF\nprintf hidden\nEOF\n",
             "cat <<-\r'EOF'\n\rEOF\nprintf hidden\nEOF\n",
             "cat <<\rEOF\n\rEOF\nprintf hidden\nEOF\n",
+            // Brush takes a `<<` inside a `${…}` or `$(…)` as the operator and
+            // the word after it as the tag, so the tag lies inside a word: of
+            // the same command, or of the next one after `;` or `|`.
+            "cat <<\"${<<'EOF' }\"\n${<<'EOF' }\nprintf hidden\nEOF\n",
+            "cat <<\"${<<'EOF' ; echo }\"\n${<<'EOF' ; echo }\nprintf hidden\nEOF\n",
+            "cat <<\"${<<'EOF' |echo }\"\n${<<'EOF' |echo }\nprintf hidden\nEOF\n",
+            // Only dash runs the line in these three. The last nests the second
+            // in a backquote body, inspected at depth 1, where spans count
+            // characters from the body's start.
+            "cat <<\"$(<<'EOF')\"\n$(<<'EOF')\nprintf hidden\nEOF\n",
+            "echo $(cat <<'EOF')\nprintf hidden\nEOF\n",
+            "echo `echo 😀 é$(cat <<'EOF')\nprintf hidden\nEOF\n`",
+            // Only bash: dash stops at the bad substitution.
+            "x=\"${<<'EOF' }\" cat\n${<<'EOF' }\nprintf hidden\nEOF\n",
         ] {
             let error = inspect_shell(source).expect_err(source);
             assert!(
-                error.to_string().contains("is not a plain word"),
+                error
+                    .to_string()
+                    .contains("is not a plain word, the only delimiter the inspector accepts"),
                 "{source:?}: {error}"
             );
         }
@@ -1925,10 +1990,11 @@ mod tests {
         }
     }
 
-    /// No source is known that reaches these two refusals past the operator
-    /// and character checks, so the predicate is pinned directly: the text a
-    /// POSIX shell reads at the tag's span must be Brush's tag, and it must
-    /// end its word.
+    /// No known source is refused by these three checks alone, so they are
+    /// pinned directly: the text at the tag's span must be Brush's tag, follow
+    /// `<<` or `<<-`, and end its word. A tag split from its word lies inside
+    /// that word, which `refuse_here_tags_inside_words` refuses first, and a
+    /// backslash-newline in or before the tag also fails the character check.
     #[test]
     fn plain_tag_is_brushs_tag_and_ends_its_word() {
         let tag = |value: &str, start: usize, end: usize| {
@@ -1950,6 +2016,7 @@ mod tests {
         let source = "cat <<EOF\nbody\nEOF\n";
         assert!(is_plain_here_document_tag(&tag("EOF", 6, 9), source));
         assert!(!is_plain_here_document_tag(&tag("EOX", 6, 9), source));
+        assert!(!is_plain_here_document_tag(&tag("EOF", 15, 18), source));
         assert!(!is_plain_here_document_tag(&tag("EO", 6, 8), source));
     }
 

@@ -590,9 +590,15 @@ async fn delimiter_quotes_split_brush_and_posix_shells() {
         "/bin/cat <<\"a'b\"\na'b\nprintf hidden\nab\n",
         "/bin/cat <<\"${EOF}\"\n${EOF}\nprintf hidden\nEOF\n",
         "/bin/cat <<\r'EOF'\n\rEOF\nprintf hidden\nEOF\n",
+        "/bin/cat <<\"${<<'EOF' }\"\n${<<'EOF' }\nprintf hidden\nEOF\n",
     ] {
         let error = agent_bridle_tool_shell::inspect_shell(source).expect_err(source);
-        assert!(error.to_string().contains("is not a plain word"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("is not a plain word, the only delimiter the inspector accepts"),
+            "{error}"
+        );
         let posix = std::process::Command::new("/bin/sh")
             .args(["-c", source])
             .output()

@@ -134,11 +134,13 @@ expanding body that contains a backslash-newline fails closed, because POSIX
 shells continue the line there and Brush does not.
 
 A here-document delimiter must be a plain word of letters, digits, `_`, `.`
-and `-`: bare, wholly in single or double quotes, or after one backslash. Any other delimiter fails closed, because Brush and POSIX
-shells can end its body at different lines: Brush removes every quote
-character (`<<"a'b"` ends at `ab` in Brush and at `a'b` in bash and dash),
-splits a tag at `${`, `$(` or `$((`, and drops a leading carriage return or
-form feed from the tag.
+and `-`: bare, wholly in single or double quotes, or after one backslash. Any
+other delimiter fails closed, because Brush and POSIX shells can end its body
+at different lines: Brush removes every quote character (`<<"a'b"` ends at `ab`
+in Brush and at `a'b` in bash and dash), splits a tag at `${`, `$(` or `$((`,
+and drops a leading carriage return or form feed from the tag. A here-document
+whose tag Brush finds inside another word, as in a one-line `$(cat <<'EOF')`,
+fails closed too.
 
 Static executable and literal-argument classification models Brush's runtime.
 Unquoted extended-glob patterns, later expanding brace groups, and
