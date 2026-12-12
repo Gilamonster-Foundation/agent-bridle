@@ -3,8 +3,8 @@
 A capability-confined family of shell engines for agent-bridle:
 
 - `BrushShellTool` (`brush`): a carried bash-in-Rust engine running in a fresh
-  worker whose command interceptor gates Brush-originated external spawns and
-  opens.
+  worker whose static command and file-open filters gate Brush-originated
+  external spawns and opens.
 - `carried-coreutils`: adds bundled `ls`, `cat`, `echo`, `head`, `sort`, and
   `wc` to Brush. The top-level facade selects it by default on supported
   targets and falls back to `ShellTool` elsewhere.
@@ -17,6 +17,15 @@ integration. No broker client or shell activation is available yet. The private
 codec checks canonical MerkleNode CIDs, causal response links, 32-byte challenges,
 1 MiB frames, and a 512 KiB receiver request limit. Responses retain the existing
 frame limit. Host callbacks remain responsible for policy; identity is not authority.
+
+The `brush` feature consumes the `brush-ocap-*` prereleases based on the
+upstream static-filter API. Its final command policy checks the transformed
+program and working directory, requires an explicit environment, and preserves
+original spelling separately from executable identity and `argv[0]`. Carried
+utilities pass the same final authorization before their private authenticated
+spawn. The `exec` builtin remains unavailable inside the private worker because
+process replacement would discard its response protocol. External descendants
+still require the inherited native sandbox for filesystem confinement.
 
 On Unix, Brush and Host provide `which` as a shell function backed by
 `command -v`, using the selected shell's current PATH and lookup semantics.

@@ -782,3 +782,7 @@ mod receive_message_tests {
         assert_eq!(pipe_holders(&writer), [writer.as_raw_fd()]);
     }
 }
+// Build-only namespace setup must precede Landlock, in the single-threaded
+// fork child. Keep its raw syscalls in the existing unsafe boundary.
+#[cfg(target_os = "linux")]
+pub mod build_isolation;

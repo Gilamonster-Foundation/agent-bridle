@@ -369,6 +369,11 @@ fn collect_pipeline_nodes<'a>(
                 ));
                 collect_compound_list(&for_clause.body.list, nodes, warnings)?;
             }
+            Command::Compound(CompoundCommand::ExtendedTest(_), _) => {
+                return Err(ShellInspectionError::new(
+                    "extended test commands are not yet represented by the stable inspection projection",
+                ));
+            }
             Command::Compound(_, _) => {
                 return Err(ShellInspectionError::new(
                     "compound shell commands are not yet represented by the stable inspection projection",
@@ -377,11 +382,6 @@ fn collect_pipeline_nodes<'a>(
             Command::Function(_) => {
                 return Err(ShellInspectionError::new(
                     "shell function definitions are not yet represented by the stable inspection projection",
-                ));
-            }
-            Command::ExtendedTest(_, _) => {
-                return Err(ShellInspectionError::new(
-                    "extended test commands are not yet represented by the stable inspection projection",
                 ));
             }
         }
@@ -1453,6 +1453,8 @@ mod tests {
             "--unknown",
             "'-v'",
             r"\-v",
+            r"\--",
+            "'--'",
             r#""--""#,
         ] {
             let source = format!("timeout 5 {program} sh -c true");
