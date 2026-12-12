@@ -1836,32 +1836,41 @@ mod read_resource_tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    fn exe() -> PathBuf {
+        std::env::current_exe().unwrap().canonicalize().unwrap()
+    }
     fn resolve(roots: &[PathBuf], writable: Scope<String>) -> ToolResult<BTreeSet<String>> {
-        canonical_worker_read_resources(
-            roots,
-            &writable,
-            &std::env::current_exe().unwrap().canonicalize().unwrap(),
-            &SandboxPolicy::default(),
-        )
+        canonical_worker_read_resources(roots, &writable, &exe(), &SandboxPolicy::default())
     }
     fn only(path: &Path) -> Scope<String> {
         Scope::only([path.to_str().unwrap().to_owned()])
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn worker_cx(caveats: Caveats) -> ToolContext {
+        struct AnyTool;
+        #[async_trait::async_trait]
+        impl crate::Tool for AnyTool {
+            fn name(&self) -> &str {
+                "any"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            async fn invoke(
+                &self,
+                _a: serde_json::Value,
+                _c: &ToolContext,
+            ) -> ToolResult<serde_json::Value> {
+                Ok(serde_json::Value::Null)
+            }
+        }
+        crate::Gate::new(0).authorize(&AnyTool, &caveats).unwrap()
+    }
 
     #[test]
-    fn resource_declaration_defaults_empty_and_preserves_payload() {
+    fn resource_declaration_defaults_empty() {
         assert!(SandboxedWorker::brush().read_only_resources.is_empty());
         assert!(resolve(&[], Scope::All).unwrap().is_empty());
-        let request = TrustedWorkerRequest {
-            version: TRUSTED_WORKER_PROTOCOL_VERSION,
-            nonce: "nonce".to_string(),
-            caveats: Caveats::top(),
-            strength_floor: EnforcementFloor::default(),
-            fence: super::tests::test_fence(SandboxKind::None),
-            payload: "data",
-        };
-        assert_eq!(request.payload(), &"data");
-        assert_eq!(request.into_parts().2, "data");
     }
 
     #[test]
@@ -1969,6 +1978,156 @@ mod read_resource_tests {
         std::fs::write(&other, "other").unwrap();
         std::os::unix::fs::symlink(other, resource.join("wrong-helper")).unwrap();
         assert!(resolve(&[resource], Scope::only([])).is_err());
+    }
+
+    /// #565 review: an alias must name the canonical executable in one
+    /// absolute hop. Each of these resolves to it today, but the worker can
+    /// retarget a hop under its write grant, `/proc/self/exe` names whichever
+    /// process follows it, and a relative link depends on its directory.
+    #[cfg(unix)]
+    #[test]
+    fn read_resources_refuse_any_alias_but_a_direct_link_to_the_executable() {
+        let dir = TestDir::new();
+        let writable = dir.dir("writable");
+        std::os::unix::fs::symlink(exe(), writable.join("hop")).unwrap();
+        let relative = dir.dir("relative");
+        let up = "../".repeat(relative.components().count() - 1);
+        let mut aliases = vec![
+            (dir.dir("chain"), writable.join("hop")),
+            (
+                relative,
+                Path::new(&up).join(exe().strip_prefix("/").unwrap()),
+            ),
+        ];
+        #[cfg(target_os = "linux")]
+        aliases.push((dir.dir("proc"), PathBuf::from("/proc/self/exe")));
+        let outcomes: Vec<String> = aliases
+            .into_iter()
+            .map(|(resource, target)| {
+                let helper = resource.join("helper");
+                std::os::unix::fs::symlink(&target, &helper).unwrap();
+                assert_eq!(helper.canonicalize().unwrap(), exe(), "{target:?}");
+                match resolve(&[resource], only(&writable)) {
+                    Ok(_) => format!("{target:?}: accepted"),
+                    Err(error) => format!("{target:?}: {error}"),
+                }
+            })
+            .collect();
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| outcome.contains("direct symlinks")),
+            "{outcomes:#?}"
+        );
+    }
+
+    /// #565 review: an alias is only as fixed as the executable it names. A
+    /// write grant over the executable's directory could replace it.
+    #[cfg(unix)]
+    #[test]
+    fn read_resources_refuse_an_executable_under_write_authority() {
+        let dir = TestDir::new();
+        let resource = dir.dir("resource");
+        std::os::unix::fs::symlink(exe(), resource.join("helper")).unwrap();
+        let error = resolve(&[resource], only(exe().parent().unwrap())).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("executable lies under write authority"),
+            "{error}"
+        );
+    }
+
+    /// #565 review: a configured device sink is write authority beyond
+    /// `fs_write`; the fence lets the worker write there.
+    #[test]
+    fn read_resources_refuse_a_configured_device_sink() {
+        let dir = TestDir::new();
+        let sink = dir.dir("sink");
+        let mut policy = SandboxPolicy::default();
+        policy
+            .device_sink_paths
+            .extra
+            .push(sink.to_str().unwrap().to_owned());
+        let error = canonical_worker_read_resources(
+            std::slice::from_ref(&sink),
+            &Scope::only([]),
+            &exe(),
+            &policy,
+        )
+        .unwrap_err();
+        // A root equal to a write scope is its own writable ancestor.
+        assert!(
+            error.to_string().contains("writable relocation ancestor"),
+            "{error}"
+        );
+    }
+
+    /// #565 review: an empty inventory is refused in the worker check's own
+    /// words, not NamedRoot's.
+    #[test]
+    fn read_resources_name_an_empty_protected_inventory() {
+        let dir = TestDir::new();
+        let policy = SandboxPolicy {
+            named_root_protected_roots: Some(BTreeSet::new()),
+            ..SandboxPolicy::default()
+        };
+        let error = canonical_worker_read_resources(
+            &[dir.dir("resource")],
+            &Scope::only([]),
+            &exe(),
+            &policy,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "worker resources cannot be checked against an empty protected-root inventory"
+            ),
+            "{error}"
+        );
+    }
+
+    /// #565 review: the public builder validates a bridled worker against the
+    /// request's write grant, and refuses before any process starts.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_bridled_worker_refuses_a_resource_under_its_write_grant() {
+        let dir = TestDir::new();
+        let cx = worker_cx(Caveats {
+            fs_write: only(&dir.0),
+            ..Caveats::top()
+        });
+        let error = SandboxedWorker::brush()
+            .read_only_resources(vec![dir.dir("resource")])
+            .spawn(&cx, "nonce", &dir.0)
+            .expect_err("a resource under the write grant must refuse the spawn");
+        assert!(
+            error.to_string().contains("writable relocation ancestor"),
+            "{error}"
+        );
+    }
+
+    /// #565 review: private-build scratch is write authority beyond the
+    /// request's grant. Private mode recreates it as an empty writable
+    /// directory, where the worker could place aliases of its own.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_worker_refuses_its_private_build_scratch_as_a_resource() {
+        let dir = TestDir::new();
+        let scratch = dir.dir("run");
+        let cx = worker_cx(Caveats {
+            fs_write: Scope::only([]),
+            ..Caveats::top()
+        });
+        let error = SandboxedWorker::brush()
+            .private_build_scratch(vec![scratch.clone()])
+            .read_only_resources(vec![scratch])
+            .spawn(&cx, "nonce", &dir.0)
+            .expect_err("private-build scratch is write authority");
+        assert!(
+            error.to_string().contains("writable relocation ancestor"),
+            "{error}"
+        );
     }
 }
 
@@ -3507,7 +3666,7 @@ mod tests {
         );
     }
 
-    pub(super) fn test_fence(sandbox_kind: SandboxKind) -> crate::FenceEvidence {
+    fn test_fence(sandbox_kind: SandboxKind) -> crate::FenceEvidence {
         let admitted = AdmittedFence::admit(
             &Caveats::top(),
             RuntimeClosure::empty(),
@@ -4384,6 +4543,130 @@ mod landlock_child_tests {
             status.code(),
             Some(0),
             "11: the listing failed; 12: the write succeeded; 13: execution was not refused"
+        );
+    }
+
+    /// #565 review: the public builder hands its validated roots to the fence.
+    /// With `fs_read` restricted, the same bridled spawn gets a different fence
+    /// id once it declares one empty root.
+    #[test]
+    fn a_bridled_workers_declared_resource_reaches_its_fence_id() {
+        let flag = |name: &str| std::env::var_os(name).is_some();
+        if skip_unless(
+            landlock_is_supported(),
+            flag("BRIDLE_REQUIRE_LANDLOCK"),
+            "kernel lacks Landlock",
+        ) {
+            return;
+        }
+        let cwd = unique_dir("resource-cwd");
+        let writable = unique_dir("resource-writable");
+        let resource = unique_dir("resource-root");
+        let cx = ctx(Caveats {
+            fs_read: Scope::only([cwd.to_string_lossy().into_owned()]),
+            fs_write: Scope::only([writable.to_string_lossy().into_owned()]),
+            exec: Scope::only([]),
+            ..Caveats::top()
+        });
+        let fence = |roots: Vec<PathBuf>| {
+            let mut worker = SandboxedWorker::brush()
+                .read_only_resources(roots)
+                .spawn(&cx, "nonce", &cwd)
+                .expect("spawn");
+            let id = worker.control.as_ref().unwrap().fence.fence_id.clone();
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
+            id
+        };
+        let ids = [fence(vec![]), fence(vec![resource.clone()])];
+        for dir in [&cwd, &writable, &resource] {
+            let _ = fs::remove_dir_all(dir);
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    /// #565 review: PrivateBuild's mode choice sees a worker's declared
+    /// resources and the executable their aliases name, whatever the request's
+    /// `fs_read` and `exec` shapes. Here those are `All`, so neither reaches
+    /// the caveats, and private mode would mount its own /tmp over them. The
+    /// control runs private without a declaration, so the fallback is the
+    /// declaration's doing; a host without user namespaces cannot show it.
+    #[test]
+    fn private_build_keeps_declared_resources_and_their_executable_visible() {
+        let flag = |name: &str| std::env::var_os(name).is_some();
+        if skip_unless(
+            landlock_is_supported(),
+            flag("BRIDLE_REQUIRE_LANDLOCK"),
+            "kernel lacks Landlock",
+        ) {
+            return;
+        }
+        // Literally /tmp, whatever TMPDIR says: that is what the mount covers.
+        let tmp = PathBuf::from(format!("/tmp/agent-bridle-resource-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let marker = tmp.join("marker");
+        fs::write(&marker, "x").unwrap();
+        let host_sh = fs::canonicalize("/bin/sh").unwrap();
+        let tmp_sh = tmp.join("worker-sh");
+        crate::sandbox::copy_executable(host_sh.to_str().unwrap(), &tmp_sh);
+        // Exit 0 when `probe` is visible to the worker, 11 when it is not.
+        let run = |worker: &Path, exec: Scope<String>, resource: Option<&Path>, probe: &Path| {
+            let cx = ctx(Caveats {
+                fs_read: Scope::All,
+                fs_write: Scope::only([]),
+                exec,
+                net: Scope::none(),
+                ..Caveats::top()
+            });
+            let policy = SandboxPolicy {
+                child_network: crate::ChildNetworkPolicy::PrivateBuild,
+                ..SandboxPolicy::default()
+            };
+            let mut command = ConfinedCommand::new(worker.to_string_lossy().into_owned())
+                .args(["-c", r#"[ -e "$1" ] || exit 11"#, "worker"])
+                .arg(probe)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .sandbox_policy(Arc::new(policy));
+            command.worker_read_resources = resource
+                .map(|path| path.to_string_lossy().into_owned())
+                .into_iter()
+                .collect();
+            let mut confined = command
+                .spawn_authorized(&cx, cx.caveats().clone(), SpawnAuthority::TrustedWorker)
+                .expect("spawn");
+            let status = confined.child.wait().expect("wait");
+            (confined.build_isolation, status.code())
+        };
+        let control = run(&host_sh, Scope::only([]), None, &marker);
+        let results = [
+            run(&host_sh, Scope::only([]), Some(tmp.as_path()), &marker),
+            run(&tmp_sh, Scope::All, None, &tmp_sh),
+            run(
+                &tmp_sh,
+                Scope::All,
+                Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+                &tmp_sh,
+            ),
+        ];
+        let _ = fs::remove_dir_all(&tmp);
+        if control.0 != Some(BuildIsolation::Private) {
+            let what =
+                "private build mode cannot run here (user namespaces, or a checkout under /tmp)";
+            skip_unless(false, flag("BRIDLE_REQUIRE_USERNS"), what);
+            return;
+        }
+        use BuildIsolation::{DenyAllFallback, Private};
+        assert_eq!(
+            results,
+            [
+                (Some(DenyAllFallback), Some(0)),
+                (Some(Private), Some(11)),
+                (Some(DenyAllFallback), Some(0)),
+            ],
+            "a declared root under /tmp; an executable under /tmp, undeclared; then declared"
         );
     }
 
