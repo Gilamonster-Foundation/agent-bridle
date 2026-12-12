@@ -267,9 +267,10 @@ pub trait Sandbox: Send + Sync {
     /// overrides this with the authority it can actually be shown to enforce.
     ///
     /// `stdio` is the spawn's declared [`crate::StdioPosture`] — whether this
-    /// specific spawn's stdin/stdout/stderr are each a pipe/`/dev/null`
-    /// (`Audited`) or something this builder cannot vouch for (`Unaudited`,
-    /// the default). Only [`SeatbeltSandbox`] consults it today (the Mach
+    /// specific spawn's stdin/stdout/stderr are each an audited shape (a pipe,
+    /// `/dev/null` or an ADR 0015 E7/E8 trusted-worker socket: `Audited`) or
+    /// something this builder cannot vouch for (`Unaudited`, the default).
+    /// Only [`SeatbeltSandbox`] consults it today (the Mach
     /// deputy audit's own precondition, agent-bridle#416 round 3: an L3 scope
     /// bound is the admission gate under a non-Kernel floor, so it must share
     /// the same stdio precondition `seatbelt_net_kernel_witness` already
@@ -3384,7 +3385,8 @@ mod seatbelt_impl {
     /// "no ambient relay found" on the probed host is an observation about
     /// that host, not a closure proof. This governs ONLY the deny-all,
     /// zero-`mach:`-grant shape, and ONLY when the caller is unprivileged and
-    /// the spawn's stdio is pipe/null-only — [`super::seatbelt_net_kernel_witness`]'s
+    /// the spawn's stdio is audited (pipe, null or an E7/E8 worker socket) —
+    /// [`super::seatbelt_net_kernel_witness`]'s
     /// other parameters, enforced at `caller_is_root`/the spawn's declared
     /// [`crate::StdioPosture`]. A named grant, a loopback scope, a remote-host
     /// allowlist, a root-owned caller, or unaudited stdio are all unaffected

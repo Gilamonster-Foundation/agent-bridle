@@ -1,6 +1,6 @@
 # ADR 0015 — macOS Seatbelt net axis: loopback kernel-confinement + the remote-host allow-list frontier
 
-- Status: **Partially superseded (2026-08-11); amended E5 (2026-09-28), E6 (2026-09-29), E7 (2026-10-02)** — the
+- Status: **Partially superseded (2026-08-11); amended E5 (2026-09-28), E6 (2026-09-29), E7 (2026-10-02), E8 (2026-12-12)** — the
   SBPL direct-socket findings remain valid, but every claim below that a
   restricted Seatbelt net scope is a complete `Kernel` witness or is admissible
   is superseded by the E4 ruling in this document. The E4 ambient Mach
@@ -160,7 +160,7 @@ Native evidence: macOS 15.7.3 (24G419), Darwin, arm64.
 | `sysctl-write` (a network-relevant OID) | **CLOSED (OS-privilege-gated, not a Seatbelt rule)** | `sysctl -w net.inet.tcp.msl=30000` fails `EPERM` ("Operation not permitted") **both unconfined and confined** — the OID is `CTLFLAG_PRIVILEGED` (root-only), independent of Seatbelt. Not a working positive control for the same reason as `iokit-open` and `utun`: the floor here is root privilege, not confinement, so there is nothing for this profile to add. |
 | `file-ioctl` (a write-class interface ioctl, e.g. `SIOCSIFFLAGS`) | **CLOSED (OS-privilege-gated, not a Seatbelt rule)** | After confirming the read-class `SIOCGIFFLAGS(lo0)` ioctl path works, the write-class `SIOCSIFFLAGS(lo0)` (re-asserting the interface's own current flags, a no-op mutation) fails `EPERM` **both unconfined and confined** — interface configuration ioctls are root-gated on macOS regardless of the calling process's sandbox state. Same disposition as `sysctl-write`. |
 | `process-info` / `signal` to an unconfined sibling process | **REACHABLE both ways — an explicit accepted limit of this DIRECT-egress claim, not evidence of deputy completeness (round-2 review, agent-bridle#416)** | Against an owned, already-running unconfined `sleep` process: `kill(pid, 0)` (signal-capable probe) and `sysctl(KERN_PROCARGS2)` (the same call `ps`/`lsof` use to read another process's argv) **both succeed, confined and unconfined** — this profile's two rules (`deny network*`, `deny mach-lookup`) don't touch the `signal`/`process-info` SBPL operations at all, so they stay at the base `(allow default)`. Neither is itself a network-egress channel for the confined child: delivering a signal only has effect if the UNCONFINED target process reacts to it by doing something — a colluding/receptive external process, the same threat-model boundary already applied to `mach-register` below; and reading another process's launch arguments is a (real, declared) information-disclosure channel, not an exercise of network authority by the confined child itself. Flagged, not silently assumed closed: a future, stricter profile wanting to narrow this would add `(deny signal)`/`(deny process-info*)` and re-allow only what's needed, but #405's question — can the child cause ITS OWN network egress — is unaffected either way. This row (like the shm/sem row above) is an accepted, declared limit of a DIRECT-egress claim, not proof that the deputy set is exhaustive. |
-| XPC beyond `mach-lookup` (a pre-connected port or fd passed into the child, bypassing a fresh bootstrap lookup) | **CLOSED BY CONSTRUCTION, ENFORCED AT SPAWN (round-2 review, agent-bridle#416, 2026-10-02)** | **Correction:** this row originally claimed "every call site configures only `Stdio::piped()`/`Stdio::null()`" — that was false; `agent-bridle-core/src/spawn.rs` defaulted unset stdio to inherited, and `ConfinedCommand::stdin`/`stdout`/`stderr` accepted an arbitrary `Stdio`, including a wrapped fd (the trusted-worker control channel deliberately does this). The claim is now true by CONSTRUCTION instead of by code-review assertion: [`ConfinedStdio`](../../agent-bridle-core/src/spawn.rs) has exactly three variants (`Piped`, `Null`, `Other`), and the Seatbelt `net:none` Kernel witness ([`seatbelt_net_kernel_witness`](../../agent-bridle-core/src/sandbox.rs)) requires `stdio_audited` — every one of stdin/stdout/stderr is `Piped`/`Null` for THIS spawn — checked at `ConfinedCommand::spawn`, not assumed. A spawn using `Other` (inherited, a redirected file, a wrapped fd) stays outside the audited shape and its net witness stays Advisory, regardless of this row's Mach-lookup argument. For a spawn that IS in the audited shape, the argument above holds: Mach send rights are not inherited across `fork`+`exec` except the standard task/host special ports, none of which hand out a network-capable service without itself going through `bootstrap_look_up` (already covered by the blanket `(deny mach-lookup)` above) or an entitled/root-gated call (the same class as `iokit-open`/`utun`). **Superseded for the trusted-worker control channel specifically by amendment E7**, which argues that channel's own one-shot, host-torn-down-on-return shape and gives it a named audited variant (`ConfinedStdio::WorkerControl`) — distinct from, and narrower than, this row's general `Other` disposition, which still stands for every other inherited/redirected/wrapped fd. |
+| XPC beyond `mach-lookup` (a pre-connected port or fd passed into the child, bypassing a fresh bootstrap lookup) | **CLOSED BY CONSTRUCTION, ENFORCED AT SPAWN (round-2 review, agent-bridle#416, 2026-10-02)** | **Correction:** this row originally claimed "every call site configures only `Stdio::piped()`/`Stdio::null()`" — that was false; `agent-bridle-core/src/spawn.rs` defaulted unset stdio to inherited, and `ConfinedCommand::stdin`/`stdout`/`stderr` accepted an arbitrary `Stdio`, including a wrapped fd (the trusted-worker control channel deliberately does this). The claim is now true by CONSTRUCTION instead of by code-review assertion: [`ConfinedStdio`](../../agent-bridle-core/src/spawn.rs) has exactly three variants (`Piped`, `Null`, `Other`), and the Seatbelt `net:none` Kernel witness ([`seatbelt_net_kernel_witness`](../../agent-bridle-core/src/sandbox.rs)) requires `stdio_audited` — every one of stdin/stdout/stderr is `Piped`/`Null` for THIS spawn — checked at `ConfinedCommand::spawn`, not assumed. A spawn using `Other` (inherited, a redirected file, a wrapped fd) stays outside the audited shape and its net witness stays Advisory, regardless of this row's Mach-lookup argument. For a spawn that IS in the audited shape, the argument above holds: Mach send rights are not inherited across `fork`+`exec` except the standard task/host special ports, none of which hand out a network-capable service without itself going through `bootstrap_look_up` (already covered by the blanket `(deny mach-lookup)` above) or an entitled/root-gated call (the same class as `iokit-open`/`utun`). **Superseded for the trusted-worker control channel specifically by amendment E7**, which argues that channel's own one-shot, host-torn-down-on-return shape and gives it a named audited variant (`ConfinedStdio::WorkerControl`) — distinct from, and narrower than, this row's general `Other` disposition, which still stands for every other inherited/redirected/wrapped fd. Amendment E8 adds one more named shape, the worker's one-way output sockets (`ConfinedStdio::WorkerOutput`). |
 | AppleEvents / `osascript` targeting another app | **CLOSED (measured, 2026-10-01)** | Earlier attempts over an interactive ssh session hung indefinitely (TCC automation consent has no one present to approve it headlessly). Measured for real from the operator's desktop-owned GUI session (Automation granted): unconfined, `tell application "Finder" to get name of startup disk` succeeds (`Macintosh HD`, exit 0) and `tell application "Safari" to open location` reaches an owned loopback listener (logged `GET /unconfined-probe`). Confined (same zero-floor profile): **both AppleEvent sends fail before ever reaching the target app** — `Connection Invalid error for service com.apple.hiservices-xpcservice` (the XPC service that mediates AppleEvent delivery/target resolution) followed by an AppleScript syntax error from the broken reply, exit 1; the listener log shows no `/confined-probe` request at all. `com.apple.hiservices-xpcservice` is reached via `mach-lookup` and is not on `MACH_SERVICE_CANDIDATES`, so it is denied identically to any other unlisted service — closed by the same blanket `(deny mach-lookup)` floor as the pasteboard row, not a new mechanism. |
 | Mach service *registration* (`mach-register`) by the confined child | **OUT OF THREAT MODEL** | #405's question is whether the confined child itself can cause egress. A child registering a service only matters if ANOTHER process — necessarily itself already unconfined and network-capable — chooses to call into it; the confined child gained no new authority by publishing. This is a colluding-process scenario, not an ambient system-service deputy, and is out of scope for the same reason `ipc-posix-shm`/`sem` relay is. |
 
@@ -211,6 +211,7 @@ So: `net: none` may resolve `Bounded(∅)` at `Kernel` strength once (a) the
 AppleEvents row above closes (or is shown to need its own SBPL rule), (b)
 `MACH_DEPUTY_AUDIT` (`agent-bridle-core/src/sandbox.rs`) is flipped to
 `Complete`, (c) the spawn's stdin/stdout/stderr are each a pipe or `/dev/null`
+(amended: E7 adds the worker's control channel, E8 its output sockets)
 — checked at spawn via `ConfinedStdio`/`StdioPosture::Audited`, not merely
 claimed (round-2 review item 1), enforced at BOTH L3 and L4 (round-3 review:
 a prior revision enforced it only in the L4 witness, leaving L3 to admit an
@@ -324,7 +325,8 @@ credit for an arbitrary fd, only `SandboxedWorker::spawn_supported`'s own
 `SandboxedWorker::spawn_supported`'s stdout/stderr (already real pipes) are
 migrated from raw `Stdio::piped()` to the named `ConfinedStdio::Piped`
 alongside it, closing the same "doesn't claim the credit it could" gap E6's
-round-2 review found and fixed in `host_shell.rs`.
+round-2 review found and fixed in `host_shell.rs`. Amendment E8 later
+replaced those pipes with one-way sockets (`ConfinedStdio::WorkerOutput`).
 
 **Promotion — and its limit.** With this amendment, a `BrushShellTool`/
 `run_command` spawn's `stdio_audited` is `true` whenever `MACH_DEPUTY_AUDIT`
@@ -370,6 +372,49 @@ limitation above is real and unaffected by this fix. (newt's own
 `run_command` path never exercises this raw shape, because `shell.rs` narrows
 first — see the Promotion paragraph above.) See newt-agent #2673/#2680 for
 the field trace and the end-to-end probe under the operator's real config.
+
+## Amendment E8 — worker output is a named audited shape (2026-12-12, agent-bridle#554)
+
+A sandboxed worker's stdout and stderr are wrapped as
+`ConfinedStdio::WorkerOutput` (`agent-bridle-core/src/spawn.rs`), and
+`is_audited` credits it. On Linux each is one end of a fresh
+`UnixStream::pair()`. On macOS each is still a fresh pipe, for the reason in
+the last bullet below. For worker output only, this supersedes E6 (c)'s "a pipe
+or `/dev/null`" and E7's record of those streams as `ConfinedStdio::Piped`.
+Every other inherited, redirected or wrapped descriptor stays `Other` and
+`Advisory`.
+
+E7's argument does not carry over. The control channel carries one message,
+and then the host drops its end; an output channel stays open for the
+worker's whole life. The argument here is about direction:
+
+- `WorkerOutputHandle::pair` shuts the host end for writing before it
+  returns, so before the spawn. From then on the kernel refuses every host
+  send on it, `SCM_RIGHTS` included (`EPIPE`, measured on Linux 6.8 and on
+  macOS, where XNU's `uipc_shutdown` calls `socantsendmore`). The shutdown
+  belongs to the socket, so a duplicate of the host end cannot send either,
+  and the worker reads only EOF.
+- On Linux, a pipe's read end can be reopened for writing through
+  `/proc/<pid>/fd/N`, which is the frame-injection path this shape closes.
+  The same open on a socket fails with `ENXIO` (measured on Linux 6.8).
+- Only the spawn module can mint the handle. `pair` is private, the handle
+  has no `Clone`, `From` or `Default`, and it is not re-exported, so no
+  caller can claim this credit for another descriptor.
+- No request protocol rides the channel. The host reads frames and EOF with
+  plain `read(2)`, as it did from the pipes. On Linux that discards a
+  descriptor the worker attaches with `SCM_RIGHTS` (measured: no new
+  descriptor in the host's table). On macOS the same read installs it in the
+  host, without close-on-exec (measured: 6 descriptors became 7), and a worker
+  that sent its own output end that way would keep the host from ever reading
+  EOF. So on macOS `pair` returns a fresh pipe, which is E6's shape: it
+  carries no descriptors, and `/dev/fd/N` cannot reopen its read end for
+  writing (measured: `EACCES`), while it does reopen both socket ends.
+
+So the channel carries bytes from the worker to the host and nothing back,
+which is the property E6 (c) asked of a pipe. **Verified:**
+`worker_output_pair_is_one_way` (`spawn.rs`, Linux) and
+`worker_output_is_a_socket_only_on_linux` (Linux, and CI's macOS Seatbelt
+job).
 
 ## Question
 
