@@ -2642,6 +2642,9 @@ mod tests {
             control: Ok(control),
         };
         let (endpoint, mut supervisor) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Before its peer closes: macOS refuses SO_RCVTIMEO on a socket whose
+        // peer is gone (EINVAL).
+        supervisor.set_read_timeout(Some(timeout)).unwrap();
         spawned
             .send_payload_with_control_channel(&"endpoint wanted", endpoint, timeout)
             .unwrap();
@@ -2649,7 +2652,6 @@ mod tests {
         delegated.write_all(b"via endpoint").unwrap();
         drop(delegated);
         // End of stream only once every copy of the endpoint is closed.
-        supervisor.set_read_timeout(Some(timeout)).unwrap();
         let mut bytes = Vec::new();
         supervisor.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"via endpoint");
