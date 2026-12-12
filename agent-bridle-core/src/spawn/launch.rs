@@ -812,7 +812,8 @@ mod tests {
     /// `run` confines its thread before any child exists, so a private build
     /// cannot give its children namespaces: under `net: none` they run under
     /// the deny-all floors, and `run` reports that rather than act silently as
-    /// `DenyDirect`.
+    /// `DenyDirect`. With a granted `net` the mode is inert, so there is no
+    /// fallback to report.
     #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
     #[test]
     fn run_reports_a_private_build_as_the_deny_all_fallback() {
@@ -820,17 +821,21 @@ mod tests {
             eprintln!("skipping: Landlock unavailable");
             return;
         }
-        let cx = ctx(&Caveats {
-            net: Scope::none(),
-            ..Caveats::top()
-        });
-        for (child_network, expected) in [
-            (ChildNetworkPolicy::DenyDirect, None),
-            (
-                ChildNetworkPolicy::PrivateBuild,
-                Some(BuildIsolation::DenyAllFallback),
-            ),
+        // A write grant engages the fence whatever `net` is; with nothing
+        // restricted `run` would return before the mode is decided.
+        let tmp = std::env::temp_dir().canonicalize().expect("temp dir");
+        let fs_write = Scope::only([tmp.to_string_lossy().into_owned()]);
+        let fallback = Some(BuildIsolation::DenyAllFallback);
+        for (child_network, net, expected) in [
+            (ChildNetworkPolicy::DenyDirect, Scope::none(), None),
+            (ChildNetworkPolicy::PrivateBuild, Scope::none(), fallback),
+            (ChildNetworkPolicy::PrivateBuild, Scope::All, None),
         ] {
+            let cx = ctx(&Caveats {
+                fs_write: fs_write.clone(),
+                net: net.clone(),
+                ..Caveats::top()
+            });
             let policy = Arc::new(SandboxPolicy {
                 child_network,
                 ..SandboxPolicy::default()
@@ -838,7 +843,7 @@ mod tests {
             let plan = LaunchPlan::new(&cx, &policy);
             let launch = ConfinedLaunch::admit(&plan, &cx, ["echo".to_string()]).expect("admit");
             let ((), isolation) = launch.run(|_| Ok(())).expect("run");
-            assert_eq!(isolation, expected, "{child_network:?}");
+            assert_eq!(isolation, expected, "{child_network:?} with net {net:?}");
         }
     }
 

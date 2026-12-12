@@ -274,10 +274,10 @@ fn private_build_gives_the_child_its_own_loopback_tmp_and_run_directory() {
     }
 }
 
-/// The deny-all fallback, chosen before fork for a /tmp input or program the
-/// caller did not declare as scratch, or after a private setup that failed in
-/// the child, where the funnel must retry one fresh child. Either way no inet
-/// socket opens.
+/// The deny-all fallback, chosen before fork for a /tmp input, output or
+/// program the caller did not declare as scratch, or after a private setup
+/// that failed in the child, where the funnel must retry one fresh child.
+/// Either way no inet socket opens.
 #[test]
 fn a_tmp_input_or_a_failed_private_setup_runs_the_child_under_deny_all() {
     if no_landlock() || hidden(LANDLOCK) {
@@ -286,6 +286,11 @@ fn a_tmp_input_or_a_failed_private_setup_runs_the_child_under_deny_all() {
     let fixture = Fixture::new();
     let input = Caveats {
         fs_read: Scope::only([fixture.run.to_str().unwrap().to_owned()]),
+        ..caveats()
+    };
+    // Private mode would keep these writes in its own /tmp, off the host.
+    let output = Caveats {
+        fs_write: Scope::only([fixture.run.to_str().unwrap().to_owned()]),
         ..caveats()
     };
     // A granted program under /tmp, which the private /tmp would hide: exec
@@ -307,6 +312,7 @@ fn a_tmp_input_or_a_failed_private_setup_runs_the_child_under_deny_all() {
     let eacces = libc::EACCES.to_string();
     for (route, program, caveats, scratch) in [
         ("a /tmp input", exe(), input, vec![]),
+        ("a /tmp output", exe(), output, vec![]),
         ("a /tmp program", program, tmp_program, vec![]),
         ("a failed private setup", exe(), caveats(), vec![collision]),
     ] {

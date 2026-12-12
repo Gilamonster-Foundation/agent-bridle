@@ -2269,8 +2269,10 @@ pub(crate) mod landlock_impl {
                     .flatten()
                     .map(std::path::Path::new);
                 use agent_bridle_fdguard::build_isolation::{confine, BuildFences, Fences};
-                // Private mode keeps inet sockets, which reach only the new
-                // namespace's loopback; the fallback denies every off-box family.
+                // Each program's socket rule is a denylist. Private mode denies
+                // AF_PACKET and keeps inet sockets, which reach only the new
+                // namespace's loopback. The fallback denies AF_INET, AF_INET6 and
+                // AF_PACKET, as DenyDirect does. Neither filters other families.
                 let fallback = confine(
                     command.expect("private build requires a command"),
                     BuildFences {
@@ -2625,6 +2627,85 @@ pub(crate) mod landlock_impl {
         .map_err(|e| denied(e.to_string()))?;
 
         BpfProgram::try_from(filter).map_err(|e| denied(e.to_string()))
+    }
+
+    #[cfg(test)]
+    mod private_program_tests {
+        /// The private program's own floors, applied with no namespace, so this
+        /// runs in plain CI. A child under it keeps inet sockets, which private
+        /// mode confines to the namespace's loopback, and gets the program's
+        /// EACCES for an AF_PACKET socket, for TIOCSTI and TIOCLINUX, and for
+        /// io_uring setup. The probe is Python because core forbids `unsafe` and
+        /// no safe Rust API issues those ioctls or `io_uring_setup`.
+        #[test]
+        fn the_private_program_denies_packet_sockets_tty_injection_and_io_uring() {
+            let python = "/usr/bin/python3";
+            if !std::path::Path::new(python).exists() {
+                assert!(
+                    std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none(),
+                    "BRIDLE_REQUIRE_LANDLOCK is set but {python}, the probe, is absent"
+                );
+                eprintln!("skipping: no {python}, the probe");
+                return;
+            }
+            // fd 0 is /dev/null, where an allowed ioctl fails with ENOTTY; the
+            // filter answers before the kernel looks at the descriptor.
+            let probe = format!(
+                r#"
+import ctypes, fcntl, socket
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def errno(call):
+    try:
+        call()
+        return 0
+    except OSError as error:
+        return error.errno
+
+
+def io_uring_setup():
+    if libc.syscall({io_uring_setup}, 0, None) < 0:
+        raise OSError(ctypes.get_errno(), "io_uring_setup")
+
+
+print(
+    "inet=%d" % errno(lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).close()),
+    "packet=%d" % errno(lambda: socket.socket({packet}, socket.SOCK_RAW).close()),
+    "tiocsti=%d" % errno(lambda: fcntl.ioctl(0, {tiocsti}, b"x")),
+    "tioclinux=%d" % errno(lambda: fcntl.ioctl(0, {tioclinux}, b"\0")),
+    "io_uring=%d" % errno(io_uring_setup),
+)
+"#,
+                io_uring_setup = libc::SYS_io_uring_setup,
+                packet = libc::AF_PACKET,
+                tiocsti = libc::TIOCSTI,
+                tioclinux = libc::TIOCLINUX,
+            );
+            // seccomp is per-thread and irreversible: install it on a throwaway
+            // thread, whose child inherits it, as `ConfinedLaunch::run` does.
+            let output = std::thread::spawn(move || {
+                let program = super::seccomp_egress_program(true).expect("build the program");
+                seccompiler::apply_filter(&program).expect("install the program");
+                std::process::Command::new(python)
+                    .args(["-c", &probe])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+            })
+            .join()
+            .unwrap()
+            .expect("run the probe");
+            let eacces = libc::EACCES;
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                format!(
+                    "inet=0 packet={eacces} tiocsti={eacces} tioclinux={eacces} io_uring={eacces}"
+                ),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     /// Resolve the granted `exec` scope to absolute, existing program **files**
