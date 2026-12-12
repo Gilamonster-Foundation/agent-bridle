@@ -8,7 +8,7 @@
 # control cannot mount fails, it does not skip.
 #
 # HOOK PARITY: intentionally NONE. `.githooks/pre-push` cannot change a sysctl,
-# and `just check` runs the same test in skip mode on a host that restricts
+# and `just check` runs the same tests in skip mode on a host that restricts
 # user namespaces. This lane is the proof; the hook is not.
 
 name: Userns Proofs
@@ -24,6 +24,8 @@ on:
       - "agent-bridle-core/src/spawn.rs"
       - "agent-bridle-core/src/sandbox.rs"
       - "agent-bridle-tool-shell/tests/brush_real.rs"
+      - "agent-bridle-fdguard/src/build_isolation.rs"
+      - "agent-bridle-fdguard/tests/build_isolation.rs"
 
 permissions:
   contents: read
@@ -64,3 +66,10 @@ jobs:
         run: >-
           cargo test -p agent-bridle-tool-shell --all-features --test brush_real --
           fs_restricted_command_runs_under_landlock
+      # The private leg must run: a failed namespace setup fails, not skips.
+      - name: Build isolation private mode and deny-all fallback (user namespaces on)
+        if: always()
+        env:
+          BRIDLE_REQUIRE_LANDLOCK: "1"
+          BRIDLE_REQUIRE_USERNS: "1"
+        run: cargo test -p agent-bridle-fdguard --test build_isolation -- --nocapture

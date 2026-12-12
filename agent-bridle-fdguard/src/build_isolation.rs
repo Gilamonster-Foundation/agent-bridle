@@ -1,6 +1,7 @@
 //! Child-side private loopback, scratch, PTYs and identity, with the existing floor on error.
 //! Allocation happens before fork. Private-mount rules bind descriptors opened
 //! after mounting, before either fence. No host or parent namespace is changed.
+//! Unstable: `confine` changes as the private PID namespace and same-object binds land.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
@@ -105,24 +106,48 @@ fn needs_fallback<'a, 'b>(
             })
 }
 
-pub const PRIVATE: &str = "Build isolation: private loopback only; private tmpfs /tmp (2 GiB) and /dev/shm (256 MiB); private devpts (64 PTYs); private account files; external networking unavailable.\n";
-pub const FALLBACK: &str = "Build isolation: deny-all fallback; loopback, private scratch and private PTYs unavailable. Local tests may fail because of this fence.\n";
+pub const PRIVATE: &str = "Build isolation: private loopback only; private tmpfs /tmp (2 GiB) and /dev/shm (256 MiB); private devpts (64 PTYs); private account files; host process IDs remain visible and signalable; external networking unavailable.\n";
+pub const FALLBACK: &str = "Build isolation: deny-all fallback; loopback, private scratch and private PTYs unavailable; host process IDs remain visible and signalable. Local tests may fail because of this fence.\n";
+
+/// One mode's fences: the Landlock ruleset the child restricts itself to
+/// and the seccomp network program it applies.
+pub struct Fences {
+    /// The prepared Landlock ruleset; the child restricts itself to it last,
+    /// just before exec. In private mode it first adds its private mounts' rules.
+    pub filesystem: OwnedFd,
+    /// The seccomp program, applied before the ruleset. The fallback child
+    /// shares the host network namespace, so its program must be the deny-all.
+    pub network: seccompiler::BpfProgram,
+}
 
 /// Install the prepared filesystem fence after new user, network and mount
 /// namespaces, with private tmpfs/devpts grants bound after mounting. Setup errors
 /// return RETRY_DENY_ALL before exec; the caller sets the returned flag and
-/// spawns a fresh child using both fallback mechanisms. Fence installation
+/// spawns a fresh child under the `fallback` fences. Fence installation
 /// errors refuse exec entirely. Host terminals and non-AF_UNIX sockets on stdio
+/// refuse exec in both private and fallback modes.
 /// `deny_inherited_fds` must also be installed by the confined spawn funnel.
+///
+/// Preconditions:
+/// - the command's environment is cleared and set explicitly, because the
+///   fallback choice judges only variables set on the command;
+/// - the working directory and environment are final when `confine` is called:
+///   both are read then. The working directory is checked again in the child;
+///   a variable set later is not judged;
+/// - `private.filesystem` serves one command only: each private child adds its
+///   private mounts' rules to it, so a reused ruleset carries them along.
+///
+/// The fallback choice is a heuristic over the working directory, the roots and
+/// the directory variables [`is_path_env`] names. A /tmp input named anywhere
+/// else (argv, an unlisted variable) is hidden in private mode, which fails the
+/// build but never widens a grant.
 pub fn confine<'a>(
     command: &mut Command,
-    filesystems: [OwnedFd; 2],
-    network_filters: [seccompiler::BpfProgram; 2],
+    private: Fences,
+    fallback: Fences,
     (scratch_access, private_scratch): (u64, &[PathBuf]),
     roots: impl Iterator<Item = &'a Path>,
 ) -> io::Result<Arc<AtomicBool>> {
-    let [filesystem, fallback_rules] = filesystems;
-    let [deny, loopback] = network_filters;
     // Map to the same numeric identity so build tools do not suddenly run as
     // uid 0. Kernel credentials continue to name the original host identity.
     let uid = unsafe { libc::geteuid() };
@@ -136,7 +161,7 @@ pub fn confine<'a>(
     // The spawn funnel clears ambient env and supplies the effective values,
     // including the worker's eventual directory controls. Decide before fork:
     // a covered input must retain its host view and its original grant rules.
-    let fallback = Arc::new(AtomicBool::new(needs_fallback(
+    let use_fallback = Arc::new(AtomicBool::new(needs_fallback(
         identity.is_ok() && empty_dirs.is_ok(),
         command.get_current_dir().unwrap_or(Path::new(".")),
         roots,
@@ -147,7 +172,7 @@ pub fn confine<'a>(
         |path| path.canonicalize(),
     )));
     let empty_dirs = empty_dirs.unwrap_or_default();
-    let child_fallback = Arc::clone(&fallback);
+    let child_fallback = Arc::clone(&use_fallback);
     let uid_map = format!("{uid} {uid} 1\n").into_bytes();
     let gid_map = format!("{gid} {gid} 1\n").into_bytes();
     // SAFETY: the hook uses only raw syscalls, stack storage and preallocated
@@ -186,17 +211,16 @@ pub fn confine<'a>(
                     }
                 }
             }
-            let private = !child_fallback.load(Ordering::Relaxed);
-            if private
+            let private_mode = !child_fallback.load(Ordering::Relaxed);
+            let ruleset = private.filesystem.as_raw_fd();
+            if private_mode
                 && namespace(&uid_map, &gid_map)
-                    .and_then(|()| {
-                        private_filesystems(filesystem.as_raw_fd(), scratch_access, &empty_dirs)
-                    })
+                    .and_then(|()| private_filesystems(ruleset, scratch_access, &empty_dirs))
                     .and_then(|()| {
                         let files = identity
                             .as_ref()
                             .map_err(|_| io::Error::from_raw_os_error(libc::EACCES))?;
-                        private_identity(filesystem.as_raw_fd(), scratch_access, files)
+                        private_identity(ruleset, scratch_access, files)
                     })
                     .is_err()
             {
@@ -204,20 +228,16 @@ pub fn confine<'a>(
                 // the parent retries with a fresh child under deny-all.
                 return Err(io::Error::from_raw_os_error(RETRY_DENY_ALL));
             }
-            let filter = if private { &loopback } else { &deny };
-            seccompiler::apply_filter(filter)
+            let fences = if private_mode { &private } else { &fallback };
+            seccompiler::apply_filter(&fences.network)
                 .map_err(|_| io::Error::from_raw_os_error(libc::EACCES))?;
-            restrict(if private {
-                filesystem.as_raw_fd()
-            } else {
-                fallback_rules.as_raw_fd()
-            })?;
-            let message = if private { PRIVATE } else { FALLBACK };
+            restrict(fences.filesystem.as_raw_fd())?;
+            let message = if private_mode { PRIVATE } else { FALLBACK };
             libc::write(2, message.as_ptr().cast(), message.len());
             Ok(())
         });
     }
-    Ok(fallback)
+    Ok(use_fallback)
 }
 
 fn temporary_root(path: &std::path::Path) -> Option<&'static std::path::Path> {
@@ -567,12 +587,6 @@ fn namespace(uid: &[u8], gid: &[u8]) -> io::Result<()> {
     result
 }
 
-/// Runs with the new namespace's capabilities, before exec drops them and
-/// before Landlock freezes the mount topology. Descriptors inherited from the
-/// parent sit on the host's mounts and can be neither cloned nor covered here,
-/// so each spelling is reopened in this namespace and accepted only as the
-/// held object. The mount is made detached, restricted, then attached by
-/// descriptor. Every descriptor is owned and closes on every path.
 #[cfg(test)]
 mod tests {
     use super::*;
