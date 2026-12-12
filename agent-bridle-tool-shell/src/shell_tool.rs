@@ -1833,6 +1833,26 @@ mod tests {
             "arithmetic inspection must not execute any stage: {arithmetic}"
         );
 
+        let heredoc_cmd = "git commit -m \"$(cat <<'EOF'\nsubject\nEOF\n)\"";
+        let heredoc = ShellTool::with_spawner(mock.clone())
+            .invoke(
+                serde_json::json!({"cmd": heredoc_cmd}),
+                &ctx(Caveats::top()),
+            )
+            .await
+            .expect("structured here-document refusal");
+        assert_eq!(heredoc["denied"], true);
+        assert_eq!(heredoc["shell_inspection"]["source"], heredoc_cmd);
+        assert_eq!(
+            heredoc["shell_inspection"]["constructs"][0]["inspection"]["commands"][0]["redirects"]
+                [0]["operation"],
+            "literal_here_document"
+        );
+        assert!(
+            calls(&mock).is_empty(),
+            "here-document inspection must not execute any stage: {heredoc}"
+        );
+
         let runtime_arithmetic = ShellTool::with_spawner(mock.clone())
             .invoke(
                 serde_json::json!({"cmd": "echo $((runtime_value))"}),
