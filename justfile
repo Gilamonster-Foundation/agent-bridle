@@ -281,7 +281,9 @@ publish-check:
     if grep -qiE 'no matching package named|failed to select a version for the requirement' "${err}"; then
         echo "publish-check: an INTERNAL dependency is not on crates.io at the workspace version yet (a lockstep bump)." >&2
         echo "publish-check: packaging agent-bridle-fdguard and agent-bridle-core together instead." >&2
-        exec cargo package --allow-dirty --locked -p agent-bridle-fdguard -p agent-bridle-core
+        # Not `exec`: the EXIT trap must still remove "${err}".
+        cargo package --allow-dirty --locked -p agent-bridle-fdguard -p agent-bridle-core
+        exit $?
     fi
     exit 1
 
