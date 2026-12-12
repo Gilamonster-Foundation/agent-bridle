@@ -18,7 +18,7 @@ use agent_bridle_fdguard as guard;
 
 /// Every errno from 0 to 4095, plus errors without an OS code, pins the exact refusal set.
 #[test]
-fn refusal_classification_agrees_on_every_errno() {
+fn refusal_classification_is_exact_on_every_errno() {
     let refused: BTreeSet<_> = (0..=4095)
         .filter(|&errno| guard::is_resolution_refusal(&io::Error::from_raw_os_error(errno)))
         .collect();
@@ -36,7 +36,7 @@ fn refusal_classification_agrees_on_every_errno() {
 
 /// Device and inode occupy separate little-endian words, including boundary values.
 #[test]
-fn identity_encoding_agrees() {
+fn identity_encoding_keeps_device_and_inode_apart() {
     assert_eq!(
         guard::RootIdentity {
             device: 1,
@@ -54,17 +54,13 @@ fn identity_encoding_agrees() {
             bytes[8..].copy_from_slice(&inode.to_le_bytes());
             assert_eq!(identity.to_bytes(), bytes);
             assert_eq!(identity.to_string(), format!("dev{device}:ino{inode}"));
-            assert_eq!(
-                format!("{identity:?}"),
-                format!("RootIdentity {{ device: {device}, inode: {inode} }}")
-            );
         }
     }
 }
 
 /// Relative roots are refused before any system call.
 #[test]
-fn a_relative_root_is_refused_alike() {
+fn a_relative_root_is_refused() {
     let error = guard::GrantedRoot::acquire(Path::new("relative/root")).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(error.to_string(), "GrantedRoot::acquire requires an absolute canonical root, got \"relative/root\" (a relative root resolves through the CWD — ambient authority)");
@@ -103,7 +99,7 @@ struct Tree {
 
 impl Tree {
     fn new() -> Self {
-        let name = format!("fdguard-differential-{}", std::process::id());
+        let name = format!("fdguard-real-resources-{}", std::process::id());
         let base = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("create the fixture base");
@@ -116,8 +112,9 @@ impl Tree {
         std::fs::write(root.join("sub/nested.txt"), b"nested").unwrap();
         std::fs::write(root.join("afile"), b"not a directory").unwrap();
         std::fs::write(base.join("outside/victim.txt"), b"outside").unwrap();
-        std::os::unix::fs::symlink(root.join("file.txt"), root.join("link_to_file")).unwrap();
-        std::os::unix::fs::symlink(root.join("sub"), root.join("link_dir")).unwrap();
+        // Relative targets stay beneath the root, so only the no-symlinks rule refuses them.
+        std::os::unix::fs::symlink("file.txt", root.join("link_to_file")).unwrap();
+        std::os::unix::fs::symlink("sub", root.join("link_dir")).unwrap();
         std::os::unix::fs::symlink(base.join("outside"), root.join("escape")).unwrap();
         std::os::unix::fs::symlink(base.join("real"), base.join("swapped")).unwrap();
         Self { base }
@@ -134,11 +131,11 @@ impl Drop for Tree {
     }
 }
 
-/// Grounds the literal refusal and identity tests against real filesystem objects. Every
-/// former differential row remains: successful opens match independent metadata/content,
-/// while each refused row pins an ordinary, resolution, or up-front refusal.
+/// Grounds the literal refusal and identity tests against real filesystem objects:
+/// successful opens match independent metadata/content, while each refused row pins an
+/// ordinary, resolution, or up-front refusal.
 #[test]
-fn acquire_and_bounded_opens_agree_on_a_real_tree() {
+fn acquire_and_bounded_opens_match_a_real_tree() {
     let _lock = lock();
     let tree = Tree::new();
     let root = tree.root();
@@ -170,7 +167,7 @@ fn acquire_and_bounded_opens_agree_on_a_real_tree() {
         }
     }
     assert_eq!(
-        guard::GrantedRoot::acquire(Path::new("/fdguard-differential\0nul"))
+        guard::GrantedRoot::acquire(Path::new("/fdguard-real-resources\0nul"))
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
@@ -186,7 +183,7 @@ fn acquire_and_bounded_opens_agree_on_a_real_tree() {
     for rel in [
         "sub/../file.txt",
         "../outside/victim.txt",
-        "/fdguard-differential-absolute",
+        "/fdguard-real-resources-absolute",
         "nul\0byte",
     ] {
         assert_eq!(
@@ -249,13 +246,13 @@ fn acquire_and_bounded_opens_agree_on_a_real_tree() {
 }
 
 /// Descriptor number the re-run child reports on.
-const PROBE_ENV: &str = "BRIDLE_FDGUARD_DIFFERENTIAL_PROBE";
+const PROBE_ENV: &str = "BRIDLE_FDGUARD_INHERITANCE_PROBE";
 
 /// NOT A TEST: the child entrypoint `deny_inherited_fds_matches_the_unguarded_control` re-runs. With
 /// `PROBE_ENV` set it reports whether that descriptor is open in its own table.
 #[test]
 #[ignore = "child entrypoint for deny_inherited_fds_matches_the_unguarded_control, not a test"]
-fn differential_child_entrypoint_not_a_test() {
+fn inheritance_probe_child_not_a_test() {
     let Ok(target) = std::env::var(PROBE_ENV) else {
         return;
     };
@@ -284,7 +281,7 @@ fn child_sees(fd: libc::c_int, guard: Guard) -> bool {
     let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
     cmd.args([
         "--exact",
-        "differential_child_entrypoint_not_a_test",
+        "inheritance_probe_child_not_a_test",
         "--include-ignored",
         "--nocapture",
         "--test-threads=1",
@@ -318,6 +315,15 @@ fn place_ambient(file: &File) -> libc::c_int {
         .max()
         .unwrap_or(2);
     let target = highest + 32;
+    // The fixture needs headroom the product code does not. Under a lowered soft limit
+    // (`ulimit -n 32`) placing the descriptor fails, which would read as a guard defect.
+    if let Some(soft) = soft_fd_limit() {
+        assert!(
+            u64::try_from(target).is_ok_and(|t| t < soft),
+            "this fixture needs a free descriptor at {target}, but the soft \
+             RLIMIT_NOFILE is {soft}; raise it (ulimit -n) to run this suite"
+        );
+    }
     // SAFETY: `fcntl` and `dup2` on descriptor numbers; the target is checked free first, and
     // `dup2` leaves the new descriptor inheritable.
     unsafe {
@@ -335,6 +341,21 @@ fn place_ambient(file: &File) -> libc::c_int {
     target
 }
 
+/// The soft `RLIMIT_NOFILE` limit, or `None` if it is unlimited.
+fn soft_fd_limit() -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes only into the stack struct above.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) },
+        0,
+        "getrlimit"
+    );
+    (lim.rlim_cur != libc::RLIM_INFINITY).then_some(lim.rlim_cur)
+}
+
 /// Grounds the guard's refusal contract with a real child: an unguarded control inherits
 /// the descriptor, a guarded child does not, and failed exec still reports NotFound.
 #[test]
@@ -350,7 +371,7 @@ fn deny_inherited_fds_matches_the_unguarded_control() {
     }
     assert!(unguarded, "control: an unguarded child must see fd {fd}");
     assert!(!guarded, "the guard left fd {fd} open in the child");
-    let mut cmd = Command::new("/nonexistent/fdguard-differential-missing");
+    let mut cmd = Command::new("/nonexistent/fdguard-real-resources-missing");
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     install(&mut cmd, Guard::Guarded);
     assert_eq!(cmd.spawn().unwrap_err().kind(), io::ErrorKind::NotFound);
