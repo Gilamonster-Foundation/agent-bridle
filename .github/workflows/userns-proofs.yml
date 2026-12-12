@@ -7,7 +7,9 @@
 # BRIDLE_REQUIRE_USERNS, so the positive control must mount: a run where the
 # control cannot mount fails, it does not skip. The same holds for the proof
 # that a worker hello written from outside the receiver's PID namespace (its
-# sender reads as pid 0) is refused: its receiver needs `unshare -Urp`.
+# sender reads as pid 0) is refused: its receiver needs `unshare -Urp`. Core's
+# Git exec-path alias rules are checked here on real files seen from a user
+# namespace, through `unshare -Urm` and a chroot.
 #
 # HOOK PARITY: intentionally NONE. `.githooks/pre-push` cannot change a sysctl,
 # and `just check` runs the same tests in skip mode on a host that restricts
@@ -28,6 +30,7 @@ on:
       - "agent-bridle-core/src/sandbox.rs"
       - "agent-bridle-core/tests/private_build.rs"
       - "agent-bridle-fdguard/src/lib.rs"
+      - "agent-bridle-fdguard/src/beneath.rs"
       - "agent-bridle-tool-shell/tests/brush_real.rs"
       - "agent-bridle-fdguard/src/build_isolation.rs"
       - "agent-bridle-fdguard/tests/build_isolation.rs"
@@ -78,6 +81,15 @@ jobs:
         run: >-
           cargo test -p agent-bridle-core --all-features --lib -- --exact
           spawn::tests::worker_hello_from_outside_the_pid_namespace_is_refused --nocapture
+      # The tree test chroots into binds of the system Git; it skips without
+      # `unshare -Urm` unless BRIDLE_REQUIRE_USERNS is set.
+      - name: Git exec-path alias rules on real files (user namespaces on)
+        if: always()
+        env:
+          BRIDLE_REQUIRE_USERNS: "1"
+        run: >-
+          cargo test -p agent-bridle-core --all-features --lib --
+          git_exec_path_tests --nocapture
       # The private leg must run: a failed namespace setup fails, not skips.
       - name: Build isolation private mode and deny-all fallback (user namespaces on)
         if: always()
