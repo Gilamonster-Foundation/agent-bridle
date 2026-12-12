@@ -149,9 +149,11 @@ pub struct ShellInspectionError {
 }
 
 impl ShellInspectionError {
+    /// Every refusal is built here, so the shell text it quotes is escaped
+    /// here, by [`escape_for_message`].
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
+            message: escape_for_message(&message.into()),
         }
     }
 
@@ -265,12 +267,23 @@ fn inspect_shell_at_depth(
         }
     }
 
+    // Warnings and descendant reasons quote shell text, and leave the
+    // inspector here, so they are escaped here, as refusals are.
+    for child in commands
+        .iter_mut()
+        .flat_map(|command| &mut command.descendant_execs)
+    {
+        child.reason = escape_for_message(&child.reason);
+    }
     Ok(ShellInspection {
         schema_version: INSPECTION_SCHEMA_VERSION,
         source: source.to_string(),
         commands,
         constructs,
-        warnings,
+        warnings: warnings
+            .iter()
+            .map(|warning| escape_for_message(warning))
+            .collect(),
     })
 }
 
@@ -644,9 +657,7 @@ fn inspect_redirect(
             if !is_plain_here_document_tag(&document.here_end, source) {
                 let tag = &document.here_end;
                 let written = source_between_words(tag, tag, source)
-                    .map_or_else(String::new, |written| {
-                        format!(" `{}`", escape_for_message(&written))
-                    });
+                    .map_or_else(String::new, |written| format!(" `{written}`"));
                 return Err(ShellInspectionError::new(format!(
                     "here-document delimiter{written} is not a plain word, the only delimiter \
                      the inspector accepts"
@@ -718,13 +729,18 @@ fn inspect_word_constructs(
     constructs: &mut Vec<InspectedConstruct>,
     warnings: &mut Vec<String>,
 ) -> Result<(), ShellInspectionError> {
-    let pieces = word::parse(&word.value, options).map_err(|error| {
-        ShellInspectionError::new(format!(
-            "cannot inspect shell word `{}`: {error}",
-            word.value
-        ))
-    })?;
+    let pieces = parse_word(&word.value, options)?;
     inspect_word_pieces(&word.value, &pieces, false, depth, constructs, warnings)
+}
+
+/// Parse a shell word for inspection, as Brush renders it or as written.
+fn parse_word(
+    text: &str,
+    options: &ParserOptions,
+) -> Result<Vec<WordPieceWithSource>, ShellInspectionError> {
+    word::parse(text, options).map_err(|error| {
+        ShellInspectionError::new(format!("cannot inspect shell word `{text}`: {error}"))
+    })
 }
 
 fn inspect_word_pieces(
@@ -1039,7 +1055,7 @@ fn refuse_untiled_tokens(
             return Err(ShellInspectionError::new(format!(
                 "here-document delimiter lies inside the word `{}`, which is not a plain word, \
                  the only delimiter the inspector accepts",
-                escape_for_message(slice_char_range(source, word.start.index, word.end.index)?)
+                slice_char_range(source, word.start.index, word.end.index)?
             )));
         }
     }
@@ -1068,7 +1084,7 @@ fn refuse_untiled_tokens(
             Err(ShellInspectionError::new(format!(
                 "`{}` lies outside every token Brush reads; POSIX shells read it where it \
                  is written",
-                escape_for_message(between.trim_matches([' ', '\t']))
+                between.trim_matches([' ', '\t'])
             )))
         }
     };
@@ -1084,8 +1100,8 @@ fn refuse_untiled_tokens(
             return Err(ShellInspectionError::new(format!(
                 "`{}` lies inside the word `{}`, but Brush reads it as a token of its own; \
                  POSIX shells read the word whole",
-                escape_for_message(text(span.start.index, span.end.index)?.trim_start()),
-                escape_for_message(text(word.start.index, word.end.index)?.trim_start())
+                text(span.start.index, span.end.index)?.trim_start(),
+                text(word.start.index, word.end.index)?.trim_start()
             )));
         }
         refuse_text_between(covered, span.start.index)?;
@@ -1104,13 +1120,7 @@ fn refuse_untiled_tokens(
         }
         let written = text(span.start.index, span.end.index)?;
         if written.contains("$(") {
-            let pieces = word::parse(written, options).map_err(|error| {
-                ShellInspectionError::new(format!(
-                    "cannot inspect shell word `{}`: {error}",
-                    escape_for_message(written)
-                ))
-            })?;
-            refuse_untiled_substitutions(&pieces, options, depth)?;
+            refuse_untiled_substitutions(&parse_word(written, options)?, options, depth)?;
         }
     }
     Ok(())
@@ -1137,17 +1147,20 @@ fn refuse_untiled_substitutions(
     Ok(())
 }
 
-/// Source text for a refusal message, as written except that every character
-/// `escape_debug` escapes, other than quotes and backslashes, is escaped: a raw
-/// carriage return lets the rest of the message overwrite its start, a raw
-/// newline splits it, and a bidirectional control such as U+202E reorders it.
+/// A refusal or warning as written, except that every character `escape_debug`
+/// escapes, other than quotes and backslashes, is escaped: a raw carriage
+/// return lets the rest of the message overwrite its start, a raw newline
+/// splits it, and a bidirectional control such as U+202E reorders it. Its
+/// output is text it leaves alone, so escaping twice changes nothing.
 fn escape_for_message(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\'' | '"' | '\\' => c.to_string(),
-            _ => c.escape_debug().to_string(),
-        })
-        .collect()
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\'' | '"' | '\\' => escaped.push(c),
+            _ => escaped.extend(c.escape_debug()),
+        }
+    }
+    escaped
 }
 
 /// Whether a here-document tag, as written in `source`, is a plain word that
@@ -2190,6 +2203,35 @@ mod tests {
             assert!(error.contains(quoted), "{error:?}");
             let as_is = |c: char| matches!(c, '\'' | '"' | '\\') || c.escape_debug().eq([c]);
             assert!(error.chars().all(as_is), "{error:?}");
+        }
+    }
+
+    /// Every refusal is escaped where it is built, so shell text quoted at any
+    /// site reaches the operator escaped. This site quoted it raw before.
+    #[test]
+    fn refusals_escape_shell_text_where_they_are_built() {
+        let error = inspect_shell("\"$x\u{202e}\n\" a").expect_err("dynamic name");
+        let error = error.to_string();
+        assert!(error.contains(r#"`"$x\u{202e}\n"`"#), "{error:?}");
+        assert!(!error.contains(['\u{202e}', '\n']), "{error:?}");
+    }
+
+    /// Warnings and descendant reasons are escaped where they leave the
+    /// inspector, as refusals are. These sites quoted the text raw before.
+    #[test]
+    fn warnings_escape_shell_text_where_they_leave_the_inspector() {
+        let substitution = inspect_shell("echo \"$(\nprintf '\u{202e}'\n)\"").unwrap();
+        let warnings = &substitution.warnings;
+        assert!(
+            warnings[0].contains(r"`$(\nprintf '\u{202e}'\n)`"),
+            "{warnings:?}"
+        );
+        let timeout = inspect_shell("timeout 5 'git\u{202e}\n' status").unwrap();
+        let reason = &timeout.commands[0].descendant_execs[0].reason;
+        assert!(reason.contains(r"`git\u{202e}\n`"), "{reason:?}");
+        assert!(timeout.warnings.contains(reason));
+        for text in warnings.iter().chain(&timeout.warnings) {
+            assert!(!text.contains(['\u{202e}', '\n']), "{text:?}");
         }
     }
 
