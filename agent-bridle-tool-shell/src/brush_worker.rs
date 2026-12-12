@@ -110,7 +110,7 @@ fn run(request: WorkerPayload, cx: ToolContext) -> i32 {
     // One emitter owns the whole frame sequence, so the shell engine's live
     // output and the terminal cannot interleave out of order or race a second
     // terminal. It writes straight to stdout under its own lock — there is no
-    // intermediate queue to grow, and the pipe is the backpressure.
+    // intermediate queue to grow, and the stdout channel is the backpressure.
     let emitter = WorkerEmitter::new(std::io::stdout(), limits);
     if let Err(error) = emitter.started() {
         eprintln!("brush worker started frame failed: {error}");

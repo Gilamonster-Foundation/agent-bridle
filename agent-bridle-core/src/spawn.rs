@@ -492,9 +492,9 @@ impl ConfinedStdio {
         }
     }
 
-    /// `true` for [`Self::Piped`]/[`Self::Null`] (ADR 0015 amendment E6) and
-    /// [`Self::WorkerControl`] (ADR 0015 amendment E7), plus the sealed
-    /// one-way [`Self::WorkerOutput`] transport described above.
+    /// `true` for [`Self::Piped`]/[`Self::Null`] (ADR 0015 amendment E6),
+    /// [`Self::WorkerControl`] (amendment E7) and the one-way
+    /// [`Self::WorkerOutput`] sockets (amendment E8).
     fn is_audited(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1282,6 +1282,8 @@ impl SandboxedWorker {
         }?;
         // Keep the existing Child reader interface for framing, diagnostics,
         // EOF and supervisor ownership; only the underlying transport changes.
+        // std documents `From<OwnedFd>` for these types as taking a pipe. These
+        // are sockets: the host relies only on read and EOF, which both share.
         confined.child.stdout = Some(std::process::ChildStdout::from(stdout));
         confined.child.stderr = Some(std::process::ChildStderr::from(stderr));
         Ok(SandboxedWorkerChild {
