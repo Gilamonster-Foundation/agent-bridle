@@ -759,7 +759,7 @@ fn inspect_word_pieces(
                         "command syntax nested inside parameter expansion cannot be represented safely",
                     ));
                 }
-                ensure_parameter_expansion_is_non_executing(expression)?;
+                ensure_parameter_expansion_is_non_executing(expression, depth)?;
             }
             WordPiece::Text(_)
             | WordPiece::SingleQuotedText(_)
@@ -812,6 +812,7 @@ fn is_state_free_arithmetic_expression(expression: &ArithmeticExpr) -> bool {
 
 fn ensure_parameter_expansion_is_non_executing(
     expression: &ParameterExpr,
+    depth: usize,
 ) -> Result<(), ShellInspectionError> {
     if let ParameterExpr::Transform {
         op: ParameterTransformOp::PromptExpand,
@@ -831,6 +832,10 @@ fn ensure_parameter_expansion_is_non_executing(
         }
     }
 
+    for operand in parameter_operands(expression) {
+        ensure_parameter_operand_is_non_executing(operand, depth + 1)?;
+    }
+
     let Some((parameter, indirect)) = parameter_reference(expression) else {
         return Ok(());
     };
@@ -844,6 +849,119 @@ fn ensure_parameter_expansion_is_non_executing(
         ensure_static_arithmetic_expression(index, "parameter array subscript")?;
     }
     Ok(())
+}
+
+/// Brush expands a parameter's operand words (a default, an alternative, an
+/// error message, a pattern, a replacement) when it uses them, so a parameter
+/// expansion nested in one gets the same checks as one at the top level.
+/// Operands are read the way a here-document body is, with quotes as text:
+/// inside double quotes bash keeps an operand's single quotes literal, and
+/// this reading finds every expansion a quote-aware reading would.
+fn ensure_parameter_operand_is_non_executing(
+    operand: &str,
+    depth: usize,
+) -> Result<(), ShellInspectionError> {
+    if depth > MAX_INSPECTION_DEPTH {
+        return Err(ShellInspectionError::new(format!(
+            "parameter expansion exceeded the maximum nesting depth of {MAX_INSPECTION_DEPTH}"
+        )));
+    }
+    let pieces = word::parse_heredoc(operand, &ParserOptions::default()).map_err(|error| {
+        ShellInspectionError::new(format!(
+            "cannot inspect parameter operand `{operand}`: {error}"
+        ))
+    })?;
+    ensure_operand_pieces_are_non_executing(&pieces, depth)
+}
+
+fn ensure_operand_pieces_are_non_executing(
+    pieces: &[WordPieceWithSource],
+    depth: usize,
+) -> Result<(), ShellInspectionError> {
+    for piece in pieces {
+        match &piece.piece {
+            WordPiece::DoubleQuotedSequence(nested)
+            | WordPiece::GettextDoubleQuotedSequence(nested) => {
+                ensure_operand_pieces_are_non_executing(nested, depth)?;
+            }
+            WordPiece::ParameterExpansion(expression) => {
+                ensure_parameter_expansion_is_non_executing(expression, depth)?;
+            }
+            WordPiece::CommandSubstitution(_)
+            | WordPiece::BackquotedCommandSubstitution(_)
+            | WordPiece::ArithmeticExpression(_) => {
+                return Err(ShellInspectionError::new(
+                    "command syntax nested inside parameter expansion cannot be represented safely",
+                ));
+            }
+            WordPiece::Text(_)
+            | WordPiece::SingleQuotedText(_)
+            | WordPiece::AnsiCQuotedText(_)
+            | WordPiece::TildeExpansion(_)
+            | WordPiece::EscapeSequence(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The operand words Brush expands for `expression`. Every variant is
+/// listed, so a new form fails to compile here until it is classified.
+fn parameter_operands(expression: &ParameterExpr) -> Vec<&str> {
+    match expression {
+        ParameterExpr::UseDefaultValues {
+            default_value: operand,
+            ..
+        }
+        | ParameterExpr::AssignDefaultValues {
+            default_value: operand,
+            ..
+        }
+        | ParameterExpr::IndicateErrorIfNullOrUnset {
+            error_message: operand,
+            ..
+        }
+        | ParameterExpr::UseAlternativeValue {
+            alternative_value: operand,
+            ..
+        }
+        | ParameterExpr::RemoveSmallestSuffixPattern {
+            pattern: operand, ..
+        }
+        | ParameterExpr::RemoveLargestSuffixPattern {
+            pattern: operand, ..
+        }
+        | ParameterExpr::RemoveSmallestPrefixPattern {
+            pattern: operand, ..
+        }
+        | ParameterExpr::RemoveLargestPrefixPattern {
+            pattern: operand, ..
+        }
+        | ParameterExpr::UppercaseFirstChar {
+            pattern: operand, ..
+        }
+        | ParameterExpr::UppercasePattern {
+            pattern: operand, ..
+        }
+        | ParameterExpr::LowercaseFirstChar {
+            pattern: operand, ..
+        }
+        | ParameterExpr::LowercasePattern {
+            pattern: operand, ..
+        } => operand.iter().map(String::as_str).collect(),
+        ParameterExpr::ReplaceSubstring {
+            pattern,
+            replacement,
+            ..
+        } => std::iter::once(pattern.as_str())
+            .chain(replacement.as_deref())
+            .collect(),
+        ParameterExpr::Parameter { .. }
+        | ParameterExpr::ParameterLength { .. }
+        | ParameterExpr::Substring { .. }
+        | ParameterExpr::Transform { .. }
+        | ParameterExpr::VariableNames { .. }
+        | ParameterExpr::MemberKeys { .. } => Vec::new(),
+    }
 }
 
 #[allow(clippy::match_same_arms)]
@@ -2104,6 +2222,65 @@ mod tests {
                 "unexpected refusal for `{source}`: {error}"
             );
         }
+    }
+
+    /// Brush expands a parameter expansion's operand words (a default, an
+    /// alternative, an error message, a pattern, a replacement), so an
+    /// expansion nested in one must fail the same checks as one at the top
+    /// level. Before this check, every refused row below inspected cleanly.
+    #[test]
+    fn parameter_operands_get_the_top_level_checks() {
+        for (source, expected_reason) in [
+            ("echo ${unset:-${payload@P}}", "prompt-expanding"),
+            (r#"echo "${unset:-${payload@P}}""#, "prompt-expanding"),
+            ("echo ${unset:=${payload@P}}", "prompt-expanding"),
+            ("echo ${unset:?${payload@P}}", "prompt-expanding"),
+            ("echo ${set:+${payload@P}}", "prompt-expanding"),
+            ("echo ${value#${pattern@P}}", "prompt-expanding"),
+            ("echo ${value%%${pattern@P}}", "prompt-expanding"),
+            ("echo ${value^^${pattern@P}}", "prompt-expanding"),
+            ("echo ${value/${pattern@P}/x}", "prompt-expanding"),
+            ("echo ${value/x/${replacement@P}}", "prompt-expanding"),
+            ("echo ${unset:-${outer:-${payload@P}}}", "prompt-expanding"),
+            (
+                "echo ${unset:-${!reference}}",
+                "indirect parameter expansion",
+            ),
+            (
+                "echo ${unset:-${array[index]}}",
+                "parameter array subscript depends on runtime shell state",
+            ),
+            // Inside double quotes bash keeps the operand's single quotes as
+            // text and expands what they enclose. The check reads operands
+            // that way in every context, so the unquoted form is refused too.
+            (r#"echo "${unset:-'${payload@P}'}""#, "prompt-expanding"),
+            ("echo ${unset:-'${payload@P}'}", "prompt-expanding"),
+            (
+                "cat <<EOF\n${unset:-${payload@P}}\nEOF\n",
+                "prompt-expanding",
+            ),
+        ] {
+            let error = inspect_shell(source)
+                .expect_err("an expansion nested in a parameter operand must fail closed");
+            assert!(
+                error.message().contains(expected_reason),
+                "unexpected refusal for `{source}`: {error}"
+            );
+        }
+
+        for source in [
+            "echo ${unset:-default}",
+            r#"echo "${XDG_CONFIG_HOME:-$HOME/.config}""#,
+            "echo ${value/x/y} ${value#*.}",
+            "echo ${unset:-${set:-plain}}",
+            "cat <<'EOF'\n${unset:-${payload@P}}\nEOF\n",
+        ] {
+            inspect_shell(source).unwrap_or_else(|error| panic!("`{source}`: {error}"));
+        }
+
+        let nested = format!("echo {}x{}", "${a:-".repeat(40), "}".repeat(40));
+        let error = inspect_shell(&nested).expect_err("unbounded operand nesting");
+        assert!(error.message().contains("maximum nesting depth"), "{error}");
     }
 
     #[test]

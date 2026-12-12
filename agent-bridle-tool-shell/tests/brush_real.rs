@@ -172,6 +172,12 @@ fn run_platform() {
         "heredoc_projection_matches_real_brush",
         heredoc_projection_matches_real_brush,
     );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "nested_operand_expansion_runs_in_real_brush",
+        nested_operand_expansion_runs_in_real_brush,
+    );
     run_async_case(
         &runtime,
         "literal_shell_words_match_real_brush_argv",
@@ -520,6 +526,22 @@ async fn static_words_match_real_brush_argv() {
         mismatches.len()
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Grounds the parameter-operand refusal in the real worker: Brush runs a
+/// prompt expansion nested in a default value, so the inspection, which
+/// returned no construct for it, must refuse it.
+#[cfg(unix)]
+async fn nested_operand_expansion_runs_in_real_brush() {
+    let source = r#"payload='$(printf ran)'; echo "${unset:-${payload@P}}""#;
+    agent_bridle_tool_shell::inspect_shell(source)
+        .expect_err("a prompt expansion nested in an operand must fail closed");
+    let out = tool()
+        .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
+        .await
+        .expect("invoke the nested operand expansion");
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["stdout"], "ran\n", "{out}");
 }
 
 /// Grounds the here-document projection in the real worker: a literal body
