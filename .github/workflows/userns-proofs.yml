@@ -24,7 +24,9 @@ on:
     paths:
       - ".github/workflows/userns-proofs.yml"
       - "agent-bridle-core/src/spawn.rs"
+      - "agent-bridle-core/src/spawn/launch.rs"
       - "agent-bridle-core/src/sandbox.rs"
+      - "agent-bridle-core/tests/private_build.rs"
       - "agent-bridle-fdguard/src/lib.rs"
       - "agent-bridle-tool-shell/tests/brush_real.rs"
       - "agent-bridle-fdguard/src/build_isolation.rs"
@@ -83,3 +85,11 @@ jobs:
           BRIDLE_REQUIRE_LANDLOCK: "1"
           BRIDLE_REQUIRE_USERNS: "1"
         run: cargo test -p agent-bridle-fdguard --test build_isolation -- --nocapture
+      # The same through core's spawn funnel, whose private leg skips without
+      # user namespaces unless BRIDLE_REQUIRE_USERNS is set.
+      - name: PrivateBuild through core's spawn funnel (user namespaces on)
+        if: always()
+        env:
+          BRIDLE_REQUIRE_LANDLOCK: "1"
+          BRIDLE_REQUIRE_USERNS: "1"
+        run: cargo test -p agent-bridle-core --all-features --test private_build -- --nocapture

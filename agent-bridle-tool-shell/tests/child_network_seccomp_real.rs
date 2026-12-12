@@ -7,7 +7,8 @@
 //! (`sandbox::landlock_kernel_tests::deny_direct_*`) against the real tool: it
 //! proves the `SandboxPolicy.child_network` field is actually threaded from
 //! `ShellTool::with_sandbox_policy` through core's `ConfinedLaunch::run` → `Sandbox::apply` on
-//! the same thread that spawns the child.
+//! the same thread that spawns the child. `PrivateBuild`, which this route
+//! cannot isolate, gets the same floor and says so in the result.
 //!
 //! Linux + `linux-landlock` + `shell` (which provides `ShellTool`), gated on
 //! kernel Landlock + a `python3` probe (the child that attempts an AF_INET
@@ -163,6 +164,25 @@ async fn shell_tool_deny_direct_leaves_ordinary_non_network_work_unchanged() {
             .contains("hello-from-confined"),
         "stdout must be captured unchanged: {out}"
     );
+}
+
+/// `ConfinedLaunch::run` fences its thread before any child exists, so a
+/// private build cannot isolate this engine's children: they run under the
+/// deny-all fallback, and the result says so as a per-command child would.
+#[tokio::test]
+async fn shell_tool_private_build_reports_the_deny_all_fallback() {
+    if skip() {
+        return;
+    }
+    let t = tool(ChildNetworkPolicy::PrivateBuild);
+    let out = t
+        .invoke(serde_json::json!({ "cmd": PROBE }), &ctx(&t, &["python3"]))
+        .await
+        .expect("invoke");
+    assert_ne!(out["exit_code"], 0, "the socket must be denied: {out}");
+    let fallback = agent_bridle_fdguard::build_isolation::FALLBACK;
+    let stderr = out["stderr"].as_str().unwrap_or_default();
+    assert!(stderr.starts_with(fallback), "{out}");
 }
 
 // ── E3: the io_uring egress floor (ASM-SECCOMP-IOURING) ──────────────────────

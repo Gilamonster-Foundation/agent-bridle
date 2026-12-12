@@ -169,7 +169,7 @@ impl Spawner for OsSpawner {
         let max_output = cfg.max_output;
         let output = cfg.output.clone();
         let deadline = cfg.deadline.clone();
-        launch.run(move |fence| {
+        let (mut captured, isolation) = launch.run(move |fence| {
             run_pipeline(
                 &stages,
                 cwd.as_deref(),
@@ -179,7 +179,18 @@ impl Spawner for OsSpawner {
                 output,
                 &deadline,
             )
-        })
+        })?;
+        // A private build cannot isolate this engine's children (see
+        // `ConfinedLaunch::run`): say so as a per-command child's stderr would.
+        #[cfg(target_os = "linux")]
+        if isolation == Some(agent_bridle_core::BuildIsolation::DenyAllFallback) {
+            let fallback = agent_bridle_fdguard::build_isolation::FALLBACK;
+            captured.stderr.insert_str(0, fallback);
+        }
+        // Build isolation exists only on Linux.
+        #[cfg(not(target_os = "linux"))]
+        let _ = (&mut captured, isolation);
+        Ok(captured)
     }
 }
 
@@ -244,7 +255,8 @@ fn run_with_egress_proxy(
     // child failure), but let a child failure take precedence over a
     // finalization failure when surfacing the error.
     let finalized = proxy.shutdown_and_join();
-    let mut captured = captured?;
+    // A host allow-list is never `net: none`, so no build isolation applies.
+    let (mut captured, _) = captured?;
     let evidence = finalized.map_err(|e| {
         ToolError::Exec(std::io::Error::other(format!(
             "egress proxy finalization failed: {e}"

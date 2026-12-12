@@ -13,6 +13,10 @@
 # elevation: CI/nightly require both; local `just check-windows` still hard-requires
 # AppContainer but permits its documented explicit Git/elevation skip.
 # CI-only: the `cargo-audit` job in security-audit.yml (whole-lockfile audit).
+# CI-only: .github/workflows/userns-proofs.yml, which switches user namespaces on
+# (a hook cannot change a sysctl) and sets BRIDLE_REQUIRE_USERNS. `just check`
+# runs the same tests, core's `--test private_build` included, but without that
+# flag whatever needs user namespaces skips where they are restricted.
 #
 # Do NOT bypass with --no-verify. If this fails, fix the issue.
 

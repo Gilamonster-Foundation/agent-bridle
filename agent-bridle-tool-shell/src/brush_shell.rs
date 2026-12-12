@@ -97,6 +97,7 @@ pub struct BrushShellTool {
     schema: Arc<serde_json::Value>,
     output_observer: Option<Arc<dyn crate::ShellOutputObserver>>,
     execution_lease: Option<crate::ExecutionLease>,
+    private_build_scratch: Vec<std::path::PathBuf>,
     held_read_roots: Vec<agent_bridle_core::HeldReadRoot>,
     limits: agent_bridle_core::LimitsPolicy,
     /// Wall-clock ceiling for one run (FIX 3). A run that exceeds it is stopped
@@ -127,6 +128,7 @@ impl BrushShellTool {
             schema: DEFAULT_SCHEMA.clone(),
             output_observer: None,
             execution_lease: None,
+            private_build_scratch: Vec::new(),
             held_read_roots: Vec::new(),
             limits: agent_bridle_core::LimitsPolicy::default(),
             timeout: default_timeout(),
@@ -183,6 +185,15 @@ impl BrushShellTool {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Carry trusted empty run directories separately from model-facing arguments.
+    /// The caller retains their ownership through the execution lease; see
+    /// [`agent_bridle_core::ConfinedCommand::private_build_scratch`].
+    #[must_use]
+    pub fn with_private_build_scratch(mut self, paths: Vec<std::path::PathBuf>) -> Self {
+        self.private_build_scratch = paths;
         self
     }
 
@@ -268,7 +279,7 @@ impl Tool for BrushShellTool {
             .canonicalize()
             .map_err(|error| ToolError::denied(format!("brush cwd is invalid: {error}")))?;
         cx.check_path_read(&cwd)?;
-        let env = request.env(limits);
+        let mut env = request.env(limits);
 
         // PATH parity: the FULL ambient path when `exec` is unrestricted (so the
         // agent's own tools — `~/.cargo/bin`, `/opt/homebrew/bin`, … — resolve
@@ -281,6 +292,10 @@ impl Tool for BrushShellTool {
             RESTRICTED_PATH.to_string()
         };
 
+        // Pre-exec must see the same effective search path as the shell below.
+        env.entry("PATH".to_string())
+            .or_insert_with(|| path_value.clone());
+
         if let Some((root, argv)) = crate::named_host_root::select_named_host_root(
             self.named_host_roots,
             &cmd,
@@ -291,8 +306,6 @@ impl Tool for BrushShellTool {
             let mut request = agent_bridle_core::ExecutionRequest::new(root)
                 .args(argv)
                 .cwd(cwd);
-            let mut env = env;
-            env.entry("PATH".to_string()).or_insert(path_value);
             request.env = env.into_iter().collect();
             return crate::named_host_root_execution::invoke_named_host_root(
                 cx,
@@ -316,6 +329,11 @@ impl Tool for BrushShellTool {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
+        let worker = SandboxedWorker::brush()
+            .sandbox_policy(Arc::clone(&self.sandbox_policy))
+            .temporary_env(&env)
+            .private_build_scratch(self.private_build_scratch.clone())
+            .held_read_roots(self.held_read_roots.clone());
         let payload = WorkerPayload::new(
             cmd,
             Some(cwd.to_string_lossy().into_owned()),
@@ -323,10 +341,7 @@ impl Tool for BrushShellTool {
             env,
             max_output,
         );
-        let confined = SandboxedWorker::brush()
-            .sandbox_policy(Arc::clone(&self.sandbox_policy))
-            .held_read_roots(self.held_read_roots.clone())
-            .spawn(cx, &nonce, &cwd)?;
+        let confined = worker.spawn(cx, &nonce, &cwd)?;
         // The mechanism the funnel admitted for the worker, stdio posture
         // included (#492). Rebuilding it here would drop that posture and
         // under-report a kernel-enforced `net: none` on macOS.
@@ -498,7 +513,7 @@ fn supervise_worker(
         }
         return Ok(Supervised::TimedOut);
     }
-    let outcome = stdout_reader
+    let mut outcome = stdout_reader
         .join()
         .map_err(|_| ToolError::denied("brush worker stdout reader panicked"))??;
     let stderr = stderr_reader
@@ -512,6 +527,15 @@ fn supervise_worker(
             "brush worker diagnostic stderr: {}",
             String::from_utf8_lossy(&stderr)
         );
+    }
+    // The build network hook reports its actual mode before the worker starts
+    // its authenticated stream. Preserve that bounded diagnostic in the result
+    // so a fallback mock-server failure cannot look like an ordinary test bug.
+    for line in String::from_utf8_lossy(&stderr).lines() {
+        if line.starts_with("Build isolation: ") {
+            outcome.stderr.extend_from_slice(line.as_bytes());
+            outcome.stderr.push(b'\n');
+        }
     }
     Ok(Supervised::Complete(outcome))
 }

@@ -145,8 +145,9 @@ pub struct BackendToggles {
     pub disable: Vec<String>,
 }
 
-/// How a confined child's *direct* network-socket authority is enforced, beyond
-/// the caveat-driven Landlock TCP rule. A **mechanism** knob (it rides
+/// How a confined child is isolated beyond the caveat-driven Landlock rules:
+/// its *direct* network-socket authority and, under `PrivateBuild`, private
+/// build namespaces. A **mechanism** knob (it rides
 /// [`SandboxPolicy`]), never authority (`Caveats`): the caller states the
 /// required floor and the backend owns the enforcement (ADR 0017).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -171,6 +172,18 @@ pub enum ChildNetworkPolicy {
     /// safe `seccompiler` install path); on other platforms it is inert, so a
     /// caller that *requires* it must fail closed via `backends.require_landlock`.
     DenyDirect,
+    /// Build-only isolation: private user/network/mount namespaces, loopback,
+    /// bounded private temporary filesystems, a private PTY instance and
+    /// private account files. There is no private PID namespace: host process
+    /// IDs remain visible and signalable. Any setup failure retains the
+    /// existing DenyDirect floor without adding host temporary write or
+    /// terminal authority. Host terminals and non-AF_UNIX sockets on stdio
+    /// refuse exec in both private and fallback modes. As with `DenyDirect`, it
+    /// takes effect only under `net: none` and needs the `linux-landlock`
+    /// backend; elsewhere it is inert. `ConfinedLaunch::run` fences its thread
+    /// before any child exists, so there its children get only the deny-all
+    /// floors, without the stdio check, and `run` reports the fallback.
+    PrivateBuild,
 }
 
 /// Sandbox path lists + ABI floors (`sandbox.rs` constants).
@@ -835,6 +848,20 @@ mod tests {
         let json = serde_json::to_string(&c).unwrap();
         let back: BridleConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(c, back);
+    }
+
+    #[test]
+    fn private_build_round_trips_as_its_tag() {
+        let sandbox = SandboxPolicy {
+            child_network: ChildNetworkPolicy::PrivateBuild,
+            ..SandboxPolicy::default()
+        };
+        let json = serde_json::to_value(&sandbox).unwrap();
+        assert_eq!(json["child_network"], "private-build");
+        assert_eq!(
+            serde_json::from_value::<SandboxPolicy>(json).unwrap(),
+            sandbox
+        );
     }
 
     #[test]

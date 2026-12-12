@@ -472,19 +472,26 @@ pub fn enforcement_report(
             }
             SandboxKind::AppContainer => AxisEnforcement::Advisory,
             SandboxKind::MicroVm => AxisEnforcement::Kernel,
-            // Landlock: a `net:none` child reaches a COMPLETE off-box egress deny
-            // — the property Bridle associates with a Kernel net axis — ONLY under
-            // the `DenyDirect` mechanism, whose seccomp `socket()`-family deny
-            // (AF_INET/AF_INET6/AF_PACKET → EACCES) closes every off-box protocol
-            // and is inherited across fork/exec. The caveat-driven Landlock rule
-            // alone (`LandlockOnly`) denies only TCP connect/bind on ABI v4 and
-            // leaves UDP/DNS/raw/packet ambient — an INCOMPLETE fence, so it is NOT
-            // a Kernel network witness (it falls through to Advisory below). The
-            // witness follows the child-network policy actually installed for THIS
-            // spawn, never the backend kind alone (agent-bridle#1631).
+            // Landlock: a `net:none` child is a Kernel net witness ONLY under
+            // `DenyDirect` or `PrivateBuild`. DenyDirect's seccomp program, which
+            // PrivateBuild's deny-all fallback reuses, denies `socket()` for
+            // AF_INET, AF_INET6 and AF_PACKET (EACCES) and io_uring, and is
+            // inherited across fork/exec. PrivateBuild's private mode instead
+            // gives the child a network namespace with only its own loopback, and
+            // its program denies AF_PACKET and io_uring. Both socket rules are
+            // denylists: other families are not filtered. The caveat-driven
+            // Landlock rule alone (`LandlockOnly`) denies only TCP connect/bind on
+            // ABI v4 and leaves UDP/DNS/raw/packet ambient — an INCOMPLETE fence,
+            // so it is NOT a Kernel network witness (it falls through to Advisory
+            // below). The witness follows the child-network policy actually
+            // installed for THIS spawn, never the backend kind alone
+            // (agent-bridle#1631).
             SandboxKind::Landlock
                 if crate::sandbox::net_fully_denied(effective)
-                    && child_network == ChildNetworkPolicy::DenyDirect =>
+                    && matches!(
+                        child_network,
+                        ChildNetworkPolicy::DenyDirect | ChildNetworkPolicy::PrivateBuild
+                    ) =>
             {
                 AxisEnforcement::Kernel
             }
@@ -1118,6 +1125,18 @@ mod tests {
                 Advisory,
             ),
             ("deny-direct + net:none", none(), ll(DenyDirect), Kernel),
+            (
+                "private-build + net:none",
+                none(),
+                ll(ChildNetworkPolicy::PrivateBuild),
+                Kernel,
+            ),
+            (
+                "private-build + hosts",
+                remote(),
+                ll(ChildNetworkPolicy::PrivateBuild),
+                Advisory,
+            ),
             (
                 "seatbelt + net:none, audited stdio",
                 none(),
