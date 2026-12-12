@@ -6,7 +6,8 @@ use brush_parser::ast::{
     SourceLocation, Word,
 };
 use brush_parser::word::{
-    self, Parameter, ParameterExpr, ParameterTransformOp, WordPiece, WordPieceWithSource,
+    self, BraceExpressionOrText, Parameter, ParameterExpr, ParameterTransformOp, WordPiece,
+    WordPieceWithSource,
 };
 use brush_parser::{Parser, ParserOptions};
 use serde::Serialize;
@@ -708,7 +709,63 @@ fn inspect_word_constructs(
             word.value
         ))
     })?;
-    inspect_word_pieces(&word.value, &pieces, false, depth, constructs, warnings)
+    inspect_word_pieces(&word.value, &pieces, false, depth, constructs, warnings)?;
+    ensure_brace_expansion_is_inert(&word.value, options)
+}
+
+/// Brush brace-expands a word, joins the results with spaces and parses the
+/// joined text again as one word. A `$` or a quote copied into several
+/// results can then pair with its copy into syntax the source never held:
+/// `${{payload@P,y}}` becomes `${payload@P} $y`. The word is safe only when
+/// every piece is copied whole: text without a `$`, quoted text, or a plain
+/// variable read. A word the brace parser rejects is treated as holding a
+/// brace expression, and a word the word parser rejects is refused.
+fn ensure_brace_expansion_is_inert(
+    word: &str,
+    options: &ParserOptions,
+) -> Result<(), ShellInspectionError> {
+    if !word.contains(['$', '`']) || !may_contain_brace_expansion(word) {
+        return Ok(());
+    }
+    let has_expression = word::parse_brace_expansions(word, options).map_or(true, |pieces| {
+        pieces.is_some_and(|pieces| {
+            pieces
+                .iter()
+                .any(|piece| matches!(piece, BraceExpressionOrText::Expr(_)))
+        })
+    });
+    if !has_expression
+        || (!word.contains('`')
+            && word::parse(word, options).is_ok_and(|pieces| copies_whole(&pieces)))
+    {
+        return Ok(());
+    }
+    Err(ShellInspectionError::new(format!(
+        "brace expansion in `{word}` can reassemble shell syntax from its parts; assign the \
+         `${{…}}` or `$(…)` value to a variable first and brace-expand that, as in `\"$v\".{{a,b}}`"
+    )))
+}
+
+/// Whether brace expansion copies each of these pieces whole into every
+/// result, so the reparse reads it back unchanged.
+fn copies_whole(pieces: &[WordPieceWithSource]) -> bool {
+    pieces.iter().all(|piece| match &piece.piece {
+        WordPiece::Text(text) => !text.contains('$'),
+        WordPiece::SingleQuotedText(_)
+        | WordPiece::AnsiCQuotedText(_)
+        | WordPiece::EscapeSequence(_)
+        | WordPiece::TildeExpansion(_)
+        | WordPiece::ParameterExpansion(ParameterExpr::Parameter {
+            parameter: Parameter::Named(_) | Parameter::Positional(_) | Parameter::Special(_),
+            indirect: false,
+        }) => true,
+        WordPiece::DoubleQuotedSequence(nested)
+        | WordPiece::GettextDoubleQuotedSequence(nested) => copies_whole(nested),
+        WordPiece::ParameterExpansion(_)
+        | WordPiece::CommandSubstitution(_)
+        | WordPiece::BackquotedCommandSubstitution(_)
+        | WordPiece::ArithmeticExpression(_) => false,
+    })
 }
 
 fn inspect_word_pieces(
@@ -882,12 +939,22 @@ fn ensure_parameter_operand_is_non_executing(
             "parameter expansion exceeded the maximum nesting depth of {MAX_INSPECTION_DEPTH}"
         )));
     }
-    let pieces = word::parse_heredoc(operand, &ParserOptions::default()).map_err(|error| {
+    let options = ParserOptions::default();
+    let pieces = word::parse_heredoc(operand, &options).map_err(|error| {
         ShellInspectionError::new(format!(
             "cannot inspect parameter operand `{operand}`: {error}"
         ))
     })?;
-    ensure_operand_pieces_are_non_executing(&pieces, depth)
+    ensure_operand_pieces_are_non_executing(&pieces, depth)?;
+    // Brush brace-expands the operand as it stands when the expansion is
+    // unquoted. Inside double quotes it first strips the operand's own outer
+    // quotes or, failing those, adds its own.
+    let quoted = operand
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .map_or_else(|| format!("\"{operand}\""), str::to_owned);
+    ensure_brace_expansion_is_inert(operand, &options)?;
+    ensure_brace_expansion_is_inert(&quoted, &options)
 }
 
 fn ensure_operand_pieces_are_non_executing(
@@ -2307,6 +2374,8 @@ mod tests {
             "{1..99999999999999999999}",
             "echo ~99999999999999999999999",
             "echo ${a:-'${b:-~99999999999999999999999}'}",
+            // Admitted at f761402; the brace check now parses argv words.
+            "echo $x{1..99999999999999999999}",
         ] {
             let error = inspect_shell(source).expect_err("a parser panic must fail closed");
             assert!(error.message().contains("panicked"), "`{source}`: {error}");
@@ -2508,5 +2577,9 @@ mod tests {
         assert!(value["warnings"].is_array());
     }
 }
+
+#[cfg(test)]
+#[path = "shell_inspect_brace_tests.rs"]
+mod brace_tests;
 
 // Model: gpt-6-astra | Harness: Codex 0.153.4 | Operator: Shawn Hartsock | Time: 22:29 UTC | Date: 2026-09-12
