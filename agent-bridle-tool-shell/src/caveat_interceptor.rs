@@ -399,10 +399,31 @@ impl CmdExecFilter for CaveatInterceptor {
         // A transform can replace program, cwd, argv, and environment. Admit
         // this final launch state; original_command() and argv0 are metadata.
         self.check_cancelled(&params.original_command().to_string_lossy())?;
-        let deny = |reason: &str| {
+        // Only the carried protocol's fixed ASCII fields are inspected here.
+        // Actual OsString arguments and the prepared environment are forwarded
+        // unchanged by the launch path after authorization.
+        let args: Vec<String> = params
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        // A refusal names the program as `check_exec` does: a carried utility
+        // by its logical name, not the host executable it re-execs.
+        let name = || {
             let program = params.command.program().to_string_lossy();
-            self.record(DenialKind::Exec, program.as_ref(), reason);
-            exec_denied(&program, reason.to_owned())
+            #[cfg(feature = "carried-coreutils")]
+            if let Some(logical) =
+                crate::coreutils_dispatch::logical_carried_command(&program, &args)
+            {
+                return logical;
+            }
+            program.into_owned()
+        };
+        let deny = |reason: &str| {
+            let name = name();
+            self.record(DenialKind::Exec, name.as_str(), reason);
+            exec_denied(&name, reason.to_owned())
         };
         let cwd = params
             .command
@@ -411,9 +432,8 @@ impl CmdExecFilter for CaveatInterceptor {
             .ok_or_else(|| {
                 deny("final executable requires an explicit absolute working directory")
             })?;
-        self.check_open(cwd, false).map_err(|error| {
-            open_refuses_exec(&params.command.program().to_string_lossy(), error)
-        })?;
+        self.check_open(cwd, false)
+            .map_err(|error| open_refuses_exec(&name(), error))?;
         if !params.command.env_clear() {
             return Err(deny(
                 "final executable must not inherit the worker's ambient environment",
@@ -439,15 +459,6 @@ impl CmdExecFilter for CaveatInterceptor {
         let program = program
             .to_str()
             .ok_or_else(|| deny("executable path is not representable by the exec grant"))?;
-        // Only the carried protocol's fixed ASCII fields are inspected here.
-        // Actual OsString arguments and the prepared environment are forwarded
-        // unchanged by the launch path after authorization.
-        let args: Vec<String> = params
-            .command
-            .args()
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
         self.check_exec(program, &args)
     }
 }
@@ -925,6 +936,65 @@ mod tests {
         assert_eq!(recorded[0].kind, DenialKind::Open);
         let cancelled = open_refuses_exec("cat", cancelled_error("cancelled".to_string()));
         assert!(cancelled.is_terminating(), "{cancelled}");
+    }
+
+    /// A carried utility refused before exec admission is named as
+    /// `check_exec` names it: the utility, not the host executable it
+    /// re-execs. That holds for an unreadable working directory (an `open`
+    /// denial) and for an inherited environment (an `exec` denial).
+    #[cfg(feature = "carried-coreutils")]
+    #[tokio::test]
+    async fn a_carried_utility_refused_before_admission_is_named_logically() {
+        use crate::coreutils_dispatch::{
+            install_default_providers, DISPATCH_FLAG, LIVE_PARENT_FLAG,
+        };
+        install_default_providers();
+        let shell = policy_test_shell().await;
+        let readable = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory");
+        let outside = readable.parent().expect("temporary directory has a parent");
+        let (policy, sink) = interceptor_with_sink(Caveats {
+            fs_read: Scope::only([readable.to_string_lossy().into_owned()]),
+            ..Caveats::top()
+        });
+        // The carried shim's re-exec of this executable for `cat /dev/null`.
+        let carried = |cwd: &Path, clear_env: bool| {
+            let program = std::env::current_exe().expect("test executable");
+            let mut command = brush_core::filter::ExternalCommand::new(program);
+            command.args_extend([DISPATCH_FLAG, "cat", LIVE_PARENT_FLAG, "/dev/null"]);
+            command.set_current_dir(cwd);
+            if clear_env {
+                command.clear_env();
+            }
+            ExternalCmdParams::with_original_command(&shell, "cat", command)
+        };
+        let names_cat = |error: &brush_core::Error| {
+            matches!(
+                error.kind(),
+                brush_core::ErrorKind::FailedToExecuteCommand(program, _) if program == "cat"
+            )
+        };
+
+        let error = policy
+            .authorize_external_cmd(&carried(outside, true))
+            .await
+            .unwrap_err();
+        assert!(names_cat(&error), "{error}");
+        let recorded = drain(&sink);
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].kind, DenialKind::Open);
+        assert_eq!(recorded[0].target, outside.to_string_lossy());
+
+        let error = policy
+            .authorize_external_cmd(&carried(&readable, false))
+            .await
+            .unwrap_err();
+        assert!(names_cat(&error), "{error}");
+        let recorded = drain(&sink);
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[1].kind, DenialKind::Exec);
+        assert_eq!(recorded[1].target, "cat");
     }
 
     #[tokio::test]

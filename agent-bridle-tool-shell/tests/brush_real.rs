@@ -206,6 +206,16 @@ fn run_platform() {
         "restricted_fs_write_denies_a_redirect_in_worker",
         restricted_fs_write_denies_a_redirect_in_worker,
     );
+    #[cfg(all(
+        target_os = "linux",
+        feature = "linux-landlock",
+        feature = "carried-coreutils"
+    ))]
+    run_async_case(
+        &runtime,
+        "restricted_cwd_refuses_a_carried_utility_by_name_in_worker",
+        restricted_cwd_refuses_a_carried_utility_by_name_in_worker,
+    );
     // The Brush production path installs the DenyDirect seccomp egress floor via
     // core's ConfinedCommand `Sandbox::apply` (same seam the safe-subset engine
     // uses). Only meaningful with the Landlock backend + a python3 probe.
@@ -1019,6 +1029,52 @@ async fn restricted_fs_write_denies_a_redirect_in_worker() {
     );
     let _ = std::fs::remove_dir_all(&granted);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// A carried utility whose working directory is outside `fs_read` is refused
+/// by its own name, not the host executable it re-execs: exit 126, `'cat'` on
+/// stderr, and one `open` denial for the directory. A restricted `fs_read`
+/// needs the kernel backend, or the tool refuses to spawn at all.
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-landlock",
+    feature = "carried-coreutils"
+))]
+async fn restricted_cwd_refuses_a_carried_utility_by_name_in_worker() {
+    if !agent_bridle_core::landlock_is_supported() {
+        assert!(
+            std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none(),
+            "BRIDLE_REQUIRE_LANDLOCK is set, but this kernel lacks Landlock"
+        );
+        eprintln!("skipping: kernel lacks Landlock");
+        return;
+    }
+    // Every entry of `/` except `/var`.
+    let fs_read = std::fs::read_dir("/")
+        .expect("list /")
+        .map(|entry| entry.expect("entry of /").path())
+        .filter(|path| path != std::path::Path::new("/var"))
+        .map(|path| path.to_string_lossy().into_owned());
+    let caveats = Caveats {
+        fs_read: Scope::only(fs_read),
+        ..Caveats::top()
+    };
+    let out = tool()
+        .invoke(
+            serde_json::json!({ "cmd": "cd /var\ncat /dev/null\necho \"status=$?\"" }),
+            &ctx(caveats),
+        )
+        .await
+        .expect("invoke");
+    assert_eq!(out["stdout"], "status=126\n", "{out}");
+    let stderr = out["stderr"].as_str().unwrap_or_default();
+    assert!(stderr.contains("'cat'"), "{out}");
+    let executable = std::env::current_exe().expect("test executable");
+    assert!(!stderr.contains(&*executable.to_string_lossy()), "{out}");
+    let denials = out["denials"].as_array().expect("denials");
+    assert_eq!(denials.len(), 1, "{out}");
+    assert_eq!(denials[0]["kind"], "open", "{out}");
+    assert_eq!(denials[0]["target"], "/var", "{out}");
 }
 
 /// The Brush production path (worker → core `ConfinedCommand` → `Sandbox::apply`)

@@ -88,7 +88,7 @@ pub const DISPATCH_FLAG: &str = "--invoke-bundled";
 /// over a fresh private socket whose actual peer is the same executable and
 /// whose challenge response binds the exact utility argv.
 #[cfg(feature = "carried-coreutils")]
-const LIVE_PARENT_FLAG: &str = "--agent-bridle-live-parent-v1";
+pub(crate) const LIVE_PARENT_FLAG: &str = "--agent-bridle-live-parent-v1";
 
 /// Signature of a bundled command's entry point — matches `uu_*::uumain`.
 #[cfg(feature = "carried-coreutils")]
