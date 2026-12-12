@@ -70,6 +70,8 @@ name = "agent-bridle-fdguard"
 version = "0.8.0-rc.8"
 dependencies = [
  "libc",
+ "linux-raw-sys",
+ "seccompiler",
 ]
 
 [[package]]
