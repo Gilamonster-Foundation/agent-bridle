@@ -1097,11 +1097,15 @@ fn ensure_operand_pieces_are_non_executing(
             WordPiece::ParameterExpansion(expression) => {
                 ensure_parameter_expansion_is_non_executing(expression, depth)?;
             }
-            WordPiece::CommandSubstitution(_)
-            | WordPiece::BackquotedCommandSubstitution(_)
-            | WordPiece::ArithmeticExpression(_) => {
+            WordPiece::CommandSubstitution(_) | WordPiece::BackquotedCommandSubstitution(_) => {
                 return Err(ShellInspectionError::new(
                     "command syntax nested inside parameter expansion cannot be represented safely",
+                ));
+            }
+            // Only `$[…]` reaches here: `$((` is refused above as `$(`.
+            WordPiece::ArithmeticExpression(_) => {
+                return Err(ShellInspectionError::new(
+                    "arithmetic nested inside parameter expansion cannot be represented safely",
                 ));
             }
             WordPiece::Text(_)
@@ -2448,8 +2452,19 @@ mod tests {
             ("echo ${unset:?${payload@P}}", "prompt-expanding"),
             ("echo ${set:+${payload@P}}", "prompt-expanding"),
             ("echo ${value#${pattern@P}}", "prompt-expanding"),
+            ("echo ${value##${pattern@P}}", "prompt-expanding"),
+            ("echo ${value%${pattern@P}}", "prompt-expanding"),
             ("echo ${value%%${pattern@P}}", "prompt-expanding"),
+            ("echo ${value^${pattern@P}}", "prompt-expanding"),
             ("echo ${value^^${pattern@P}}", "prompt-expanding"),
+            ("echo ${value,${pattern@P}}", "prompt-expanding"),
+            ("echo ${value,,${pattern@P}}", "prompt-expanding"),
+            // Brush evaluates arithmetic in an operand, assignments included.
+            (
+                "echo ${unset:-$[z=5]}",
+                "arithmetic nested inside parameter",
+            ),
+            ("echo ${unset:-$[y]}", "arithmetic nested inside parameter"),
             ("echo ${value/${pattern@P}/x}", "prompt-expanding"),
             ("echo ${value/x/${replacement@P}}", "prompt-expanding"),
             ("echo ${unset:-${outer:-${payload@P}}}", "prompt-expanding"),
