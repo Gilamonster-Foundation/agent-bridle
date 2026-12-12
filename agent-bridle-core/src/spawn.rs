@@ -58,6 +58,31 @@ use crate::effective_sandbox_kind;
 #[cfg(test)]
 use crate::Scope;
 
+/// The build-only isolation actually in force around a `PrivateBuild` child.
+///
+/// Harness memory, read from the spawn funnel's shared fallback flag. A child's
+/// diagnostic line says the same thing but is child output, which a build can
+/// imitate; a caller that decides anything on the mode reads this instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildIsolation {
+    /// Every private mechanism was installed before the program ran.
+    Private,
+    /// Private setup was declined or failed before exec; the child ran under both
+    /// deny-all floors and never entered a namespace.
+    DenyAllFallback,
+}
+
+impl BuildIsolation {
+    #[cfg(any(target_os = "linux", test))]
+    fn from_fallback(fallback: bool) -> Self {
+        if fallback {
+            Self::DenyAllFallback
+        } else {
+            Self::Private
+        }
+    }
+}
+
 /// A spawned child together with the OS sandbox actually in force around it.
 ///
 /// The caller owns `child` (it does its own `wait`/`kill`/pipe plumbing).
@@ -82,6 +107,9 @@ pub struct ConfinedChild {
     /// The mechanism the funnel admitted, stdio posture included (#492). An
     /// engine reports this, never a mechanism it rebuilds for itself.
     pub mechanism: ConfinementMechanism,
+    /// The effective build isolation; `None` unless the child was spawned
+    /// under `ChildNetworkPolicy::PrivateBuild` on Linux.
+    pub build_isolation: Option<BuildIsolation>,
 }
 
 /// A confined child together with **every** fence whose lifetime brackets it.
@@ -118,17 +146,35 @@ pub struct ManagedSpawn {
 /// trusted supervisor.
 #[derive(Debug)]
 pub struct SandboxedWorkerChild {
-    /// The spawned worker process.
+    /// The spawned worker process, with socket readers in `stdout` and `stderr`.
     pub child: Child,
     /// The OS-level sandbox actually applied to the worker.
     pub sandbox_kind: SandboxKind,
     /// The mechanism the funnel admitted for the worker, stdio posture
     /// included (#492).
     pub mechanism: ConfinementMechanism,
-    control: Option<TrustedWorkerControl>,
+    /// The worker's effective build isolation, as on [`ConfinedChild`].
+    pub build_isolation: Option<BuildIsolation>,
+    /// The take-once control, or why it is gone.
+    control: Result<TrustedWorkerControl, &'static str>,
 }
 
 impl SandboxedWorkerChild {
+    /// Verify the fixed worker's kernel identity before delegating any endpoint.
+    /// Repeated calls reuse the same take-once hello; no authority is sent here.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn authenticate(&mut self, timeout: Duration) -> ToolResult<u32> {
+        let control = self
+            .control
+            .as_mut()
+            .map_err(|gone| ToolError::denied(*gone))?;
+        let result = control.authenticate(self.child.id(), timeout);
+        if result.is_err() {
+            self.control = Err("trusted worker failed authentication");
+        }
+        result
+    }
+
     /// Authenticate the fixed worker and send one authority-bearing request.
     ///
     /// Core—not the caller—serializes the effective caveats, strength floor,
@@ -137,20 +183,67 @@ impl SandboxedWorkerChild {
     /// is consumed and closed after this frame, so a launch can authorize at
     /// most one request.
     pub fn send_payload<T: Serialize>(&mut self, payload: &T, timeout: Duration) -> ToolResult<()> {
-        let mut control = self
-            .control
-            .take()
-            .ok_or_else(|| ToolError::denied("trusted worker request was already sent"))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.authenticate(timeout)?;
+        let mut control = std::mem::replace(
+            &mut self.control,
+            Err("trusted worker request was already sent"),
+        )
+        .map_err(ToolError::denied)?;
         control.send(payload, self.child.id(), timeout)
+    }
+
+    /// Authenticate the worker, send one authority-bearing request, and then
+    /// delegate one separate Unix stream endpoint on the same take-once channel,
+    /// before the worker's ACK. The payload must tell the worker to expect it.
+    /// The control channel is still closed after that ACK: the worker never
+    /// sends requests on it. The captured caveats and strength floor are unchanged.
+    ///
+    /// `Ok` means the worker acknowledged the frame, not that it took the
+    /// endpoint. On `Err` the worker may still hold a working endpoint (for
+    /// example after an invalid or late ACK), so the caller must close or
+    /// disable the endpoint's peer.
+    ///
+    /// Staged: every worker spawn records its control channel as audited stdio
+    /// (ADR 0015 E7), on the premise that no descriptor crosses it. This stays
+    /// crate-private until broker activation can update that posture and the
+    /// ADR together.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "attach awaits broker activation and an ADR 0015 amendment"
+        )
+    )]
+    pub(crate) fn send_payload_with_control_channel<T: Serialize>(
+        &mut self,
+        payload: &T,
+        channel: std::os::unix::net::UnixStream,
+        timeout: Duration,
+    ) -> ToolResult<()> {
+        self.authenticate(timeout)?;
+        let mut control = std::mem::replace(
+            &mut self.control,
+            Err("trusted worker request was already sent"),
+        )
+        .map_err(ToolError::denied)?;
+        control.send_with_channel(payload, self.child.id(), timeout, Some(&channel))
     }
 }
 
 /// The supervisor-owned end of a trusted worker's private control channel.
 ///
 /// The stream and authority are intentionally private. Callers can only send a
-/// non-authority payload through [`SandboxedWorkerChild::send_payload`].
+/// non-authority payload through [`SandboxedWorkerChild::send_payload`]. No
+/// endpoint crosses this channel until broker activation amends ADR 0015 E7:
+/// the attach, `send_payload_with_control_channel`, is crate-private and staged.
 #[derive(Debug)]
 struct TrustedWorkerControl {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    hello: Option<(u32, [u8; 32])>,
+    #[cfg(target_os = "linux")]
+    image: (u64, u64),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     stream: std::os::unix::net::UnixStream,
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -163,11 +256,65 @@ struct TrustedWorkerControl {
 
 impl TrustedWorkerControl {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn authenticate(&mut self, child_pid: u32, timeout: Duration) -> ToolResult<u32> {
+        if let Some((pid, _)) = self.hello {
+            return Ok(pid);
+        }
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.set_write_timeout(Some(timeout))?;
+        // This fixed non-authority prelude also establishes macOS peer metadata.
+        self.stream.write_all(&TRUSTED_WORKER_BOOTSTRAP)?;
+        self.stream.flush()?;
+        let mut hello = [0; TRUSTED_WORKER_HELLO_LEN];
+        #[cfg(target_os = "linux")]
+        let credentials = receive_worker_hello(&self.stream, &mut hello)?;
+        #[cfg(target_os = "macos")]
+        self.stream.read_exact(&mut hello)?;
+        let (reported_pid, challenge) = decode_trusted_worker_hello(&hello)
+            .map_err(|error| ToolError::denied(format!("invalid worker hello: {error}")))?;
+        #[cfg(target_os = "linux")]
+        let pid = verify_worker_hello(
+            child_pid,
+            reported_pid,
+            credentials,
+            rustix::process::getuid().as_raw(),
+            |pid| {
+                use std::os::unix::fs::MetadataExt;
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+                let image = std::fs::metadata(format!("/proc/{pid}/exe"))?;
+                Ok((status, (image.dev(), image.ino()) == self.image))
+            },
+        )?;
+        #[cfg(target_os = "macos")]
+        let pid = {
+            if reported_pid != child_pid {
+                return Err(ToolError::denied(format!(
+                    "worker hello PID mismatch: spawned {child_pid}, reported {reported_pid}"
+                )));
+            }
+            child_pid
+        };
+        self.hello = Some((pid, challenge));
+        Ok(pid)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn send<T: Serialize>(
         &mut self,
         payload: &T,
         child_pid: u32,
         timeout: Duration,
+    ) -> ToolResult<()> {
+        self.send_with_channel(payload, child_pid, timeout, None)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn send_with_channel<T: Serialize>(
+        &mut self,
+        payload: &T,
+        child_pid: u32,
+        timeout: Duration,
+        channel: Option<&std::os::unix::net::UnixStream>,
     ) -> ToolResult<()> {
         self.stream
             .set_read_timeout(Some(timeout))
@@ -176,24 +323,8 @@ impl TrustedWorkerControl {
             .set_write_timeout(Some(timeout))
             .map_err(ToolError::from)?;
 
-        // Establish kernel peer metadata before the worker snapshots its
-        // parent. On macOS LOCAL_PEERTOKEN is populated only after a write
-        // from that peer; this fixed prelude carries no authority.
-        self.stream
-            .write_all(&TRUSTED_WORKER_BOOTSTRAP)
-            .and_then(|()| self.stream.flush())
-            .map_err(ToolError::from)?;
-        let mut hello = [0_u8; TRUSTED_WORKER_HELLO_LEN];
-        self.stream
-            .read_exact(&mut hello)
-            .map_err(ToolError::from)?;
-        let (reported_pid, challenge) = decode_trusted_worker_hello(&hello)
-            .map_err(|error| ToolError::denied(format!("invalid worker hello: {error}")))?;
-        if reported_pid != child_pid {
-            return Err(ToolError::denied(format!(
-                "worker hello PID mismatch: spawned {child_pid}, reported {reported_pid}"
-            )));
-        }
+        self.authenticate(child_pid, timeout)?;
+        let (_, challenge) = self.hello.expect("authenticated worker hello");
 
         let request = TrustedWorkerRequest {
             version: TRUSTED_WORKER_PROTOCOL_VERSION,
@@ -219,6 +350,9 @@ impl TrustedWorkerControl {
         self.stream.write_all(&header).map_err(ToolError::from)?;
         self.stream.write_all(&body).map_err(ToolError::from)?;
         self.stream.flush().map_err(ToolError::from)?;
+        if let Some(channel) = channel {
+            crate::send_control_endpoint(&self.stream, channel)?;
+        }
         let mut ack = [0_u8; TRUSTED_WORKER_ACK.len()];
         self.stream.read_exact(&mut ack).map_err(ToolError::from)?;
         if ack != TRUSTED_WORKER_ACK {
@@ -256,6 +390,101 @@ impl TrustedWorkerControl {
     }
 }
 
+/// Receive the worker's hello and the kernel's record of who wrote it.
+///
+/// Every fragment must carry credentials, the same sender's each time, and no
+/// rights: returning drops a refused right, which closes it. A sender outside
+/// this process's PID namespace reads as pid 0 and is refused.
+#[cfg(target_os = "linux")]
+fn receive_worker_hello(
+    stream: &std::os::unix::net::UnixStream,
+    hello: &mut [u8],
+) -> ToolResult<(u32, u32)> {
+    use std::os::fd::AsFd;
+    let mut offset = 0;
+    let mut sender = None;
+    while offset < hello.len() {
+        let message = agent_bridle_fdguard::receive_message(stream.as_fd(), &mut hello[offset..])?;
+        if message.len == 0 {
+            return Err(ToolError::denied(
+                "worker closed its control channel before its hello",
+            ));
+        }
+        if !message.rights.is_empty() {
+            return Err(ToolError::denied("worker hello carried descriptors"));
+        }
+        let (pid, uid) = message
+            .credentials
+            .ok_or_else(|| ToolError::denied("worker hello carried no kernel credentials"))?;
+        if pid <= 0 {
+            return Err(ToolError::denied(
+                "worker hello sender is outside this PID namespace",
+            ));
+        }
+        if sender.is_some_and(|sender| sender != (pid, uid)) {
+            return Err(ToolError::denied(
+                "worker hello came from more than one process",
+            ));
+        }
+        sender = Some((pid, uid));
+        offset += message.len;
+    }
+    let (pid, uid) =
+        sender.ok_or_else(|| ToolError::denied("worker hello carried no kernel credentials"))?;
+    Ok((pid as u32, uid))
+}
+
+#[cfg(target_os = "linux")]
+fn process_field<'a>(status: &'a str, name: &str) -> ToolResult<&'a str> {
+    let mut fields = status.lines().filter_map(|line| line.strip_prefix(name));
+    let field = fields
+        .next()
+        .ok_or_else(|| ToolError::denied("missing worker process identity field"))?;
+    if fields.next().is_some() {
+        return Err(ToolError::denied("duplicate worker process identity field"));
+    }
+    Ok(field.trim())
+}
+
+#[cfg(target_os = "linux")]
+fn pid_namespace_ids(status: &str) -> ToolResult<Vec<u32>> {
+    let ids = process_field(status, "NSpid:")?
+        .split_whitespace()
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ToolError::denied("invalid worker PID namespace translation"))?;
+    if ids.is_empty() || ids.contains(&0) {
+        return Err(ToolError::denied(
+            "invalid worker PID namespace translation",
+        ));
+    }
+    Ok(ids)
+}
+
+/// Check the kernel's record of who wrote the hello, then, for the spawned
+/// child only, the procfs facts `inspect` reads: its `/proc/<pid>/status`, and
+/// whether `/proc/<pid>/exe` is this executable.
+#[cfg(target_os = "linux")]
+fn verify_worker_hello(
+    child_pid: u32,
+    reported_pid: u32,
+    credentials: (u32, u32),
+    own_uid: u32,
+    inspect: impl FnOnce(u32) -> ToolResult<(String, bool)>,
+) -> ToolResult<u32> {
+    if credentials.0 != child_pid || credentials.1 != own_uid {
+        return Err(ToolError::denied(
+            "worker hello sender is not the spawned worker",
+        ));
+    }
+    let (status, image_matches) = inspect(child_pid)?;
+    // NSpid ends with the worker's pid in its own namespace, which it reports.
+    if !image_matches || pid_namespace_ids(&status)?.last() != Some(&reported_pid) {
+        return Err(ToolError::denied("worker hello kernel identity mismatch"));
+    }
+    Ok(child_pid)
+}
+
 /// Version of the private trusted-worker authority envelope.
 pub const TRUSTED_WORKER_PROTOCOL_VERSION: u8 = 3;
 /// Maximum serialized trusted-worker request body.
@@ -289,6 +518,12 @@ pub struct TrustedWorkerRequest<P> {
 }
 
 impl<P> TrustedWorkerRequest<P> {
+    /// Borrow the authenticated tool payload without changing its authority envelope.
+    #[must_use]
+    pub fn payload(&self) -> &P {
+        &self.payload
+    }
+
     /// Consume the envelope into its nonce, core-authenticated authority, and
     /// payload.
     #[must_use]
@@ -402,7 +637,8 @@ pub fn decode_trusted_worker_request<P: DeserializeOwned>(
 /// audit covers — a descriptor this process just minted, which cannot already
 /// be a connected endpoint. [`Self::WorkerControl`] is the trusted-worker's
 /// one-shot authenticated control channel — audited for a DIFFERENT reason;
-/// see its own doc. [`Self::Other`] is everything else (inherited, a
+/// see its own doc. [`Self::WorkerOutput`] carries only worker output to
+/// the host, which cannot send through it. [`Self::Other`] is everything else (inherited, a
 /// redirected file, an existing fd) and is a legitimate, supported shape
 /// (shell redirects) — it just does not qualify a Seatbelt `net:none` spawn
 /// for the Kernel witness; see [`ConfinementMechanism::with_stdio_posture`].
@@ -425,13 +661,23 @@ pub enum ConfinedStdio {
     /// happens to drop its own end; no ordering between the two is assumed or
     /// required. It cannot be an ongoing XPC-style network deputy because the
     /// protocol riding it has no worker→host request at all, let alone one
-    /// that performs I/O. Constructible only by
+    /// that performs I/O. No endpoint crosses it either: the staged attach,
+    /// `SandboxedWorkerChild::send_payload_with_control_channel`, stays
+    /// crate-private until broker activation amends E7. Constructible only by
     /// [`SandboxedWorker::spawn_supported`] via [`WorkerControlHandle::new`]
     /// (private to this module, round-2 review item 3 — narrower than merely
     /// crate-private), so no other caller, in this crate or outside it, can
     /// claim this credit for an arbitrary fd.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     WorkerControl(WorkerControlHandle),
+    /// A fresh worker output endpoint (ADR 0015 amendment E8): on Linux one
+    /// end of a socketpair whose host end has writes shut down, elsewhere the
+    /// write end of a fresh pipe. The host only drains bytes. There is no host
+    /// I/O service or request protocol on this channel.
+    /// Only this module's worker spawn can mint the opaque handle, so an
+    /// arbitrary connected descriptor cannot acquire audited stdio credit.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    WorkerOutput(WorkerOutputHandle),
     /// Any other descriptor: inherited, a redirected file, a raw or dup'd fd.
     Other(Stdio),
 }
@@ -451,6 +697,36 @@ impl WorkerControlHandle {
     }
 }
 
+/// Opaque owner of a fresh worker output endpoint. On Linux it is a socket,
+/// which `/proc/<pid>/fd` cannot reopen, and the only constructor shuts the
+/// host end's writes before either end reaches the child.
+#[cfg(all(unix, any(test, target_os = "linux", target_os = "macos")))]
+#[derive(Debug)]
+pub struct WorkerOutputHandle(std::os::fd::OwnedFd);
+
+#[cfg(all(unix, any(test, target_os = "linux", target_os = "macos")))]
+impl WorkerOutputHandle {
+    /// On macOS a plain `read(2)` on a Unix socket installs any descriptor the
+    /// peer attaches with `SCM_RIGHTS`. The host reads worker output with plain
+    /// reads, so off Linux the worker writes to a fresh pipe (E6's shape).
+    #[cfg(not(target_os = "linux"))]
+    fn pair() -> std::io::Result<(std::os::fd::OwnedFd, Self)> {
+        let (reader, writer) = std::io::pipe()?;
+        Ok((reader.into(), Self(writer.into())))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pair() -> std::io::Result<(std::os::fd::OwnedFd, Self)> {
+        use std::net::Shutdown;
+        let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
+        // This fresh pair has no queued parent bytes: closing parent writes
+        // also gives the child EOF. A redundant child Read shutdown can return
+        // ENOTCONN on macOS. Keep one shutdown and propagate every failure.
+        reader.shutdown(Shutdown::Write)?;
+        Ok((reader.into(), Self(writer.into())))
+    }
+}
+
 impl ConfinedStdio {
     fn into_stdio(self) -> Stdio {
         match self {
@@ -458,17 +734,22 @@ impl ConfinedStdio {
             Self::Null => Stdio::null(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::WorkerControl(handle) => Stdio::from(handle.0),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::WorkerOutput(handle) => Stdio::from(handle.0),
             Self::Other(stdio) => stdio,
         }
     }
 
-    /// `true` for [`Self::Piped`]/[`Self::Null`] (ADR 0015 amendment E6) and
-    /// [`Self::WorkerControl`] (ADR 0015 amendment E7) — the shapes the
-    /// Seatbelt audit covers.
+    /// `true` for [`Self::Piped`]/[`Self::Null`] (ADR 0015 amendment E6),
+    /// [`Self::WorkerControl`] (amendment E7) and [`Self::WorkerOutput`]
+    /// (amendment E8).
     fn is_audited(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            matches!(self, Self::Piped | Self::Null | Self::WorkerControl(_))
+            matches!(
+                self,
+                Self::Piped | Self::Null | Self::WorkerControl(_) | Self::WorkerOutput(_)
+            )
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -531,6 +812,7 @@ pub struct ConfinedCommand {
     /// Read roots the caller holds as descriptors; the Landlock ruleset
     /// anchors on them instead of re-opening the root by path (#494).
     held_read_roots: Vec<crate::HeldReadRoot>,
+    private_build_scratch: Vec<PathBuf>,
     /// The sandbox mechanism config (read/exec allow-lists). Rides the builder —
     /// NOT the `ToolContext`, which carries only authority (I5-B, #144, ADR 0017
     /// D2). Defaults to today's built-in allow-lists.
@@ -557,8 +839,19 @@ impl ConfinedCommand {
             stderr: None,
             new_process_group: false,
             held_read_roots: Vec::new(),
+            private_build_scratch: Vec::new(),
             sandbox_policy: Arc::new(SandboxPolicy::default()),
         }
+    }
+
+    /// Recreate these exact, caller-owned empty run directories in private
+    /// temporary mounts. The trusted caller must have created and retained them;
+    /// never supply model-selected paths, input directories, or environment values.
+    /// Host-side consumers must not expect files back from the private copy.
+    #[must_use]
+    pub fn private_build_scratch(mut self, paths: Vec<PathBuf>) -> Self {
+        self.private_build_scratch = paths;
+        self
     }
 
     /// Set the sandbox mechanism policy (read/exec allow-lists, ABI floors) the
@@ -731,7 +1024,7 @@ impl ConfinedCommand {
         // (Landlock `net:none` = Kernel only under `DenyDirect`) cannot diverge
         // from the mechanism actually applied to the spawn.
         // The stdio shape ADR 0015 amendment E6's Seatbelt audit assumed —
-        // every one of stdin/stdout/stderr a pipe or `/dev/null` — checked
+        // pipes/null or the sealed worker control/output transports — checked
         // against what THIS spawn actually configured, not assumed
         // (agent-bridle#416 round-2 review, item 1). Unset defaults to the
         // same inherited-stdio behavior `std::process::Command` always had,
@@ -910,6 +1203,7 @@ impl ConfinedCommand {
             stderr,
             new_process_group,
             held_read_roots,
+            private_build_scratch,
             // Already consumed above into `sandbox` via `best_available_sandbox`.
             sandbox_policy: _,
             // Consulted only on the `spawn_tokio` path, not this sync `spawn`.
@@ -918,7 +1212,7 @@ impl ConfinedCommand {
         } = self;
 
         let apply_admitted = admitted.clone();
-        let spawned = std::thread::spawn(move || -> ToolResult<Child> {
+        let spawned = std::thread::spawn(move || -> ToolResult<(Child, Option<BuildIsolation>)> {
             // Prepare the exact Command operand first. NamedRoot currently
             // supports only Landlock (no wrapper), so the actual program operand
             // is the root; unsupported wrappers refuse rather than guessing at
@@ -995,38 +1289,56 @@ impl ConfinedCommand {
             // involved, and calling `apply` would be wrong (AppContainer fails
             // closed; Seatbelt is a no-op). Skip `apply` when the prefix is
             // non-empty. The held roots stay alive here, past `restrict_self`.
-            if prefix.is_empty() {
-                if let Some(image) = &worker_image {
-                    sandbox.apply_with_worker(
-                        &mechanism_effective,
-                        &image.program,
-                        &image.file,
-                        &held_read_roots,
-                        crate::ApplyToken::core(),
-                    )?;
-                } else {
-                    sandbox.apply_with_held_roots(
-                        &mechanism_effective,
-                        &held_read_roots,
-                        crate::ApplyToken::core(),
-                    )?;
-                }
-            }
+            let preparation = if prefix.is_empty() {
+                sandbox.apply_to_command(
+                    &mut cmd,
+                    &mechanism_effective,
+                    worker_image
+                        .as_ref()
+                        .map(|image| (image.program.as_str(), &image.file)),
+                    &held_read_roots,
+                    &private_build_scratch,
+                    crate::ApplyToken::core(),
+                )?
+            } else {
+                None
+            };
 
             after_apply();
-            cmd.spawn().map_err(ToolError::from)
+            let spawned = cmd.spawn();
+            #[cfg(target_os = "linux")]
+            if let Some(prepared) = preparation {
+                use std::sync::atomic::Ordering::Relaxed;
+                // The first child failed in namespace setup BEFORE exec.
+                // Retry only that failure, once, with both deny-all floors.
+                let retry = matches!(&spawned, Err(error) if error.raw_os_error()
+                    == Some(agent_bridle_fdguard::build_isolation::RETRY_DENY_ALL));
+                let child = if retry {
+                    prepared.fallback.store(true, Relaxed);
+                    cmd.spawn()
+                } else {
+                    spawned
+                }?;
+                let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
+                return Ok((child, Some(isolation)));
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = preparation;
+            Ok((spawned?, None))
         })
         .join()
         .map_err(|_| ToolError::denied("confined-spawn thread panicked before exec"))?;
+        let (child, build_isolation) = spawned?;
 
         Ok(ConfinedChild {
-            child: spawned?,
+            child,
             sandbox_kind: reported_kind,
             // The identity of the object admission produced and `verify_applied`
             // confirmed above — copied out, never recomputed downstream.
             fence_id: admitted.fence_id().clone(),
             admitted: admitted.admitted_body().cloned(),
             mechanism: admitted.mechanism(),
+            build_isolation,
         })
     }
 
@@ -1136,6 +1448,8 @@ pub struct SandboxedWorker {
     kind: TrustedWorkerKind,
     sandbox_policy: Arc<SandboxPolicy>,
     held_read_roots: Vec<crate::HeldReadRoot>,
+    temporary_env: Vec<(String, String)>,
+    private_build_scratch: Vec<PathBuf>,
 }
 
 impl SandboxedWorker {
@@ -1151,7 +1465,41 @@ impl SandboxedWorker {
             kind: TrustedWorkerKind::Brush,
             sandbox_policy: Arc::new(SandboxPolicy::default()),
             held_read_roots: Vec::new(),
+            temporary_env: Vec::new(),
+            private_build_scratch: Vec::new(),
         }
+    }
+
+    /// Carry build directory controls (including PATH and tool homes) into pre-exec
+    /// setup. The full environment remains in the authenticated worker payload;
+    /// loader controls and the worker nonce cannot enter through this seam.
+    #[must_use]
+    pub fn temporary_env(mut self, env: &std::collections::BTreeMap<String, String>) -> Self {
+        self.temporary_env = {
+            #[cfg(target_os = "linux")]
+            {
+                env.iter()
+                    .filter(|(name, _)| {
+                        agent_bridle_fdguard::build_isolation::is_path_env(name.as_ref())
+                    })
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = env;
+                Vec::new()
+            }
+        };
+        self
+    }
+
+    /// Carry trusted empty run directories independently of worker environment.
+    /// See [`ConfinedCommand::private_build_scratch`] for the ownership contract.
+    #[must_use]
+    pub fn private_build_scratch(mut self, paths: Vec<PathBuf>) -> Self {
+        self.private_build_scratch = paths;
+        self
     }
 
     /// Set the sandbox mechanism policy used by the shared spawn funnel.
@@ -1171,7 +1519,7 @@ impl SandboxedWorker {
         self
     }
 
-    /// Spawn the fixed worker with empty ambient environment, piped output, and
+    /// Spawn the fixed worker with empty ambient environment, one-way output, and
     /// a private authenticated-control transport in place of ordinary stdin.
     ///
     /// `nonce` binds the worker request carried over stdin to this launch. The
@@ -1220,20 +1568,44 @@ impl SandboxedWorker {
             ToolError::denied(format!("create worker control channel: {error}"))
         })?;
 
-        let command = ConfinedCommand::new(executable)
+        #[cfg(target_os = "linux")]
+        rustix::net::sockopt::set_socket_passcred(&control, true).map_err(std::io::Error::from)?;
+        #[cfg(target_os = "linux")]
+        let image = {
+            use std::os::unix::fs::MetadataExt;
+            // The running image stays pinned for this supervisor's lifetime.
+            let metadata = std::fs::metadata("/proc/self/exe")?;
+            (metadata.dev(), metadata.ino())
+        };
+
+        let (stdout, child_stdout) = WorkerOutputHandle::pair()
+            .map_err(|error| ToolError::denied(format!("create worker stdout channel: {error}")))?;
+        let (stderr, child_stderr) = WorkerOutputHandle::pair()
+            .map_err(|error| ToolError::denied(format!("create worker stderr channel: {error}")))?;
+
+        let private_build = self.sandbox_policy.child_network
+            == crate::ChildNetworkPolicy::PrivateBuild
+            && crate::sandbox::net_fully_denied(cx.caveats());
+        let mut command = ConfinedCommand::new(executable)
             .held_read_roots(self.held_read_roots)
+            .private_build_scratch(self.private_build_scratch)
             .args([flag, kind])
             .env("AGENT_BRIDLE_WORKER_NONCE", nonce)
             .current_dir(cwd)
             .stdin(ConfinedStdio::WorkerControl(WorkerControlHandle::new(
                 std::os::fd::OwnedFd::from(child_control),
             )))
-            .stdout(ConfinedStdio::Piped)
-            .stderr(ConfinedStdio::Piped)
+            .stdout(ConfinedStdio::WorkerOutput(child_stdout))
+            .stderr(ConfinedStdio::WorkerOutput(child_stderr))
             .new_process_group()
             .sandbox_policy(self.sandbox_policy);
+        if private_build {
+            for (name, value) in self.temporary_env {
+                command = command.env(name, value);
+            }
+        }
 
-        let confined = if crate::is_unbridled() {
+        let mut confined = if crate::is_unbridled() {
             command.spawn_authorized(cx, Caveats::top(), SpawnAuthority::TrustedWorker)
         } else {
             // No user-namespace precondition: a thread under a Landlock
@@ -1242,11 +1614,23 @@ impl SandboxedWorker {
             let effective = cx.caveats().clone();
             command.spawn_authorized(cx, effective, SpawnAuthority::TrustedWorker)
         }?;
+        // Keep the existing Child reader interface for framing, diagnostics,
+        // EOF and supervisor ownership; only the underlying transport changes.
+        // std documents `From<OwnedFd>` for these types as taking a pipe. On
+        // Linux these are sockets, where a plain read discards any descriptor
+        // the worker attaches; macOS would install it, so `pair` makes pipes
+        // there (ADR 0015 E8).
+        confined.child.stdout = Some(std::process::ChildStdout::from(stdout));
+        confined.child.stderr = Some(std::process::ChildStderr::from(stderr));
         Ok(SandboxedWorkerChild {
             child: confined.child,
             sandbox_kind: confined.sandbox_kind,
             mechanism: confined.mechanism,
-            control: Some(TrustedWorkerControl {
+            build_isolation: confined.build_isolation,
+            control: Ok(TrustedWorkerControl {
+                hello: None,
+                #[cfg(target_os = "linux")]
+                image,
                 stream: control,
                 nonce: nonce.to_string(),
                 caveats: request_caveats,
@@ -2017,6 +2401,521 @@ mod tests {
         }
     }
 
+    /// Real socket grounding for the sealed output handle's one-way contract.
+    /// Nonblocking I/O makes a missing half-close fail instead of hanging.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_output_pair_is_one_way() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (parent, child) = WorkerOutputHandle::pair().expect("worker output pair");
+        let mut parent = UnixStream::from(parent);
+        let mut child = UnixStream::from(child.0);
+        parent.set_nonblocking(true).unwrap();
+        child.set_nonblocking(true).unwrap();
+
+        assert!(parent.write(b"forbidden").is_err(), "parent cannot send");
+        let mut byte = [0];
+        assert_eq!(child.read(&mut byte).unwrap(), 0, "child only receives EOF");
+
+        child.write_all(b"result").unwrap();
+        let mut result = [0; 6];
+        parent.read_exact(&mut result).unwrap();
+        assert_eq!(&result, b"result");
+        drop(child);
+        assert_eq!(parent.read(&mut byte).unwrap(), 0, "parent receives EOF");
+    }
+
+    /// The shared fallback flag is the only source of the reported mode. It
+    /// covers both a pre-fork decision and a retry after failed private setup.
+    #[test]
+    fn build_isolation_is_read_from_the_fallback_flag() {
+        assert_eq!(
+            BuildIsolation::from_fallback(false),
+            BuildIsolation::Private
+        );
+        assert_eq!(
+            BuildIsolation::from_fallback(true),
+            BuildIsolation::DenyAllFallback
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_worker_bootstrap_excludes_loader_and_authentication_controls() {
+        let env = [
+            ("HOME", "/tmp/home"),
+            ("TMPDIR", "/tmp/scratch"),
+            ("XDG_RUNTIME_DIR", "/dev/shm/runtime"),
+            ("PATH", "/usr/bin:/tmp/bin"),
+            ("CARGO_HOME", "/tmp/cargo"),
+            ("RUSTUP_HOME", "/dev/shm/rustup"),
+            ("JAVA_HOME", "/tmp/java"),
+            ("LD_PRELOAD", "/tmp/attacker.so"),
+            ("BASH_ENV", "/tmp/attacker.sh"),
+            ("AGENT_BRIDLE_WORKER_NONCE", "forged"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert!(SandboxedWorker::brush().temporary_env.is_empty());
+        assert_eq!(
+            SandboxedWorker::brush().temporary_env(&env).temporary_env,
+            vec![
+                ("CARGO_HOME".to_owned(), "/tmp/cargo".to_owned()),
+                ("HOME".to_owned(), "/tmp/home".to_owned()),
+                ("JAVA_HOME".to_owned(), "/tmp/java".to_owned()),
+                ("PATH".to_owned(), "/usr/bin:/tmp/bin".to_owned()),
+                ("RUSTUP_HOME".to_owned(), "/dev/shm/rustup".to_owned()),
+                ("TMPDIR".to_owned(), "/tmp/scratch".to_owned()),
+                ("XDG_RUNTIME_DIR".to_owned(), "/dev/shm/runtime".to_owned()),
+            ]
+        );
+    }
+
+    /// macOS installs a descriptor a peer attaches to a Unix socket even on a
+    /// plain read, so worker output is a socket on Linux only (ADR 0015 E8).
+    #[cfg(unix)]
+    #[test]
+    fn worker_output_is_a_socket_only_on_linux() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let (parent, child) = WorkerOutputHandle::pair().expect("worker output pair");
+        for end in [parent, child.0] {
+            let kind = std::fs::File::from(end).metadata().unwrap().file_type();
+            assert_eq!(kind.is_socket(), cfg!(target_os = "linux"), "{kind:?}");
+            assert_eq!(kind.is_fifo(), !cfg!(target_os = "linux"), "{kind:?}");
+        }
+    }
+
+    /// Injected kernel facts for the spawned child, pid 40. The real-kernel
+    /// `worker_hello_*` tests below drive the same checks through
+    /// `TrustedWorkerControl::authenticate`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_refuses_wrong_kernel_facts() {
+        for (reported, credentials, status, image) in [
+            // Sender 41 is not the child, whichever pid it reports.
+            (40, (41, 1000), "PPid: 20\nNSpid: 41\n", true),
+            (41, (41, 1000), "PPid: 20\nNSpid: 41\n", true),
+            (40, (40, 1001), "PPid: 20\nNSpid: 40\n", true),
+            (40, (40, 1000), "PPid: 20\nNSpid: 40\n", false),
+            (40, (40, 1000), "PPid: 20\nNSpid: 39\n", true),
+        ] {
+            let read = std::cell::Cell::new(false);
+            let result = verify_worker_hello(40, reported, credentials, 1000, |_| {
+                read.set(true);
+                Ok((status.to_string(), image))
+            });
+            assert!(
+                result.is_err(),
+                "reported={reported}, credentials={credentials:?}, status={status:?}, image={image}"
+            );
+            // Procfs is read only for the spawned child, as this uid.
+            assert_eq!(read.get(), credentials == (40, 1000), "{credentials:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_flat_coordinate_keeps_the_wire_identity() {
+        let facts = |_| Ok(("PPid: 20\nNSpid: 40\n".to_string(), true));
+        assert_eq!(
+            verify_worker_hello(40, 40, (40, 1000), 1000, facts).unwrap(),
+            40
+        );
+        let hello = encode_trusted_worker_hello(40, [7; 32]);
+        assert_eq!(decode_trusted_worker_hello(&hello).unwrap(), (40, [7; 32]));
+    }
+
+    /// A control on `host` that expects this executable, as
+    /// `SandboxedWorker::spawn` makes one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn hello_control(host: std::os::unix::net::UnixStream) -> TrustedWorkerControl {
+        #[cfg(target_os = "linux")]
+        let image = {
+            use std::os::unix::fs::MetadataExt;
+            let image = std::fs::metadata("/proc/self/exe").expect("this executable");
+            (image.dev(), image.ino())
+        };
+        TrustedWorkerControl {
+            hello: None,
+            #[cfg(target_os = "linux")]
+            image,
+            stream: host,
+            nonce: "nonce".to_string(),
+            caveats: Caveats::top(),
+            strength_floor: EnforcementFloor::DEFAULT,
+            fence: test_fence(SandboxKind::None),
+        }
+    }
+
+    /// The worker's end of a channel, and a control on a host end with
+    /// SO_PASSCRED on, as `SandboxedWorker::spawn` sets it.
+    #[cfg(target_os = "linux")]
+    fn hello_channel() -> (TrustedWorkerControl, std::os::unix::net::UnixStream) {
+        let (host, worker) = std::os::unix::net::UnixStream::pair().expect("private socketpair");
+        rustix::net::sockopt::set_socket_passcred(&host, true).unwrap();
+        (hello_control(host), worker)
+    }
+
+    /// A `/bin/sh` that writes to `out`, with its builtin `printf`, the bytes
+    /// [`shell_print`] sends it, so the shell itself is the kernel's sender.
+    /// It stays alive until its stdin closes.
+    #[cfg(target_os = "linux")]
+    fn shell_writer(out: &std::os::unix::net::UnixStream) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", r#"read -r f; printf "$f"; read -r _"#])
+            .stdin(Stdio::piped())
+            .stdout(std::os::fd::OwnedFd::from(out.try_clone().unwrap()))
+            .spawn()
+            .expect("spawn /bin/sh")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shell_print(shell: &mut Child, bytes: &[u8]) {
+        let line: String = bytes.iter().map(|byte| format!("\\{byte:03o}")).collect();
+        writeln!(shell.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+
+    /// The descriptors in this process that refer to the pipe `end` is part of.
+    #[cfg(target_os = "linux")]
+    fn pipe_holders(end: &impl std::os::fd::AsRawFd) -> Vec<std::os::fd::RawFd> {
+        let pipe = std::fs::read_link(format!("/proc/self/fd/{}", end.as_raw_fd())).unwrap();
+        let mut holders: Vec<std::os::fd::RawFd> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let fd = entry.file_name().to_str()?.parse().ok()?;
+                (std::fs::read_link(entry.path()).ok()? == pipe).then_some(fd)
+            })
+            .collect();
+        holders.sort_unstable();
+        holders
+    }
+
+    /// On the real kernel. This process runs this executable, so as the
+    /// spawned child its own hello is accepted. The spawned child is then
+    /// an idle copy of this executable, and this process writes its hello
+    /// instead: the kernel names this process as the sender, and the hello is
+    /// refused whichever pid it reports.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_from_another_process_is_refused() {
+        use std::io::BufRead;
+        const IDLE: &str = "BRIDLE_IDLE_WORKER";
+        if std::env::var_os(IDLE).is_some() {
+            eprintln!("\n{IDLE}");
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            return;
+        }
+        let own = std::process::id();
+        let timeout = Duration::from_secs(5);
+        let (mut control, worker) = hello_channel();
+        (&worker)
+            .write_all(&encode_trusted_worker_hello(own, [1; 32]))
+            .unwrap();
+        assert_eq!(control.authenticate(own, timeout).unwrap(), own);
+
+        let mut idle = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "spawn::tests::worker_hello_from_another_process_is_refused",
+                "--nocapture",
+            ])
+            .env(IDLE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Only an idle child that is alive and runs this executable leaves the
+        // sender check as the one refusal.
+        let mut lines = std::io::BufReader::new(idle.stderr.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap() == IDLE), "no idle child");
+        for reported in [idle.id(), own] {
+            let (mut control, worker) = hello_channel();
+            (&worker)
+                .write_all(&encode_trusted_worker_hello(reported, [1; 32]))
+                .unwrap();
+            let error = control.authenticate(idle.id(), timeout).unwrap_err();
+            assert!(
+                error.to_string().contains("not the spawned worker"),
+                "reported {reported}: {error}"
+            );
+        }
+        drop(idle.stdin.take());
+        lines.for_each(drop);
+        assert!(idle.wait().unwrap().success());
+    }
+
+    /// A hello carrying a right (a pipe's write end) is refused, and the right
+    /// is closed: afterwards the reader is the only descriptor in this process
+    /// on that pipe. (A read's EOF cannot show this: another test's fork may
+    /// hold a copy of the right until it execs.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_carrying_a_descriptor_is_refused_and_the_descriptor_closed() {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+        use std::os::fd::{AsFd, AsRawFd};
+        let own = std::process::id();
+        let (mut control, worker) = hello_channel();
+        let (reader, writer) = std::io::pipe().unwrap();
+        let hello = encode_trusted_worker_hello(own, [2; 32]);
+        {
+            let rights = [writer.as_fd()];
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut ancillary = SendAncillaryBuffer::new(&mut space);
+            assert!(ancillary.push(SendAncillaryMessage::ScmRights(&rights)));
+            let iov = [rustix::io::IoSlice::new(&hello)];
+            let sent =
+                rustix::net::sendmsg(&worker, &iov, &mut ancillary, SendFlags::empty()).unwrap();
+            assert_eq!(sent, hello.len());
+        }
+        drop(writer);
+        let error = control
+            .authenticate(own, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(error.to_string().contains("carried descriptors"), "{error}");
+        assert_eq!(pipe_holders(&reader), [reader.as_raw_fd()]);
+    }
+
+    /// A hello whose halves come from two processes is refused, whichever half
+    /// the other process (`/bin/sh`) writes. This process writes the rest.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_from_two_processes_is_refused() {
+        let own = std::process::id();
+        let hello = encode_trusted_worker_hello(own, [3; 32]);
+        let (head, tail) = hello.split_at(8);
+        for shell_writes_head in [true, false] {
+            let (mut control, worker) = hello_channel();
+            let mut shell = shell_writer(&worker);
+            if !shell_writes_head {
+                (&worker).write_all(head).unwrap();
+            }
+            shell_print(&mut shell, if shell_writes_head { head } else { tail });
+            drop(shell.stdin.take());
+            shell.wait().unwrap();
+            if shell_writes_head {
+                (&worker).write_all(tail).unwrap();
+            }
+            let error = control
+                .authenticate(own, Duration::from_secs(5))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("more than one process"),
+                "shell writes head: {shell_writes_head}: {error}"
+            );
+        }
+    }
+
+    /// The spawned child writes its own hello but runs another image
+    /// (`/bin/sh`): the image check refuses it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_from_another_image_is_refused() {
+        let (mut control, worker) = hello_channel();
+        let mut shell = shell_writer(&worker);
+        let pid = shell.id();
+        shell_print(&mut shell, &encode_trusted_worker_hello(pid, [4; 32]));
+        let result = control.authenticate(pid, Duration::from_secs(5));
+        drop(shell.stdin.take());
+        shell.wait().unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("kernel identity mismatch"),
+            "{error}"
+        );
+    }
+
+    /// Once authentication fails, a later call, `send_payload` and
+    /// `send_payload_with_control_channel` say so, rather than reporting the
+    /// request as already sent, whether `authenticate` or the endpoint call
+    /// met the failure first.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_failed_worker_authentication_is_reported_by_later_calls() {
+        let timeout = Duration::from_secs(5);
+        let endpoint = || std::os::unix::net::UnixStream::pair().unwrap().0;
+        for endpoint_first in [false, true] {
+            let (host, worker) =
+                std::os::unix::net::UnixStream::pair().expect("private socketpair");
+            // Half a hello, then end of stream.
+            (&worker).write_all(&TRUSTED_WORKER_HELLO_MAGIC).unwrap();
+            worker.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut spawned = SandboxedWorkerChild {
+                child: Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap(),
+                sandbox_kind: SandboxKind::None,
+                mechanism: ConfinementMechanism::new(
+                    SandboxKind::None,
+                    crate::ChildNetworkPolicy::LandlockOnly,
+                ),
+                build_isolation: None,
+                control: Ok(hello_control(host)),
+            };
+            if endpoint_first {
+                assert!(spawned
+                    .send_payload_with_control_channel(&(), endpoint(), timeout)
+                    .is_err());
+            } else {
+                assert!(spawned.authenticate(timeout).is_err());
+            }
+            let later = [
+                spawned.authenticate(timeout).unwrap_err(),
+                spawned.send_payload(&(), timeout).unwrap_err(),
+                spawned
+                    .send_payload_with_control_channel(&(), endpoint(), timeout)
+                    .unwrap_err(),
+            ];
+            for error in later {
+                assert_eq!(
+                    error.to_string(),
+                    "denied: trusted worker failed authentication",
+                    "endpoint first: {endpoint_first}"
+                );
+            }
+            spawned.child.wait().unwrap();
+        }
+    }
+
+    /// `send_payload_with_control_channel` sends the request and then one
+    /// endpoint on the control channel, before it reads the ACK. The worker
+    /// takes the endpoint before it acknowledges, the endpoint connects it to
+    /// the supervisor, and the supervisor keeps no copy of it. The control
+    /// stays take-once.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_delegated_endpoint_reaches_the_worker_before_its_ack() {
+        let timeout = Duration::from_secs(5);
+        let (host, mut worker) =
+            std::os::unix::net::UnixStream::pair().expect("private socketpair");
+        worker.set_read_timeout(Some(timeout)).unwrap();
+        let fake_worker = std::thread::spawn(move || {
+            let mut header = [0; TRUSTED_WORKER_FRAME_HEADER_LEN];
+            worker.read_exact(&mut header).unwrap();
+            let (len, _, _) = decode_trusted_worker_frame_header(&header).unwrap();
+            let mut body = vec![0; len];
+            worker.read_exact(&mut body).unwrap();
+            let request = decode_trusted_worker_request::<String>(&body).unwrap();
+            assert_eq!(request.payload(), "endpoint wanted");
+            let endpoint = crate::receive_control_endpoint(&worker).unwrap();
+            worker.write_all(&TRUSTED_WORKER_ACK).unwrap();
+            endpoint
+        });
+        let child = Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap();
+        let mut control = hello_control(host);
+        // Inject the verified hello; the `worker_hello_*` tests cover it.
+        control.hello = Some((child.id(), [0x5a; 32]));
+        let mut spawned = SandboxedWorkerChild {
+            child,
+            sandbox_kind: SandboxKind::None,
+            mechanism: ConfinementMechanism::new(
+                SandboxKind::None,
+                crate::ChildNetworkPolicy::LandlockOnly,
+            ),
+            build_isolation: None,
+            control: Ok(control),
+        };
+        let (endpoint, mut supervisor) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Before its peer closes: macOS refuses SO_RCVTIMEO on a socket whose
+        // peer is gone (EINVAL).
+        supervisor.set_read_timeout(Some(timeout)).unwrap();
+        spawned
+            .send_payload_with_control_channel(&"endpoint wanted", endpoint, timeout)
+            .unwrap();
+        let mut delegated = fake_worker.join().unwrap();
+        delegated.write_all(b"via endpoint").unwrap();
+        drop(delegated);
+        // End of stream only once every copy of the endpoint is closed.
+        let mut bytes = Vec::new();
+        supervisor.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"via endpoint");
+        let (again, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let later = [
+            spawned
+                .send_payload_with_control_channel(&"again", again, timeout)
+                .unwrap_err(),
+            spawned.send_payload(&"again", timeout).unwrap_err(),
+        ];
+        for error in later {
+            assert_eq!(
+                error.to_string(),
+                "denied: trusted worker request was already sent"
+            );
+        }
+        spawned.child.wait().unwrap();
+    }
+
+    /// A hello written from outside the receiver's PID namespace. The kernel
+    /// reports its sender as pid 0, which rustix's `UCred` cannot hold
+    /// (rustix#1698); fdguard returns it raw, and the receipt refuses it. The
+    /// receiver is this test, re-executed by `unshare -Urp --fork` in a new
+    /// user and PID namespace, and the writer is this process, outside it. A
+    /// host that restricts unprivileged user namespaces skips, unless
+    /// `BRIDLE_REQUIRE_USERNS` is set (the `Userns Proofs` lane), which fails
+    /// instead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_from_outside_the_pid_namespace_is_refused() {
+        use std::os::fd::AsFd;
+        const RECEIVER: &str = "BRIDLE_NAMESPACED_HELLO_RECEIVER";
+        if std::env::var_os(RECEIVER).is_some() {
+            // Inside the namespace: stdin is the host end, with SO_PASSCRED on.
+            let host = std::os::unix::net::UnixStream::from(
+                std::io::stdin().as_fd().try_clone_to_owned().unwrap(),
+            );
+            let mut hello = [0; TRUSTED_WORKER_HELLO_LEN];
+            let sender = agent_bridle_fdguard::receive_message(host.as_fd(), &mut hello)
+                .unwrap()
+                .credentials;
+            assert_eq!(sender.map(|(pid, _)| pid), Some(0), "{sender:?}");
+            let error = receive_worker_hello(&host, &mut hello).unwrap_err();
+            assert!(
+                error.to_string().contains("outside this PID namespace"),
+                "{error}"
+            );
+            return;
+        }
+        let probe = Command::new("unshare")
+            .args(["-Urp", "--fork", "true"])
+            .output();
+        if !probe.as_ref().is_ok_and(|probe| probe.status.success()) {
+            assert!(
+                std::env::var_os("BRIDLE_REQUIRE_USERNS").is_none(),
+                "BRIDLE_REQUIRE_USERNS is set, but `unshare -Urp` failed: {probe:?}"
+            );
+            eprintln!("skipping: `unshare -Urp` failed here: {probe:?}");
+            return;
+        }
+        let (host, worker) = std::os::unix::net::UnixStream::pair().unwrap();
+        rustix::net::sockopt::set_socket_passcred(&host, true).unwrap();
+        // One hello for the raw receipt, one for the worker-hello receipt.
+        let hello = encode_trusted_worker_hello(std::process::id(), [9; 32]);
+        (&worker).write_all(&hello).unwrap();
+        (&worker).write_all(&hello).unwrap();
+        let output = Command::new("unshare")
+            .args(["-Urp", "--fork"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "spawn::tests::worker_hello_from_outside_the_pid_namespace_is_refused",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RECEIVER, "1")
+            .stdin(Stdio::from(std::os::fd::OwnedFd::from(host)))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "the namespaced receiver failed or did not run:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     /// Mint a `ToolContext` the only legitimate way — through the gate.
     fn ctx(granted: Caveats) -> ToolContext {
         Gate::new(0)
@@ -2152,14 +3051,7 @@ mod tests {
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
 
         let peer = std::thread::spawn(move || {
-            let mut bootstrap = [0_u8; TRUSTED_WORKER_BOOTSTRAP.len()];
-            server.read_exact(&mut bootstrap).expect("read bootstrap");
-            assert_eq!(bootstrap, TRUSTED_WORKER_BOOTSTRAP);
             let challenge = [0x5a; 32];
-            server
-                .write_all(&encode_trusted_worker_hello(child_pid, challenge))
-                .and_then(|()| server.flush())
-                .expect("write hello");
 
             let mut header = [0_u8; TRUSTED_WORKER_FRAME_HEADER_LEN];
             server.read_exact(&mut header).expect("read header");
@@ -2184,6 +3076,12 @@ mod tests {
         };
         let captured = test_fence(SandboxKind::Landlock);
         let control = TrustedWorkerControl {
+            // Inject the verified hello: this test is about authority freezing
+            // and consumption. The `worker_hello_*` tests cover kernel identity,
+            // with injected facts and on the real kernel (Linux).
+            hello: Some((child_pid, [0x5a; 32])),
+            #[cfg(target_os = "linux")]
+            image: (7, 11),
             stream: client,
             nonce: "core-owned-nonce".to_string(),
             caveats: frozen.clone(),
@@ -2197,7 +3095,8 @@ mod tests {
                 SandboxKind::None,
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
-            control: Some(control),
+            build_isolation: None,
+            control: Ok(control),
         };
         let forged_payload = serde_json::json!({
             "cmd": "echo ok",

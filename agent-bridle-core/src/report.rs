@@ -55,7 +55,9 @@ impl ExecBoundary {
 /// gate new syscalls, not a descriptor the child already holds (agent-bridle#416
 /// round-2 review, item 1: the ADR claimed the spawn mechanism "supplies only
 /// pipe/null stdio", but the builder defaulted to inherited stdio and accepted
-/// an arbitrary [`std::process::Stdio`]).
+/// an arbitrary [`std::process::Stdio`]). Amendments E7 and E8 add the trusted
+/// worker's sockets: its control channel and, on Linux, its output sockets
+/// (see [`crate::ConfinedStdio`]).
 ///
 /// The conservative default is [`Self::Unaudited`]: a mechanism built without
 /// an explicit posture — every [`ConfinementMechanism::new`]/[`backend`](ConfinementMechanism::backend)
@@ -70,8 +72,9 @@ pub enum StdioPosture {
     /// some other descriptor this builder cannot vouch for.
     #[default]
     Unaudited,
-    /// Every one of stdin/stdout/stderr is a pipe this process created or
-    /// `/dev/null` — the shape the audit covers.
+    /// Every one of stdin/stdout/stderr is a shape the audit covers: a pipe
+    /// this process created, `/dev/null`, or a trusted-worker socket that
+    /// ADR 0015 amendments E7 and E8 name.
     Audited,
 }
 
@@ -469,19 +472,26 @@ pub fn enforcement_report(
             }
             SandboxKind::AppContainer => AxisEnforcement::Advisory,
             SandboxKind::MicroVm => AxisEnforcement::Kernel,
-            // Landlock: a `net:none` child reaches a COMPLETE off-box egress deny
-            // — the property Bridle associates with a Kernel net axis — ONLY under
-            // the `DenyDirect` mechanism, whose seccomp `socket()`-family deny
-            // (AF_INET/AF_INET6/AF_PACKET → EACCES) closes every off-box protocol
-            // and is inherited across fork/exec. The caveat-driven Landlock rule
-            // alone (`LandlockOnly`) denies only TCP connect/bind on ABI v4 and
-            // leaves UDP/DNS/raw/packet ambient — an INCOMPLETE fence, so it is NOT
-            // a Kernel network witness (it falls through to Advisory below). The
-            // witness follows the child-network policy actually installed for THIS
-            // spawn, never the backend kind alone (agent-bridle#1631).
+            // Landlock: a `net:none` child is a Kernel net witness ONLY under
+            // `DenyDirect` or `PrivateBuild`. DenyDirect's seccomp program, which
+            // PrivateBuild's deny-all fallback reuses, denies `socket()` for
+            // AF_INET, AF_INET6 and AF_PACKET (EACCES) and io_uring, and is
+            // inherited across fork/exec. PrivateBuild's private mode instead
+            // gives the child a network namespace with only its own loopback, and
+            // its program denies AF_PACKET and io_uring. Both socket rules are
+            // denylists: other families are not filtered. The caveat-driven
+            // Landlock rule alone (`LandlockOnly`) denies only TCP connect/bind on
+            // ABI v4 and leaves UDP/DNS/raw/packet ambient — an INCOMPLETE fence,
+            // so it is NOT a Kernel network witness (it falls through to Advisory
+            // below). The witness follows the child-network policy actually
+            // installed for THIS spawn, never the backend kind alone
+            // (agent-bridle#1631).
             SandboxKind::Landlock
                 if crate::sandbox::net_fully_denied(effective)
-                    && child_network == ChildNetworkPolicy::DenyDirect =>
+                    && matches!(
+                        child_network,
+                        ChildNetworkPolicy::DenyDirect | ChildNetworkPolicy::PrivateBuild
+                    ) =>
             {
                 AxisEnforcement::Kernel
             }
@@ -501,7 +511,8 @@ pub fn enforcement_report(
             // The deny-all, zero-grant shape additionally requires the launch
             // shape and spawning privilege the audit actually measured
             // (agent-bridle#416 round-2 review, items 1/2): every one of
-            // stdin/stdout/stderr must be a pipe or `/dev/null` (never an
+            // stdin/stdout/stderr must be an audited shape (a pipe, `/dev/null`
+            // or an E7/E8 trusted-worker socket; never an
             // inherited or otherwise opaque descriptor that could already be a
             // connected endpoint Seatbelt's socket rules never see), and the
             // spawning process must not be root (the probes all ran
@@ -1114,6 +1125,18 @@ mod tests {
                 Advisory,
             ),
             ("deny-direct + net:none", none(), ll(DenyDirect), Kernel),
+            (
+                "private-build + net:none",
+                none(),
+                ll(ChildNetworkPolicy::PrivateBuild),
+                Kernel,
+            ),
+            (
+                "private-build + hosts",
+                remote(),
+                ll(ChildNetworkPolicy::PrivateBuild),
+                Advisory,
+            ),
             (
                 "seatbelt + net:none, audited stdio",
                 none(),

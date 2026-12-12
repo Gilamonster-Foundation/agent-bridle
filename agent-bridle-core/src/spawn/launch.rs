@@ -27,12 +27,14 @@ use std::ffi::OsString;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
-use super::{require_held_roots_admitted, wrap_argv, HELD_ROOTS_NEED_A_DESCRIPTOR_BACKEND};
+use super::{
+    require_held_roots_admitted, wrap_argv, BuildIsolation, HELD_ROOTS_NEED_A_DESCRIPTOR_BACKEND,
+};
 use crate::sandbox::best_available_sandbox;
 use crate::{
     admit, effective_sandbox_kind_with_policy, egress_proxy_plan, unenforceable_axis,
-    AdmissionDecision, AdmittedFence, ApplyToken, BackendProjection, Caveats, ConfinedAxis,
-    ConfinementMechanism, DenialKind, HeldReadRoot, ResolvedAuthority, ResolvedScope,
+    AdmissionDecision, AdmittedFence, ApplyToken, BackendProjection, Caveats, ChildNetworkPolicy,
+    ConfinedAxis, ConfinementMechanism, DenialKind, HeldReadRoot, ResolvedAuthority, ResolvedScope,
     RuntimeClosure, Sandbox, SandboxKind, SandboxPolicy, Scope, StdioPosture, ToolContext,
     ToolError, ToolResult,
 };
@@ -385,20 +387,28 @@ impl ConfinedLaunch {
     /// AppContainer) confines through the prefix [`AppliedFence::command`]
     /// prepends. Both fail closed: if confinement cannot be established the
     /// run errors and `body` never runs.
+    ///
+    /// Returns the body's value and the build isolation its children ran
+    /// under. A private build sets up its namespaces in each fork child, but
+    /// this fence confines the thread before any child exists, so under
+    /// `ChildNetworkPolicy::PrivateBuild` with `net: none` the children run
+    /// under both deny-all floors and `run` reports
+    /// [`BuildIsolation::DenyAllFallback`]. Otherwise it is `None`.
     pub fn run<T: Send + 'static>(
         &self,
         body: impl FnOnce(&AppliedFence) -> ToolResult<T> + Send + 'static,
-    ) -> ToolResult<T> {
+    ) -> ToolResult<(T, Option<BuildIsolation>)> {
         let fenced = match &self.route {
             Route::Native => {
                 // Dropping the mechanism is what the operator acknowledged:
                 // redirect opens stay unbounded too (#351).
-                return body(&AppliedFence {
+                let ran = body(&AppliedFence {
                     prefix: Vec::new(),
                     programs: Arc::clone(&self.programs),
                     fs_read: Scope::All,
                     fs_write: Scope::All,
-                });
+                })?;
+                return Ok((ran, None));
             }
             Route::Fenced(fenced) => Arc::clone(fenced),
         };
@@ -411,14 +421,20 @@ impl ConfinedLaunch {
             fs_write: caveats.fs_write.clone(),
         };
         if !fenced.engaged {
-            return body(&applied);
+            return Ok((body(&applied)?, None));
         }
         // Computed before the thread so a fail-closed wrapper error aborts
         // the run, from the ADMITTED caveats `apply` consumes below.
         applied.prefix = fenced
             .sandbox
             .command_prefix(&caveats, ApplyToken::core())?;
-        std::thread::Builder::new()
+        // Only a thread-confining backend (Landlock) knows `PrivateBuild`; its
+        // apply below then installs the deny-all floors, as for `DenyDirect`.
+        let build_isolation = (applied.prefix.is_empty()
+            && fenced.admitted.mechanism().child_network() == ChildNetworkPolicy::PrivateBuild
+            && crate::sandbox::net_fully_denied(&caveats))
+        .then_some(BuildIsolation::DenyAllFallback);
+        let ran = std::thread::Builder::new()
             .name("agent-bridle-confined".to_string())
             .spawn(move || {
                 // Wrapper backends confine through the prefix; their `apply`
@@ -439,7 +455,8 @@ impl ConfinedLaunch {
             .join()
             .map_err(|_| {
                 ToolError::Exec(std::io::Error::other("confined execution thread panicked"))
-            })?
+            })??;
+        Ok((ran, build_isolation))
     }
 }
 
@@ -721,7 +738,7 @@ mod tests {
         let cx = ctx(&Caveats::top());
         let plan = LaunchPlan::new(&cx, &policy());
         let launch = ConfinedLaunch::admit(&plan, &cx, ["echo".to_string()]).expect("admit");
-        let built = launch
+        let (built, _) = launch
             .run(|fence| {
                 assert!(fence.command("echo", &[]).is_ok());
                 Ok(fence.command("rm", &[]).map(|_| ()))
@@ -790,6 +807,44 @@ mod tests {
         assert_re_derived_fence_is_refused(&granted, move |caveats| {
             caveats.fs_write = Scope::only([dir, "/".to_string()]);
         });
+    }
+
+    /// `run` confines its thread before any child exists, so a private build
+    /// cannot give its children namespaces: under `net: none` they run under
+    /// the deny-all floors, and `run` reports that rather than act silently as
+    /// `DenyDirect`. With a granted `net` the mode is inert, so there is no
+    /// fallback to report.
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    #[test]
+    fn run_reports_a_private_build_as_the_deny_all_fallback() {
+        if !crate::landlock_is_supported() {
+            eprintln!("skipping: Landlock unavailable");
+            return;
+        }
+        // A write grant engages the fence whatever `net` is; with nothing
+        // restricted `run` would return before the mode is decided.
+        let tmp = std::env::temp_dir().canonicalize().expect("temp dir");
+        let fs_write = Scope::only([tmp.to_string_lossy().into_owned()]);
+        let fallback = Some(BuildIsolation::DenyAllFallback);
+        for (child_network, net, expected) in [
+            (ChildNetworkPolicy::DenyDirect, Scope::none(), None),
+            (ChildNetworkPolicy::PrivateBuild, Scope::none(), fallback),
+            (ChildNetworkPolicy::PrivateBuild, Scope::All, None),
+        ] {
+            let cx = ctx(&Caveats {
+                fs_write: fs_write.clone(),
+                net: net.clone(),
+                ..Caveats::top()
+            });
+            let policy = Arc::new(SandboxPolicy {
+                child_network,
+                ..SandboxPolicy::default()
+            });
+            let plan = LaunchPlan::new(&cx, &policy);
+            let launch = ConfinedLaunch::admit(&plan, &cx, ["echo".to_string()]).expect("admit");
+            let ((), isolation) = launch.run(|_| Ok(())).expect("run");
+            assert_eq!(isolation, expected, "{child_network:?} with net {net:?}");
+        }
     }
 
     /// #494: a held root whose label is not in the `fs_read` grant is refused

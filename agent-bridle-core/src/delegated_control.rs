@@ -6,14 +6,15 @@
 
 use std::io::Write;
 use std::mem::MaybeUninit;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
-use rustix::io::{IoSlice, IoSliceMut};
-use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags,
-};
+use rustix::io::IoSlice;
+#[cfg(target_os = "macos")]
+use rustix::io::IoSliceMut;
+#[cfg(target_os = "macos")]
+use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 
 use crate::{ToolError, ToolResult};
 
@@ -27,17 +28,19 @@ const MARKER: [u8; 8] = *b"ABTC-F1\0";
 // See xnu-11215.1.10: bsd/kern/{uipc_syscalls,uipc_usrreq,uipc_socket}.c.
 #[cfg(target_os = "macos")]
 const RECEIVE_CONTROL_SPACE: usize = rustix::cmsg_space!(ScmRights(512));
-// Linux SCM_MAX_FD, plus credentials requested by the authenticated bootstrap.
-// cmsg_space! also includes the padding needed to align the byte buffer.
-#[cfg(target_os = "linux")]
-const RECEIVE_CONTROL_SPACE: usize = rustix::cmsg_space!(ScmRights(253), ScmCredentials(1));
 
 /// Send exactly one separate Unix stream endpoint over an authenticated channel.
 ///
 /// Ownership stays with the caller; the receiver obtains a new owned reference.
 /// No filesystem path is opened and no filesystem/network grant is changed.
-pub(crate) fn send_control_endpoint(channel: &UnixStream, endpoint: &UnixStream) -> ToolResult<()> {
-    let descriptors = [endpoint.as_fd()];
+pub fn send_control_endpoint(channel: &UnixStream, endpoint: &UnixStream) -> ToolResult<()> {
+    send_descriptor(channel, endpoint.as_fd())
+}
+
+/// Send one owned-by-the-caller descriptor using the existing bounded marker.
+/// The enclosing authenticated frame determines its role and required checks.
+pub fn send_descriptor(channel: &UnixStream, descriptor: BorrowedFd<'_>) -> ToolResult<()> {
+    let descriptors = [descriptor];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
     if !ancillary.push(SendAncillaryMessage::ScmRights(&descriptors)) {
@@ -66,64 +69,11 @@ pub(crate) fn send_control_endpoint(channel: &UnixStream, endpoint: &UnixStream)
 /// Only call this after authenticating the channel peer. Unknown markers,
 /// truncated control data, missing/extra descriptors, non-sockets and other
 /// socket families are rejected. Rejected descriptors are closed by ownership.
-/// The receiver must control the channel's socket options and enable only
-/// supported ancillary types. After this marker, close the channel unread or use
-/// descriptor-aware receives with a full control buffer: plain reads on macOS
-/// can install further peer-supplied descriptors without reporting their numbers.
-pub(crate) fn receive_control_endpoint(channel: &UnixStream) -> ToolResult<UnixStream> {
-    let mut marker = [0; MARKER.len()];
-    let mut space = [MaybeUninit::uninit(); RECEIVE_CONTROL_SPACE];
-    let mut descriptors = Vec::new();
-    let mut offset = 0;
-    while offset < marker.len() {
-        let mut ancillary = RecvAncillaryBuffer::new(&mut space);
-        let received = rustix::net::recvmsg(
-            channel,
-            &mut [IoSliceMut::new(&mut marker[offset..])],
-            &mut ancillary,
-            // Linux makes the received descriptors CLOEXEC atomically, avoiding
-            // a concurrent fork/exec inheritance window. macOS has no equivalent;
-            // its confined spawn funnel additionally scrubs all ambient fds.
-            #[cfg(target_os = "linux")]
-            RecvFlags::CMSG_CLOEXEC,
-            #[cfg(not(target_os = "linux"))]
-            RecvFlags::empty(),
-        )
-        .map_err(std::io::Error::from)?;
-        for item in ancillary.drain() {
-            match item {
-                RecvAncillaryMessage::ScmRights(fds) => descriptors.extend(fds),
-                #[cfg(target_os = "linux")]
-                RecvAncillaryMessage::ScmCredentials(_) => {}
-                _ => {
-                    return Err(ToolError::denied(
-                        "unexpected control endpoint ancillary data",
-                    ))
-                }
-            }
-        }
-        if received.bytes == 0
-            || received.bytes > marker.len() - offset
-            || received.flags.contains(ReturnFlags::CTRUNC)
-            || received.flags.contains(ReturnFlags::TRUNC)
-            || descriptors.len() != 1
-        {
-            return Err(ToolError::denied(
-                "control transfer requires exactly one complete endpoint",
-            ));
-        }
-        // Every fragment must use recvmsg: a plain read could discard an extra
-        // rights message attached to the marker's tail without owning its fds.
-        offset += received.bytes;
-    }
-    if marker != MARKER {
-        return Err(ToolError::denied(
-            "invalid control endpoint transfer marker",
-        ));
-    }
-    let endpoint = descriptors.pop().expect("exactly one descriptor checked");
-    rustix::io::fcntl_setfd(&endpoint, rustix::io::FdFlags::CLOEXEC)
-        .map_err(std::io::Error::from)?;
+/// After this marker, close the channel unread or use descriptor-aware
+/// receives with a full control buffer: plain reads on macOS can install
+/// further peer-supplied descriptors without reporting their numbers.
+pub fn receive_control_endpoint(channel: &UnixStream) -> ToolResult<UnixStream> {
+    let endpoint = receive_descriptor(channel)?;
     if rustix::net::sockopt::socket_type(&endpoint).map_err(std::io::Error::from)?
         != rustix::net::SocketType::STREAM
         || rustix::net::getsockname(&endpoint)
@@ -140,6 +90,78 @@ pub(crate) fn receive_control_endpoint(channel: &UnixStream) -> ToolResult<UnixS
     Ok(endpoint)
 }
 
+// On Linux, fdguard's `receive_message` reads the kernel's credentials as plain
+// integers. A sender outside this PID namespace reads as pid 0, which rustix's
+// `UCred` cannot hold (rustix#1698). They are not checked here: the caller has
+// authenticated the channel. fdguard refuses any other ancillary data, after it
+// owns every descriptor the message carried.
+fn receive_descriptor(channel: &UnixStream) -> ToolResult<OwnedFd> {
+    let mut marker = [0; MARKER.len()];
+    #[cfg(target_os = "macos")]
+    let mut space = [MaybeUninit::uninit(); RECEIVE_CONTROL_SPACE];
+    let mut descriptors = Vec::new();
+    let mut offset = 0;
+    while offset < marker.len() {
+        #[cfg(target_os = "linux")]
+        let (count, rights) = {
+            let agent_bridle_fdguard::ReceivedMessage { len, rights, .. } =
+                agent_bridle_fdguard::receive_message(channel.as_fd(), &mut marker[offset..])?;
+            (len, rights)
+        };
+        // macOS cannot make received descriptors close-on-exec atomically; its
+        // confined spawn funnel scrubs ambient fds.
+        #[cfg(target_os = "macos")]
+        let (count, rights) = {
+            let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+            let received = rustix::net::recvmsg(
+                channel,
+                &mut [IoSliceMut::new(&mut marker[offset..])],
+                &mut ancillary,
+                RecvFlags::empty(),
+            )
+            .map_err(std::io::Error::from)?;
+            let mut rights = Vec::new();
+            for item in ancillary.drain() {
+                match item {
+                    RecvAncillaryMessage::ScmRights(fds) => rights.extend(fds),
+                    _ => {
+                        return Err(ToolError::denied(
+                            "unexpected control endpoint ancillary data",
+                        ))
+                    }
+                }
+            }
+            if received
+                .flags
+                .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC)
+            {
+                return Err(ToolError::denied(
+                    "truncated control endpoint ancillary data",
+                ));
+            }
+            (received.bytes, rights)
+        };
+        descriptors.extend(rights);
+        if count == 0 || count > marker.len() - offset || descriptors.len() != 1 {
+            return Err(ToolError::denied(
+                "control transfer requires exactly one complete endpoint",
+            ));
+        }
+        // Every fragment must use recvmsg: a plain read could discard an extra
+        // rights message attached to the marker's tail without owning its fds.
+        offset += count;
+    }
+    if marker != MARKER {
+        return Err(ToolError::denied(
+            "invalid control endpoint transfer marker",
+        ));
+    }
+    let endpoint = descriptors.pop().expect("exactly one descriptor checked");
+    rustix::io::fcntl_setfd(&endpoint, rustix::io::FdFlags::CLOEXEC)
+        .map_err(std::io::Error::from)?;
+    Ok(endpoint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,8 +171,12 @@ mod tests {
     fn separate_endpoint_is_usable_and_close_on_exec() {
         let (parent, child) = UnixStream::pair().unwrap();
         let (endpoint, mut peer) = UnixStream::pair().unwrap();
+        #[cfg(target_os = "linux")]
+        rustix::net::sockopt::set_socket_passcred(&child, true).unwrap();
         send_control_endpoint(&parent, &endpoint).unwrap();
         let mut received = receive_control_endpoint(&child).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(rustix::net::sockopt::socket_passcred(&child).unwrap());
         assert!(rustix::io::fcntl_getfd(&received)
             .unwrap()
             .contains(rustix::io::FdFlags::CLOEXEC));
@@ -169,8 +195,12 @@ mod tests {
     #[test]
     fn missing_or_duplicate_endpoints_are_refused() {
         let (parent, child) = UnixStream::pair().unwrap();
+        #[cfg(target_os = "linux")]
+        rustix::net::sockopt::set_socket_passcred(&child, true).unwrap();
         (&parent).write_all(&MARKER).unwrap();
         assert!(receive_control_endpoint(&child).is_err());
+        #[cfg(target_os = "linux")]
+        assert!(rustix::net::sockopt::socket_passcred(&child).unwrap());
         let (one, _peer) = UnixStream::pair().unwrap();
         let (two, _peer) = UnixStream::pair().unwrap();
         let descriptors = [one.as_fd(), two.as_fd()];
@@ -389,24 +419,35 @@ mod tests {
             rustix::net::sockopt::set_socket_passcred(&child, true).unwrap();
             let (endpoint, _peer) = UnixStream::pair().unwrap();
             send_raw(&parent, &vec![endpoint.as_fd(); MAX_TRANSFER_FDS], &MARKER);
-            let mut space = [MaybeUninit::uninit(); RECEIVE_CONTROL_SPACE];
-            let mut ancillary = RecvAncillaryBuffer::new(&mut space);
             let mut marker = [0; MARKER.len()];
-            let received = rustix::net::recvmsg(
-                &child,
-                &mut [IoSliceMut::new(&mut marker)],
-                &mut ancillary,
-                RecvFlags::empty(),
-            )
-            .unwrap();
-            let mut count = 0;
-            for item in ancillary.drain() {
-                if let RecvAncillaryMessage::ScmRights(fds) = item {
-                    count += fds.count(); // Each OwnedFd is dropped, including on failure.
+            // Linux receives through fdguard, which refuses a truncated message.
+            #[cfg(target_os = "linux")]
+            let (bytes, count, truncated) = {
+                let message = agent_bridle_fdguard::receive_message(child.as_fd(), &mut marker)
+                    .expect("receiver must see every fd");
+                (message.len, message.rights.len(), false)
+            };
+            #[cfg(target_os = "macos")]
+            let (bytes, count, truncated) = {
+                let mut space = [MaybeUninit::uninit(); RECEIVE_CONTROL_SPACE];
+                let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+                let received = rustix::net::recvmsg(
+                    &child,
+                    &mut [IoSliceMut::new(&mut marker)],
+                    &mut ancillary,
+                    RecvFlags::empty(),
+                )
+                .unwrap();
+                let mut count = 0;
+                for item in ancillary.drain() {
+                    if let RecvAncillaryMessage::ScmRights(fds) = item {
+                        count += fds.count(); // Each OwnedFd is dropped, including on failure.
+                    }
                 }
-            }
-            let truncated = received.flags.contains(ReturnFlags::CTRUNC);
-            let complete = received.bytes == MARKER.len() && marker == MARKER;
+                let truncated = received.flags.contains(ReturnFlags::CTRUNC);
+                (received.bytes, count, truncated)
+            };
+            let complete = bytes == MARKER.len() && marker == MARKER;
             eprintln!(
                 "{case}: sent={MAX_TRANSFER_FDS}; received={count}; \
                  ctrunc={truncated}; marker_complete={complete}"
@@ -448,5 +489,76 @@ mod tests {
                 "sender retains ownership"
             );
         }
+        // A connected datagram socket has a peer, so only the type check
+        // refuses it.
+        let (parent, child) = UnixStream::pair().unwrap();
+        let (datagram, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        send_raw(&parent, &[datagram.as_fd()], &MARKER);
+        let error = receive_control_endpoint(&child).unwrap_err();
+        assert!(error.to_string().contains("Unix stream socket"), "{error}");
+    }
+
+    /// An endpoint sent from outside the receiver's PID namespace, as a
+    /// supervisor sends one to a worker in a PID namespace of its own. With
+    /// `SO_PASSCRED` on, the kernel names that sender as pid 0, which rustix's
+    /// `UCred` cannot hold (rustix#1698); the receipt reads it raw and accepts
+    /// the endpoint. The receiver is this test, re-executed by `unshare -Urp
+    /// --fork` in a new user and PID namespace. A host that restricts
+    /// unprivileged user namespaces skips, unless `BRIDLE_REQUIRE_USERNS` is
+    /// set, which fails instead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_endpoint_from_outside_the_pid_namespace_is_received() {
+        const RECEIVER: &str = "BRIDLE_NAMESPACED_ENDPOINT_RECEIVER";
+        if std::env::var_os(RECEIVER).is_some() {
+            // Inside the namespace: stdin is the receiving end, SO_PASSCRED on.
+            let channel = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+            let mut marker = [0; MARKER.len()];
+            let message =
+                agent_bridle_fdguard::receive_message(channel.as_fd(), &mut marker).unwrap();
+            assert_eq!(
+                message.credentials.map(|(pid, _)| pid),
+                Some(0),
+                "{message:?}"
+            );
+            receive_control_endpoint(&channel).unwrap();
+            return;
+        }
+        let probe = std::process::Command::new("unshare")
+            .args(["-Urp", "--fork", "true"])
+            .output();
+        if !probe.as_ref().is_ok_and(|probe| probe.status.success()) {
+            assert!(
+                std::env::var_os("BRIDLE_REQUIRE_USERNS").is_none(),
+                "BRIDLE_REQUIRE_USERNS is set, but `unshare -Urp` failed: {probe:?}"
+            );
+            eprintln!("skipping: `unshare -Urp` failed here: {probe:?}");
+            return;
+        }
+        let (parent, child) = UnixStream::pair().unwrap();
+        rustix::net::sockopt::set_socket_passcred(&child, true).unwrap();
+        let (endpoint, _peer) = UnixStream::pair().unwrap();
+        // One transfer for the raw receipt, one for the endpoint receipt.
+        send_control_endpoint(&parent, &endpoint).unwrap();
+        send_control_endpoint(&parent, &endpoint).unwrap();
+        let output = std::process::Command::new("unshare")
+            .args(["-Urp", "--fork"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "delegated_control::tests::an_endpoint_from_outside_the_pid_namespace_is_received",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RECEIVER, "1")
+            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(child)))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "the namespaced receiver failed or did not run:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

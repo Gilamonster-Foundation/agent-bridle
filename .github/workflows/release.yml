@@ -323,13 +323,14 @@ jobs:
             echo "${crate}: LICENSE + NOTICE present"
           done
 
-      # PIPELINE PARITY: same tolerance as the `publish-check` recipe in justfile
-      # and the publishability gate in ci.yml (#377), and as the publish loop
-      # below. On a lockstep version bump `agent-bridle-core` requires
-      # `agent-bridle-fdguard` at a version that does not exist on crates.io yet
-      # — fdguard is published by the very next step, first in topological
-      # order — so resolution failure here says nothing about publishability and
-      # must not block the release. Every other failure still fails.
+      # PIPELINE PARITY: same handling as the `publish-check` recipe in justfile
+      # and the publishability gate in ci.yml (#377). On a lockstep version bump
+      # `agent-bridle-core` requires `agent-bridle-fdguard` at a version that
+      # does not exist on crates.io yet — fdguard is published by the very next
+      # step, first in topological order — so the dry run cannot resolve it.
+      # Then both crates are packaged together, and each must compile from its
+      # tarball before the publish loop uploads them with `--no-verify`. Every
+      # other failure still fails.
       - name: Verify the independent root package without publish credentials
         run: |
           set -uo pipefail
@@ -340,8 +341,8 @@ jobs:
           fi
           cat "${err}" >&2
           if grep -qiE 'no matching package named|failed to select a version for the requirement' "${err}"; then
-            echo "::notice::an internal dependency is not on crates.io at the workspace version yet — expected during a lockstep bump; the publish step below resolves it in topological order"
-            exit 0
+            echo "::notice::an internal dependency is not on crates.io at the workspace version yet (a lockstep bump); packaging agent-bridle-fdguard and agent-bridle-core together instead"
+            exec cargo package --locked -p agent-bridle-fdguard -p agent-bridle-core
           fi
           exit 1
 
