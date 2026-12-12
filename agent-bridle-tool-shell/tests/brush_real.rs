@@ -166,6 +166,12 @@ fn run_platform() {
         "static_words_match_real_brush_argv",
         static_words_match_real_brush_argv,
     );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "heredoc_projection_matches_real_brush",
+        heredoc_projection_matches_real_brush,
+    );
     run_async_case(
         &runtime,
         "literal_shell_words_match_real_brush_argv",
@@ -514,6 +520,59 @@ async fn static_words_match_real_brush_argv() {
         mismatches.len()
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Grounds the here-document projection in the real worker: a literal body
+/// reaches the command verbatim, and only an expanding body's substitution
+/// runs. The path form runs the external `/bin/cat`, as the stdin test does.
+#[cfg(unix)]
+async fn heredoc_projection_matches_real_brush() {
+    use agent_bridle_tool_shell::{inspect_shell, RedirectOperation};
+
+    for (source, operation, stdout) in [
+        (
+            "/bin/cat <<'EOF'\n$(printf ran)\nEOF\n",
+            RedirectOperation::LiteralHereDocument,
+            "$(printf ran)\n",
+        ),
+        (
+            "/bin/cat <<\"EOF\"\n$(printf ran)\nEOF\n",
+            RedirectOperation::LiteralHereDocument,
+            "$(printf ran)\n",
+        ),
+        (
+            "/bin/cat <<\\EOF\n$(printf ran)\nEOF\n",
+            RedirectOperation::LiteralHereDocument,
+            "$(printf ran)\n",
+        ),
+        (
+            "/bin/cat <<EOF\n$(printf ran)\nEOF\n",
+            RedirectOperation::HereDocument,
+            "ran\n",
+        ),
+        (
+            "/bin/cat <<-EOF\n\t$(printf ran)\n\tEOF\n",
+            RedirectOperation::HereDocument,
+            "ran\n",
+        ),
+    ] {
+        let inspection = inspect_shell(source).expect("inspect here-document");
+        assert_eq!(
+            inspection.commands[0].redirects[0].operation, operation,
+            "{source:?}"
+        );
+        assert_eq!(
+            inspection.constructs.len(),
+            usize::from(operation == RedirectOperation::HereDocument),
+            "{source:?}"
+        );
+        let out = tool()
+            .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
+            .await
+            .expect("invoke here-document worker");
+        assert_eq!(out["exit_code"], 0, "{source:?}: {out}");
+        assert_eq!(out["stdout"], stdout, "{source:?}: {out}");
+    }
 }
 
 /// The private worker protocol belongs to `brush`, not `carried-coreutils`.
