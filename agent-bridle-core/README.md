@@ -21,13 +21,16 @@ Linux's descriptor-execution path or its image-binding guarantee.
 
 On Linux and macOS, `send_control_endpoint` and `receive_control_endpoint`
 transport exactly one connected Unix stream; `send_descriptor` sends one
-descriptor the same way. They neither authenticate peers nor grant authority.
-The receiver owns accepted descriptors and closes rejected descriptors,
-including complete ancillary batches on macOS.
-`SandboxedWorkerChild::send_payload_with_control_channel` attaches one endpoint
-to a worker's take-once bootstrap, before its ACK. ADR 0015 E7's audited-stdio
-argument assumes no descriptor crosses the worker's control channel, so it does
-not yet cover an attached endpoint.
+descriptor the same way. They neither authenticate peers nor decide what is
+sent, but a delivered endpoint is authority: its receiver can use whatever the
+endpoint's peer serves. The receiver owns accepted descriptors and closes
+rejected descriptors, including complete ancillary batches on macOS.
+Attaching an endpoint to a worker's take-once bootstrap, before its ACK, is
+staged: `SandboxedWorkerChild::send_payload_with_control_channel` is
+crate-private and unused outside tests. ADR 0015 E7 counts the worker's control
+channel as audited stdio because no descriptor crosses it, so the attach stays
+private until broker activation can update the stdio posture and ADR 0015
+together.
 
 The non-bypassable invariant: a `Tool` can only act through a `ToolContext`,
 and a `ToolContext` can only be minted inside `Gate::authorize`. The tool

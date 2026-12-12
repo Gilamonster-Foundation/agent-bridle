@@ -168,8 +168,25 @@ impl SandboxedWorkerChild {
     /// before the worker's ACK. The payload must tell the worker to expect it.
     /// The control channel is still closed after that ACK: the worker never
     /// sends requests on it. The captured caveats and strength floor are unchanged.
+    ///
+    /// `Ok` means the worker acknowledged the frame, not that it took the
+    /// endpoint. On `Err` the worker may still hold a working endpoint (for
+    /// example after an invalid or late ACK), so the caller must close or
+    /// disable the endpoint's peer.
+    ///
+    /// Staged: every worker spawn records its control channel as audited stdio
+    /// (ADR 0015 E7), on the premise that no descriptor crosses it. This stays
+    /// crate-private until broker activation can update that posture and the
+    /// ADR together.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn send_payload_with_control_channel<T: Serialize>(
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "attach awaits broker activation and an ADR 0015 amendment"
+        )
+    )]
+    pub(crate) fn send_payload_with_control_channel<T: Serialize>(
         &mut self,
         payload: &T,
         channel: std::os::unix::net::UnixStream,
@@ -188,7 +205,9 @@ impl SandboxedWorkerChild {
 /// The supervisor-owned end of a trusted worker's private control channel.
 ///
 /// The stream and authority are intentionally private. Callers can only send a
-/// non-authority payload through [`SandboxedWorkerChild::send_payload`].
+/// non-authority payload through [`SandboxedWorkerChild::send_payload`]. No
+/// endpoint crosses this channel until broker activation amends ADR 0015 E7:
+/// the attach, `send_payload_with_control_channel`, is crate-private and staged.
 #[derive(Debug)]
 struct TrustedWorkerControl {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -612,7 +631,9 @@ pub enum ConfinedStdio {
     /// happens to drop its own end; no ordering between the two is assumed or
     /// required. It cannot be an ongoing XPC-style network deputy because the
     /// protocol riding it has no worker→host request at all, let alone one
-    /// that performs I/O. Constructible only by
+    /// that performs I/O. No endpoint crosses it either: the staged attach,
+    /// `SandboxedWorkerChild::send_payload_with_control_channel`, stays
+    /// crate-private until broker activation amends E7. Constructible only by
     /// [`SandboxedWorker::spawn_supported`] via [`WorkerControlHandle::new`]
     /// (private to this module, round-2 review item 3 — narrower than merely
     /// crate-private), so no other caller, in this crate or outside it, can
