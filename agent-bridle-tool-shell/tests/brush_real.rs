@@ -591,8 +591,8 @@ async fn nested_operand_expansion_runs_in_real_brush() {
 }
 
 /// Grounds the brace refusal in the real worker with no variable at all:
-/// Brush brace-expands the default value, joins the results and parses
-/// them again, so `{$,}(…)` becomes a command substitution that runs.
+/// Brush brace-expands the default value and parses each result again, so
+/// `{$,}(…)` becomes a command substitution that runs.
 #[cfg(unix)]
 async fn brace_reassembled_substitution_runs_in_real_brush() {
     let source = r#"echo "${unset:-"{$,}(printf ran)"}""#;
@@ -607,9 +607,10 @@ async fn brace_reassembled_substitution_runs_in_real_brush() {
 }
 
 /// Each source runs in Brush only if the inspector approves it, as a caller
-/// that gates on inspection would run it, and none may leave its marker. At
-/// f761402 the inspector approved all six and Brush ran every payload. Brush
-/// brace-expands an assignment value too, which bash does not.
+/// that gates on inspection would run it, and none may leave its marker.
+/// Before this fix the inspector approved all eight and Brush ran the first
+/// six payloads. It brace-expands neither an assignment value nor a
+/// here-string, so the inspector approves the last two.
 #[cfg(unix)]
 async fn brace_reassembly_is_refused_before_brush_runs_it() {
     let dir = unique_temp("brace-reassembly");
@@ -618,10 +619,12 @@ async fn brace_reassembly_is_refused_before_brush_runs_it() {
     for source in [
         "payload='$(touch M)'; echo ${{payload@P,y}}",
         r#"echo "${unset:-"${(,x}touch M){}"}""#,
-        "payload='$(touch M)'; x=${{payload@P,y}}; echo \"$x\"",
         "payload='$(touch M)'; echo hi > /dev/null${{payload@P,y}}",
-        "payload='$(touch M)'; read -r v <<< {$,}{payload@P}",
         "payload='$(touch M)'; for v in {$,}{payload@P}; do :; done",
+        "payload='$(touch M)'; a=(${{payload@P,y}})",
+        "payload='$(touch M)'; a[{$,}{payload@P}]=1",
+        "payload='$(touch M)'; x=${{payload@P,y}}; echo \"$x\"",
+        "payload='$(touch M)'; read -r v <<< {$,}{payload@P}",
     ] {
         if agent_bridle_tool_shell::inspect_shell(source).is_ok() {
             tool()

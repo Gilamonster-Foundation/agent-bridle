@@ -1,9 +1,9 @@
 //! Pure, non-executing, source-bound inspection of shell syntax accepted by Brush.
 
 use brush_parser::ast::{
-    AndOr, ArithmeticExpr, Command, CommandPrefixOrSuffixItem, CompoundCommand, CompoundList,
-    IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, Program, SeparatorOperator,
-    SimpleCommand, SourceLocation, Word,
+    AndOr, ArithmeticExpr, AssignmentName, AssignmentValue, Command, CommandPrefixOrSuffixItem,
+    CompoundCommand, CompoundList, IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, Program,
+    SeparatorOperator, SimpleCommand, SourceLocation, Word,
 };
 use brush_parser::word::{
     self, BraceExpressionOrText, Parameter, ParameterExpr, ParameterTransformOp, WordPiece,
@@ -16,13 +16,17 @@ const INSPECTION_SCHEMA_VERSION: u8 = 1;
 pub(crate) const MAX_SOURCE_BYTES: usize = 32 * 1024;
 const MAX_INSPECTION_DEPTH: usize = 32;
 
-/// brush-parser 0.4.0 parses with a PEG grammar that does not memoize, so
-/// each failed alternative parses again everything nested in it, and parse
-/// time multiplies with each level of nesting. Measured in a debug build, a
-/// level costs about 2x for `${`, `$[` and `(`, 3x for `$(` and `{`, and
-/// 10 to 20x for a subscript. Each open frame weighs about twice the log2
-/// of its factor, and a string whose open frames ever weigh more than this
-/// is refused before it is parsed; at the limit a parse takes milliseconds.
+/// brush-parser (brush-ocap-parser 0.5.0-rc.1) parses with a PEG grammar
+/// that does not memoize, so each failed alternative parses again everything
+/// nested in it, and parse time multiplies with each level of nesting.
+/// Measured in a debug build, a level costs about 2x for `${`, `$[` and
+/// `$((`, 3x for `{`, and 14 to 20x for a subscript. Each open frame weighs
+/// about twice the log2 of its factor, and a string whose open frames ever
+/// weigh more than this is refused before it is parsed; at the limit a parse
+/// takes milliseconds. `$(` and a `(` group do not multiply, but each level
+/// recurses: 200 unclosed `$(` in a here-document, 200 groups in an
+/// arithmetic expansion, or 4,000 in a command substitution overflow a 2 MiB
+/// stack. Each weighs 2, so none nests more than 10 deep.
 const MAX_NESTING_WEIGHT: usize = 20;
 
 /// A stable, serializable, flattened inventory of a shell command's source.
@@ -195,10 +199,10 @@ pub fn inspect_shell(cmd: &str) -> Result<ShellInspection, ShellInspectionError>
     refuse_parser_panic(|| inspect_shell_at_depth(cmd, 0))
 }
 
-/// brush-parser 0.4.0 panics on some sources, unwrapping an out-of-range
-/// number in a brace sequence or a tilde prefix. Refuse such a source rather
-/// than unwind into the caller. Under `panic = "abort"` the process aborts
-/// instead, so nothing runs either way.
+/// brush-parser panics on some sources: it unwraps an out-of-range increment
+/// in a brace sequence, as in `{1..2..99999999999999999999}`. Refuse such a
+/// source rather than unwind into the caller. Under `panic = "abort"` the
+/// process aborts instead, so nothing runs either way.
 pub(crate) fn refuse_parser_panic<T>(
     inspect: impl FnOnce() -> Result<T, ShellInspectionError> + std::panic::UnwindSafe,
 ) -> Result<T, ShellInspectionError> {
@@ -271,7 +275,14 @@ fn inspect_shell_at_depth(
     for node in nodes {
         match node {
             InspectNode::ControlWord(word) => {
-                inspect_word_constructs(word, &options, depth, &mut constructs, &mut warnings)?;
+                inspect_word_constructs(
+                    word,
+                    true,
+                    &options,
+                    depth,
+                    &mut constructs,
+                    &mut warnings,
+                )?;
             }
             InspectNode::Simple(simple) => {
                 let stage_source = simple_command_source(simple, source)?;
@@ -331,9 +342,9 @@ enum Reading {
 }
 
 /// Refuse `text` before brush-parser parses it if its nesting could make the
-/// parse exponential (see [`MAX_NESTING_WEIGHT`]). Where the scan pairs a
-/// quote differently from brush-parser, the count can only rise, because the
-/// scan relies on four things:
+/// parse exponential or too deep (see [`MAX_NESTING_WEIGHT`]). Where the
+/// scan pairs a quote differently from brush-parser, the count can only
+/// rise, because the scan relies on four things:
 /// - quotes hide no opener: `${`, `$(`, `$((` and `$[` always count, and `[`,
 ///   `(` or `{` counts wherever the reading or any open frame is a context
 ///   where brush-parser nests it;
@@ -397,10 +408,11 @@ fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellIn
         // (frame, closing byte, weight, opener length)
         let opened = match (byte, next) {
             (b'$', Some(b'{')) => Some((Parameter, b'}', 2, 2)),
+            // Its second `(` opens a group, which carries the weight.
             (b'$', Some(b'(')) if bytes.get(index + 1) == Some(&b'(') => {
-                Some((Arithmetic, b')', 3, 2))
+                Some((Arithmetic, b')', 0, 2))
             }
-            (b'$', Some(b'(')) => Some((Command, b')', 3, 2)),
+            (b'$', Some(b'(')) => Some((Command, b')', 2, 2)),
             (b'$', Some(b'[')) => Some((Arithmetic, b']', 2, 2)),
             (b'$', Some(b'\'')) if code => Some((Quote, b'\'', 0, 2)),
             (b'$', Some(b'"')) if code => Some((Double, b'"', 0, 2)),
@@ -415,7 +427,10 @@ fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellIn
         };
         if let Some((frame, close, frame_weight, length)) = opened {
             // A quote, not a backquote, opening inside double quotes.
-            if frame_weight == 0 && close != b'`' && open.iter().any(|&(f, ..)| f == Double) {
+            if matches!(frame, Single | Quote | Double)
+                && close != b'`'
+                && open.iter().any(|&(f, ..)| f == Double)
+            {
                 closing = false;
             }
             index += length - 1;
@@ -658,7 +673,7 @@ fn inspect_simple_command(
     }
 
     let resolved_program = if let Some(command_word) = &simple.word_or_name {
-        inspect_word_constructs(command_word, options, depth, constructs, warnings)?;
+        inspect_word_constructs(command_word, true, options, depth, constructs, warnings)?;
         let resolved = static_shell_word(command_word, options).map_err(|reason| {
             ShellInspectionError::new(format!(
                 "dynamic executable name `{}` cannot be approved statically: {reason}",
@@ -686,7 +701,7 @@ fn inspect_simple_command(
             match item {
                 CommandPrefixOrSuffixItem::Word(word)
                 | CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
-                    inspect_word_constructs(word, options, depth, constructs, warnings)?;
+                    inspect_word_constructs(word, true, options, depth, constructs, warnings)?;
                     argv.push(word.value.clone());
                     argv_words.push(word);
                 }
@@ -740,9 +755,17 @@ fn inspect_non_argv_item(
     redirects: &mut Vec<InspectedRedirect>,
 ) -> Result<(), ShellInspectionError> {
     match item {
-        CommandPrefixOrSuffixItem::Word(word)
-        | CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
-            inspect_word_constructs(word, options, depth, constructs, warnings)
+        CommandPrefixOrSuffixItem::Word(word) => {
+            inspect_word_constructs(word, true, options, depth, constructs, warnings)
+        }
+        // Brush brace-expands an array's index and unkeyed elements, but not
+        // the value of a scalar assignment. Keyed elements are checked too.
+        CommandPrefixOrSuffixItem::AssignmentWord(assignment, word) => {
+            let braces = !matches!(
+                (&assignment.name, &assignment.value),
+                (AssignmentName::VariableName(_), AssignmentValue::Scalar(_))
+            );
+            inspect_word_constructs(word, braces, options, depth, constructs, warnings)
         }
         CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
             redirects.push(inspect_redirect(
@@ -777,7 +800,7 @@ fn inspect_redirect(
             };
             let target = match target {
                 IoFileRedirectTarget::Filename(word) | IoFileRedirectTarget::Duplicate(word) => {
-                    inspect_word_constructs(word, options, depth, constructs, warnings)?;
+                    inspect_word_constructs(word, true, options, depth, constructs, warnings)?;
                     word.value.clone()
                 }
                 IoFileRedirectTarget::Fd(descriptor) => descriptor.to_string(),
@@ -833,6 +856,7 @@ fn inspect_redirect(
                     &document.doc.value,
                     &pieces,
                     true,
+                    false,
                     depth,
                     constructs,
                     warnings,
@@ -848,7 +872,7 @@ fn inspect_redirect(
             })
         }
         IoRedirect::HereString(fd, word) => {
-            inspect_word_constructs(word, options, depth, constructs, warnings)?;
+            inspect_word_constructs(word, false, options, depth, constructs, warnings)?;
             Ok(InspectedRedirect {
                 fd: *fd,
                 operation: RedirectOperation::HereString,
@@ -856,7 +880,7 @@ fn inspect_redirect(
             })
         }
         IoRedirect::OutputAndError(word, append) => {
-            inspect_word_constructs(word, options, depth, constructs, warnings)?;
+            inspect_word_constructs(word, true, options, depth, constructs, warnings)?;
             Ok(InspectedRedirect {
                 fd: None,
                 operation: if *append {
@@ -870,8 +894,11 @@ fn inspect_redirect(
     }
 }
 
+/// `braces` is false where Brush does not brace-expand the word: the value
+/// of a scalar assignment, and a here-string.
 fn inspect_word_constructs(
     word: &Word,
+    braces: bool,
     options: &ParserOptions,
     depth: usize,
     constructs: &mut Vec<InspectedConstruct>,
@@ -884,17 +911,28 @@ fn inspect_word_constructs(
             word.value
         ))
     })?;
-    inspect_word_pieces(&word.value, &pieces, false, depth, constructs, warnings)?;
-    ensure_brace_expansion_is_inert(&word.value, options)
+    inspect_word_pieces(
+        &word.value,
+        &pieces,
+        false,
+        braces,
+        depth,
+        constructs,
+        warnings,
+    )?;
+    if braces {
+        ensure_brace_expansion_is_inert(&word.value, options)?;
+    }
+    Ok(())
 }
 
-/// Brush brace-expands a word, joins the results with spaces and parses the
-/// joined text again as one word. A `$` or a quote copied into several
-/// results can then pair with its copy into syntax the source never held:
-/// `${{payload@P,y}}` becomes `${payload@P} $y`. The word is safe only when
-/// every piece is copied whole: text without a `$`, quoted text, or a plain
-/// variable read. A word the brace parser rejects is treated as holding a
-/// brace expression, and a word the word parser rejects is refused.
+/// Brush brace-expands a word and parses each result again as a word of its
+/// own, so a `$` copied into a result can complete syntax the source never
+/// held: `${{payload@P,y}}` yields `${payload@P}`. The word is safe only
+/// when every piece is copied whole: text without a `$`, quoted text, or a
+/// plain variable read. A word the brace parser rejects is treated as
+/// holding a brace expression, and a word the word parser rejects is
+/// refused.
 fn ensure_brace_expansion_is_inert(
     word: &str,
     options: &ParserOptions,
@@ -910,10 +948,7 @@ fn ensure_brace_expansion_is_inert(
                 .any(|piece| matches!(piece, BraceExpressionOrText::Expr(_)))
         })
     });
-    if !has_expression
-        || (!word.contains('`')
-            && word::parse(word, options).is_ok_and(|pieces| copies_whole(&pieces)))
-    {
+    if !has_expression || word::parse(word, options).is_ok_and(|pieces| copies_whole(&pieces)) {
         return Ok(());
     }
     Err(ShellInspectionError::new(format!(
@@ -948,6 +983,7 @@ fn inspect_word_pieces(
     raw_word: &str,
     pieces: &[WordPieceWithSource],
     quoted: bool,
+    braces: bool,
     depth: usize,
     constructs: &mut Vec<InspectedConstruct>,
     warnings: &mut Vec<String>,
@@ -963,7 +999,7 @@ fn inspect_word_pieces(
         match &piece_with_source.piece {
             WordPiece::DoubleQuotedSequence(nested)
             | WordPiece::GettextDoubleQuotedSequence(nested) => {
-                inspect_word_pieces(raw_word, nested, true, depth, constructs, warnings)?;
+                inspect_word_pieces(raw_word, nested, true, braces, depth, constructs, warnings)?;
             }
             WordPiece::CommandSubstitution(body) => {
                 let inspection = inspect_shell_at_depth(body, depth + 1)?;
@@ -1008,7 +1044,7 @@ fn inspect_word_pieces(
                         "command syntax nested inside parameter expansion cannot be represented safely",
                     ));
                 }
-                ensure_parameter_expansion_is_non_executing(expression, depth)?;
+                ensure_parameter_expansion_is_non_executing(expression, braces, depth)?;
             }
             WordPiece::Text(_)
             | WordPiece::SingleQuotedText(_)
@@ -1061,6 +1097,7 @@ fn is_state_free_arithmetic_expression(expression: &ArithmeticExpr) -> bool {
 
 fn ensure_parameter_expansion_is_non_executing(
     expression: &ParameterExpr,
+    braces: bool,
     depth: usize,
 ) -> Result<(), ShellInspectionError> {
     if let ParameterExpr::Transform {
@@ -1082,7 +1119,7 @@ fn ensure_parameter_expansion_is_non_executing(
     }
 
     for operand in parameter_operands(expression) {
-        ensure_parameter_operand_is_non_executing(operand, depth + 1)?;
+        ensure_parameter_operand_is_non_executing(operand, braces, depth + 1)?;
     }
 
     let Some((parameter, indirect)) = parameter_reference(expression) else {
@@ -1108,6 +1145,7 @@ fn ensure_parameter_expansion_is_non_executing(
 /// this reading finds every expansion a quote-aware reading would.
 fn ensure_parameter_operand_is_non_executing(
     operand: &str,
+    braces: bool,
     depth: usize,
 ) -> Result<(), ShellInspectionError> {
     if depth > MAX_INSPECTION_DEPTH {
@@ -1122,32 +1160,34 @@ fn ensure_parameter_operand_is_non_executing(
             "cannot inspect parameter operand `{operand}`: {error}"
         ))
     })?;
-    ensure_operand_pieces_are_non_executing(&pieces, depth)?;
-    // Brush brace-expands the operand as it stands when the expansion is
-    // unquoted. Inside double quotes it first strips the operand's own outer
-    // quotes or, failing those, adds its own.
+    ensure_operand_pieces_are_non_executing(&pieces, braces, depth)?;
+    if !braces {
+        return Ok(());
+    }
+    // Where Brush brace-expands the word, it brace-expands an operand too.
+    // The raw operand ends at its first unquoted `}`, so it never holds a
+    // whole brace expression, but inside double quotes Brush first strips
+    // the operand's own outer quotes or, failing those, adds its own.
     let quoted = operand
         .strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
         .map_or_else(|| format!("\"{operand}\""), str::to_owned);
-    // Defensive, so its mutant survives: a raw operand ends at its first
-    // top-level `}`, so today it never holds a whole brace expression.
-    ensure_brace_expansion_is_inert(operand, &options)?;
     ensure_brace_expansion_is_inert(&quoted, &options)
 }
 
 fn ensure_operand_pieces_are_non_executing(
     pieces: &[WordPieceWithSource],
+    braces: bool,
     depth: usize,
 ) -> Result<(), ShellInspectionError> {
     for piece in pieces {
         match &piece.piece {
             WordPiece::DoubleQuotedSequence(nested)
             | WordPiece::GettextDoubleQuotedSequence(nested) => {
-                ensure_operand_pieces_are_non_executing(nested, depth)?;
+                ensure_operand_pieces_are_non_executing(nested, braces, depth)?;
             }
             WordPiece::ParameterExpansion(expression) => {
-                ensure_parameter_expansion_is_non_executing(expression, depth)?;
+                ensure_parameter_expansion_is_non_executing(expression, braces, depth)?;
             }
             WordPiece::CommandSubstitution(_) | WordPiece::BackquotedCommandSubstitution(_) => {
                 return Err(ShellInspectionError::new(
@@ -2799,10 +2839,12 @@ mod tests {
         assert!(error.message().contains("nests too deeply"), "{error}");
     }
 
-    /// brush-parser 0.4.0 backtracks without memoizing, so parse time grows
-    /// exponentially with nesting. At f761402 each refused row took 3 to 15
-    /// seconds in a debug build; the guard refuses each before any parse.
-    /// The approved rows are the deepest idioms found in real scripts.
+    /// brush-parser backtracks without memoizing, so parse time grows
+    /// exponentially with nesting. Before this fix each refused row but the
+    /// last three took 3 to 13 seconds in a debug build; the guard refuses
+    /// each before any parse. The last three recurse instead, and 200, 200
+    /// and 4,000 levels overflow a 2 MiB stack. The approved rows are the
+    /// deepest idioms found in real scripts.
     #[test]
     fn deep_nesting_is_refused_before_parsing() {
         let subscripts = format!("{}0{}", "${a[".repeat(5), "]}".repeat(5));
@@ -2811,11 +2853,13 @@ mod tests {
             format!("echo ${{u:-'{}'}}", r#"${a-"}""#.repeat(18)),
             format!("cat <<EOF\n{}\nEOF\n", "${a-".repeat(20)),
             format!("cat <<EOF\nit's {}\nEOF\n", "${a-".repeat(20)),
-            format!("cat <<EOF\n{}\nEOF\n", "${a-$(".repeat(9)),
             format!("echo {subscripts}"),
             format!("a[{subscripts}]=1"),
             format!("echo $(( {}0 ))", "a[".repeat(5)),
             format!("{}}}", "{a,".repeat(13)),
+            format!("cat <<EOF\n{}\nEOF\n", "$(".repeat(11)),
+            format!("echo $(({}1{}))", "(".repeat(10), ")".repeat(10)),
+            format!("echo \"$( {}echo x{} )\"", "( ".repeat(10), " )".repeat(10)),
         ] {
             let error = inspect_shell(&source).expect_err("deep nesting must fail closed");
             assert!(
@@ -2838,25 +2882,18 @@ mod tests {
     }
 
     /// A quote the scan pairs differently from brush-parser must not hide
-    /// nesting from it. Before the scan counted these, each row took 0.7 to 5
-    /// seconds to parse in a debug build, doubling or tripling per level.
+    /// nesting from it. Without the scan each row takes 1.8 to 4.3 seconds to
+    /// parse in a debug build, doubling or tripling per level.
     #[test]
     fn quotes_hide_no_nesting_from_the_scan() {
         let braces = format!("{}}}", "{a,".repeat(13));
-        let groups = "( ".repeat(18);
         for source in [
             // A backslash in single quotes is literal.
             format!("echo '\\'$x{braces}"),
-            format!("cat <<EOF\n$(echo '\\' {groups}\nEOF\n"),
-            // An unpaired quote in a command substitution is text.
-            format!("cat <<EOF\n$(echo ' {groups}\nEOF\n"),
-            format!("cat <<EOF\n$(echo ` {groups}\nEOF\n"),
             // A `${` in single quotes opens no frame for brush-parser.
             format!("echo '${{'$x{braces}"),
-            format!("cat <<EOF\n$(echo '${{' {groups}\nEOF\n"),
             // brush-parser reads `${(` as text.
             format!("echo ${{({braces}"),
-            format!("cat <<EOF\n$(echo ${{( {groups}\nEOF\n"),
             // Read as text, `${(` leaves its `'` in the double quotes, so the
             // `"` after it ends them and each `}` is quoted text.
             format!("cat <<EOF\n{}\nEOF\n", r#"${x:-"${('"'}"}'"#.repeat(16)),
@@ -2870,23 +2907,25 @@ mod tests {
         // Each `'\'` ends its quote, so each `}` closes its `${`.
         let source = format!("echo {}", r"${a:-'\'}".repeat(11));
         inspect_shell(&source).unwrap_or_else(|error| panic!("`{source}`: {error}"));
+        // `$((` weighs nothing but is no quote, so the closers after it close.
+        let source = r#"echo "$((60 * 60))s: ${a[0]} ${a[1]}""#;
+        inspect_shell(source).unwrap_or_else(|error| panic!("`{source}`: {error}"));
     }
 
-    /// brush-parser 0.4.0 unwraps out-of-range numbers in brace sequences
-    /// and tilde prefixes. Each row panicked the caller at f761402.
+    /// brush-parser unwraps an out-of-range increment in a brace sequence.
+    /// Before this fix each row panicked the caller but the marked one.
     #[test]
     fn parser_panics_are_refused() {
         for source in [
-            "{1..99999999999999999999}",
-            "echo ~99999999999999999999999",
-            "echo ${a:-'${b:-~99999999999999999999999}'}",
-            // Admitted at f761402; the brace check now parses argv words.
-            "echo $x{1..99999999999999999999}",
+            "{1..2..99999999999999999999}",
+            "{a..c..99999999999999999999}",
+            // Approved before this fix; the brace check now parses argv words.
+            "echo $x{1..2..99999999999999999999}",
         ] {
             let error = inspect_shell(source).expect_err("a parser panic must fail closed");
             assert!(error.message().contains("panicked"), "`{source}`: {error}");
         }
-        let error = literal_shell_word("{1..99999999999999999999}")
+        let error = literal_shell_word("{1..2..99999999999999999999}")
             .expect_err("a parser panic must fail closed");
         assert!(error.message().contains("panicked"), "{error}");
         inspect_shell("echo still-usable").expect("the parser stays usable after a panic");

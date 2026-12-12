@@ -1,14 +1,14 @@
 //! Brace expansion that can reassemble shell syntax (#557).
 //!
-//! Brush brace-expands a word, joins the results with spaces and parses the
-//! joined text again as one word, so a `$`, quote or backquote copied into
-//! several results can pair into syntax that the source never held.
+//! Brush brace-expands a word and parses each result again as a word of its
+//! own, so a `$` copied into a result can complete syntax that the source
+//! never held.
 
 use super::*;
 
-/// The inspector approved each source at f761402. `tests/brush_real.rs`
-/// shows Brush running the payload of forms 1, 3, 5 and 6, the here-string
-/// and the for loop.
+/// Before this fix the inspector approved each source. `tests/brush_real.rs`
+/// shows Brush running the payload of forms 1, 3, 4 and 5, the for loop,
+/// the array element and the array index.
 #[test]
 fn brace_expansion_that_can_reassemble_syntax_is_refused() {
     for source in [
@@ -20,15 +20,16 @@ fn brace_expansion_that_can_reassemble_syntax_is_refused() {
         r#"echo "${unset:-"${(,x}touch M){}"}""#,
         // 4. The same through the quotes Brush adds around an operand.
         r#"echo "${unset:-x"${(,y}touch M){}"}""#,
-        // 5. An assignment value. 6. A redirect target.
-        r#"payload='$(touch M)'; x=${{payload@P,y}}; echo "$x""#,
+        // 5. A redirect target.
         "payload='$(touch M)'; echo hi > /dev/null${{payload@P,y}}",
         // A bare `$` beside the brace expression, in other word positions.
         "payload='$(touch M)'; echo {$,}{payload@P}",
-        "payload='$(touch M)'; read -r v <<< {$,}{payload@P}",
         "payload='$(touch M)'; for v in {$,}{payload@P}; do :; done",
+        "payload='$(touch M)'; a=(${{payload@P,y}})",
+        "payload='$(touch M)'; a[{$,}{payload@P}]=1",
+        "payload='$(touch M)'; echo x={$,}{payload@P}",
         r#"echo "${unset:-"{$,}(touch M; printf ran)"}""#,
-        // A `${a[` that fails to parse pairs with its copy (a fuzz finding).
+        // A `${a[` that fails to parse, completed by a member (a fuzz finding).
         "echo ${x%?{${a[,}{:(]?,]}%}@~",
     ] {
         let error = inspect_shell(source).expect_err("brace reassembly must fail closed");
@@ -39,27 +40,19 @@ fn brace_expansion_that_can_reassemble_syntax_is_refused() {
     }
 }
 
-/// Copies joined by a space can pair what each copy leaves open. One word
-/// for each kind of pairing the fuzz found.
+/// Brush does not brace-expand the value of a scalar assignment, a
+/// here-string or a here-document body, operands included, so these stay
+/// approved. `tests/brush_real.rs` runs the first and second in Brush.
 #[test]
-fn brace_copies_that_pair_across_the_join_are_refused() {
-    let options = ParserOptions::default();
-    for word in [
-        // A lone `'` in a `$(...)` body pairs with the next copy's.
-        "{a,b}$(printf ')",
-        // A lone backquote inside double quotes.
-        "{a,b}\"`\"",
-        // A `$` that opens nothing, inside double quotes.
-        "{\",}${x:-%{\"{@P,)}-",
-        // A `${a[` that fails to parse, inside an operand.
-        "{]}${x/,${a[}=^{,,}",
+fn words_that_brush_does_not_brace_expand_are_admitted() {
+    for source in [
+        r#"payload='$(touch M)'; x=${{payload@P,y}}; echo "$x""#,
+        "payload='$(touch M)'; read -r v <<< {$,}{payload@P}",
+        "out=${TMPDIR:-/tmp}/x.{log,err}",
+        r#"x="${unset:-"{$,}(touch M)"}""#,
+        "cat <<EOF\n${unset:-\"{$,}(touch M)\"}\nEOF\n",
     ] {
-        let error = ensure_brace_expansion_is_inert(word, &options)
-            .expect_err("copies that pair across the join must fail closed");
-        assert!(
-            error.message().contains("brace expansion"),
-            "{word:?}: {error}"
-        );
+        inspect_shell(source).unwrap_or_else(|error| panic!("`{source}`: {error}"));
     }
 }
 
@@ -82,16 +75,14 @@ fn brace_expansion_beside_plain_reads_is_admitted() {
     }
 }
 
-/// What the rule costs: realistic commands, approved at f761402, that are
-/// now refused. The first three come from a 32-command survey. The last is
-/// an assignment, which Brush brace-expands and bash does not.
+/// What the rule costs: the realistic commands, approved before this fix,
+/// that it refuses among 48 surveyed.
 #[test]
 fn brace_expansion_beside_a_runtime_value_is_refused() {
     for source in [
         r#"mv "${file%.*}".{txt,md}"#,
         r#"echo "${XDG_CONFIG_HOME:-$HOME/.config}"/app/{a,b}"#,
         r#"cp -r "$(git rev-parse --show-toplevel)"/{a,b} /tmp/x"#,
-        "out=${TMPDIR:-/tmp}/x.{log,err}",
     ] {
         let error = inspect_shell(source).expect_err("a runtime value beside braces");
         assert!(
@@ -103,8 +94,8 @@ fn brace_expansion_beside_a_runtime_value_is_refused() {
 
 /// One million random words through the whole inspector. For each word it
 /// admits as a single argument, expand the braces as Brush does
-/// (brush-ocap-core 0.5.1 `braceexpansion.rs`) and parse the joined text
-/// again; a construct the source did not hold is a bypass. Run with
+/// (brush-ocap-core 0.6.0-rc.1 `expansion.rs`) and parse each non-empty
+/// result again; a construct the source did not hold is a bypass. Run with
 /// `cargo test -p agent-bridle-tool-shell --all-features --lib
 /// brace_reassembly_fuzz -- --ignored --nocapture`.
 #[test]
@@ -156,33 +147,38 @@ fn brace_reassembly_fuzz() {
             continue;
         }
         one_word += 1;
-        let Some(joined) = brush_brace_expansion(&word) else {
+        let Some(results) = brush_brace_expansion(&word) else {
             continue;
         };
         admitted += 1;
         process_tokens += u64::from(word.contains("<(") || word.contains(">("));
-        let (Some(before), Some(after)) = (construct_sources(&word), construct_sources(&joined))
-        else {
+        let Some(before) = construct_sources(&word) else {
             continue;
         };
-        checked += 1;
-        let novel: Vec<_> = after.iter().filter(|text| !before.contains(text)).collect();
-        if !novel.is_empty() {
-            bypasses.push(format!("{word:?} -> {joined:?}: {novel:?}"));
+        // A result that does not parse fails its expansion and runs nothing.
+        for (result, after) in results
+            .iter()
+            .filter_map(|result| Some((result, construct_sources(result)?)))
+        {
+            checked += 1;
+            let novel: Vec<_> = after.iter().filter(|text| !before.contains(text)).collect();
+            if !novel.is_empty() {
+                bypasses.push(format!("{word:?} -> {result:?}: {novel:?}"));
+            }
         }
     }
     eprintln!(
         "brace fuzz: seed {SEED:#x}, {ITERATIONS} words, {one_word} admitted as one word, \
          {admitted} with a brace expression ({process_tokens} holding `<(` or `>(`), \
-         {checked} reparsed, {} bypasses",
+         {checked} results reparsed, {} bypasses",
         bypasses.len()
     );
     assert!(bypasses.is_empty(), "{}", bypasses.join("\n"));
 }
 
-/// The text Brush parses after brace-expanding `word`, or `None` when the
+/// The words Brush parses after brace-expanding `word`, or `None` when the
 /// word has no brace expression or expands past the fuzz's size bounds.
-fn brush_brace_expansion(word: &str) -> Option<String> {
+fn brush_brace_expansion(word: &str) -> Option<Vec<String>> {
     let parsed =
         std::panic::catch_unwind(|| word::parse_brace_expansions(word, &ParserOptions::default()));
     let pieces = parsed.ok()?.ok()??;
@@ -192,20 +188,10 @@ fn brush_brace_expansion(word: &str) -> Option<String> {
     {
         return None;
     }
-    let results = expand_braces(&pieces)?;
-    Some(
-        results
-            .into_iter()
-            .map(|result| {
-                if result.is_empty() {
-                    "\"\"".to_string()
-                } else {
-                    result
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    // Brush drops an empty result.
+    let mut results = expand_braces(&pieces)?;
+    results.retain(|result| !result.is_empty());
+    Some(results)
 }
 
 /// The cartesian product Brush forms, bounded to 256 results and sequences
@@ -224,6 +210,7 @@ fn expand_braces(pieces: &[word::BraceExpressionOrText]) -> Option<Vec<String>> 
                             start,
                             end,
                             increment,
+                            zero_padded_width,
                         } => {
                             let step = increment.unsigned_abs().max(1);
                             if start.abs_diff(*end) / step > 16 {
@@ -235,7 +222,10 @@ fn expand_braces(pieces: &[word::BraceExpressionOrText]) -> Option<Vec<String>> 
                             while let Some(current) =
                                 value.filter(|v| if up { v <= end } else { v >= end })
                             {
-                                options.push(current.to_string());
+                                options.push(match zero_padded_width {
+                                    Some(width) => format!("{current:0width$}"),
+                                    None => current.to_string(),
+                                });
                                 value = if up {
                                     current.checked_add(step)
                                 } else {

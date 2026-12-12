@@ -94,10 +94,13 @@ fn malformed_syntax_can_return_the_normal_parse_error() {
 }
 
 /// The parent lowers agent source before any worker runs, so a brush-parser
-/// panic must be an error here, not a crash. Both panicked at f761402.
+/// panic must be an error here, not a crash. Both panicked before this fix.
 #[test]
 fn a_source_that_panics_the_parser_is_an_error() {
-    for argument in ["{1..99999999999999999999}", "~99999999999999999999999"] {
+    for argument in [
+        "{1..2..99999999999999999999}",
+        "{a..c..99999999999999999999}",
+    ] {
         let error = lower_named_host_root_command(&format!("'{ROOT}' {argument}"))
             .expect_err("a parser panic must fail closed");
         assert!(error.message().contains("panicked"), "{argument}: {error}");
@@ -105,8 +108,8 @@ fn a_source_that_panics_the_parser_is_an_error() {
 }
 
 /// brush-parser's parse time grows exponentially with nesting, and the
-/// parent parses before any worker. At f761402, one level shallower than
-/// these, the first took 0.4 s and the second 1.2 s in a debug build.
+/// parent parses before any worker. Before this fix, one level shallower
+/// than these, the first took 0.35 s and the second 1.0 s in a debug build.
 #[test]
 fn deep_nesting_is_refused_or_left_to_the_worker() {
     let index = format!("{}0{}", "${a[".repeat(5), "]}".repeat(5));
