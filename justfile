@@ -264,20 +264,24 @@ publish-check:
     # to the new version, and the internal dependency (agent-bridle-fdguard) does
     # not exist on crates.io at that version yet, because it is published by the
     # release job — first, in topological order — only after the tag. Failing here
-    # does not detect an unpublishable crate; it blocks every version bump, and the
-    # only ways out are to skip the gate or to publish one crate early from a
-    # branch. The latter is what left `agent-bridle-fdguard 0.8.0-rc.2` on
-    # crates.io as an orphan with no matching tag or release.
+    # would block every version bump, and the only ways out would be to skip the
+    # gate or to publish one crate early from a branch. The latter is what left
+    # `agent-bridle-fdguard 0.8.0-rc.2` on crates.io as an orphan with no matching
+    # tag or release.
     #
-    # PIPELINE PARITY: `.github/workflows/release.yml`'s publish loop already
-    # recognizes this exact error class and waits for the index instead of
-    # failing. The same string match is used here so the local gate and the
-    # pipeline agree about what it means.
+    # Passing here unchecked would hide an unpublishable crate until the release,
+    # so package both crates together instead: cargo resolves core's fdguard
+    # requirement to the fdguard package it just built, and compiles each packaged
+    # crate from its own tarball.
+    #
+    # PIPELINE PARITY: `.github/workflows/release.yml` and the publishability gate
+    # in `.github/workflows/ci.yml` recognize this exact error class and run the
+    # same `cargo package`, so the local gate and the pipelines agree about what
+    # it means.
     if grep -qiE 'no matching package named|failed to select a version for the requirement' "${err}"; then
-        echo "publish-check: an INTERNAL dependency is not on crates.io at the workspace version yet." >&2
-        echo "publish-check: expected during a lockstep bump — release.yml publishes in topological order." >&2
-        echo "publish-check: manifest publishability itself is unaffected; treating as pass." >&2
-        exit 0
+        echo "publish-check: an INTERNAL dependency is not on crates.io at the workspace version yet (a lockstep bump)." >&2
+        echo "publish-check: packaging agent-bridle-fdguard and agent-bridle-core together instead." >&2
+        exec cargo package --allow-dirty --locked -p agent-bridle-fdguard -p agent-bridle-core
     fi
     exit 1
 
