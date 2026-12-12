@@ -486,7 +486,15 @@ fn inspect_simple_command(
 
     if let Some(prefix) = &simple.prefix {
         for item in &prefix.0 {
-            inspect_non_argv_item(item, options, depth, constructs, warnings, &mut redirects)?;
+            inspect_non_argv_item(
+                item,
+                containing_source,
+                options,
+                depth,
+                constructs,
+                warnings,
+                &mut redirects,
+            )?;
         }
     }
 
@@ -525,7 +533,12 @@ fn inspect_simple_command(
                 }
                 CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
                     redirects.push(inspect_redirect(
-                        redirect, options, depth, constructs, warnings,
+                        redirect,
+                        containing_source,
+                        options,
+                        depth,
+                        constructs,
+                        warnings,
                     )?);
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => {
@@ -560,6 +573,7 @@ fn inspect_simple_command(
 
 fn inspect_non_argv_item(
     item: &CommandPrefixOrSuffixItem,
+    source: &str,
     options: &ParserOptions,
     depth: usize,
     constructs: &mut Vec<InspectedConstruct>,
@@ -573,7 +587,7 @@ fn inspect_non_argv_item(
         }
         CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
             redirects.push(inspect_redirect(
-                redirect, options, depth, constructs, warnings,
+                redirect, source, options, depth, constructs, warnings,
             )?);
             Ok(())
         }
@@ -585,6 +599,7 @@ fn inspect_non_argv_item(
 
 fn inspect_redirect(
     redirect: &IoRedirect,
+    source: &str,
     options: &ParserOptions,
     depth: usize,
     constructs: &mut Vec<InspectedConstruct>,
@@ -620,17 +635,17 @@ fn inspect_redirect(
             })
         }
         IoRedirect::HereDocument(fd, document) => {
-            // Brush ends a quoted body at its delimiter with every quote
-            // character removed; POSIX shells remove quotes by context. Where
-            // the two differ, a line inside Brush's body ends a POSIX shell's
-            // body early and runs as a command. Refuse rather than project one.
-            let delimiter = &document.here_end.value;
-            if !document.requires_expansion
-                && posix_here_document_delimiter(delimiter).as_deref()
-                    != Some(brush_parser::unquote_str(delimiter).as_str())
-            {
+            // Where Brush and a POSIX shell end a body at different lines, a
+            // line inside Brush's body runs as a command in the POSIX shell.
+            // They part on quotes inside the delimiter, on `$` constructs
+            // (which can also split the tag from the rest of its word) and
+            // on leading whitespace, so accept only a plain word.
+            if !is_plain_here_document_tag(&document.here_end, source) {
                 return Err(ShellInspectionError::new(format!(
-                    "here-document delimiter `{delimiter}` is read differently by Brush and POSIX shells"
+                    "here-document delimiter `{}` is not a plain word; only a plain word, bare, \
+                     quoted whole or after one backslash, ends the body at the same line in \
+                     Brush and POSIX shells",
+                    document.here_end.value
                 )));
             }
             let operation = if document.requires_expansion {
@@ -949,41 +964,40 @@ fn parameter_reference(expression: &ParameterExpr) -> Option<(&Parameter, bool)>
     }
 }
 
-/// The delimiter a POSIX shell matches, after quote removal by context.
-/// `None` where shells disagree among themselves (`$'…'`, `$"…"`), and for
-/// backquotes, newlines and unclosed quotes.
-fn posix_here_document_delimiter(raw: &str) -> Option<String> {
-    if raw.contains(['`', '\n']) || raw.contains("$'") || raw.contains("$\"") {
-        return None;
-    }
-    let mut delimiter = String::new();
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => delimiter.push(chars.next()?),
-            '\'' => loop {
-                match chars.next()? {
-                    '\'' => break,
-                    c => delimiter.push(c),
-                }
-            },
-            '"' => loop {
-                match chars.next()? {
-                    '"' => break,
-                    '\\' => {
-                        let escaped = chars.next()?;
-                        if !matches!(escaped, '$' | '`' | '"' | '\\') {
-                            delimiter.push('\\');
-                        }
-                        delimiter.push(escaped);
-                    }
-                    c => delimiter.push(c),
-                }
-            },
-            c => delimiter.push(c),
-        }
-    }
-    Some(delimiter)
+/// Whether a here-document tag, as written in `source`, is a plain word that
+/// Brush and POSIX shells read alike: letters, digits, `_`, `.` and `-`; bare,
+/// wholly in single or double quotes, or after one backslash. It must follow `<<` or `<<-` (blanks allowed) and end its
+/// word, so a tag Brush split from the rest of its word fails.
+fn is_plain_here_document_tag(tag: &Word, source: &str) -> bool {
+    let Some(span) = &tag.loc else {
+        return false;
+    };
+    let byte = |index| char_index_to_byte(source, index);
+    let (Some(start), Some(end)) = (byte(span.start.index), byte(span.end.index)) else {
+        return false;
+    };
+    let (Some(before), Some(written), Some(after)) = (
+        source.get(..start),
+        source.get(start..end),
+        source.get(end..),
+    ) else {
+        return false;
+    };
+    let operator = before.trim_end_matches([' ', '\t']);
+    let quoted = |quote| written.strip_prefix(quote)?.strip_suffix(quote);
+    let word = (written.strip_prefix('\\'))
+        .or_else(|| quoted('\''))
+        .or_else(|| quoted('"'))
+        .unwrap_or(written);
+    written == tag.value
+        && (operator.ends_with("<<") || operator.ends_with("<<-"))
+        && after
+            .chars()
+            .next()
+            .is_none_or(|c| " \t\n;&|<>()".contains(c))
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 fn contains_nested_command_syntax(source: &str) -> bool {
@@ -1846,14 +1860,6 @@ mod tests {
                 "cat <<\\EOF\n$TOKEN\nEOF\n",
                 RedirectOperation::LiteralHereDocument,
             ),
-            (
-                "cat <<E\"O\"F\n$TOKEN\nEOF\n",
-                RedirectOperation::LiteralHereDocument,
-            ),
-            (
-                "cat <<E'O'F\n$TOKEN\nEOF\n",
-                RedirectOperation::LiteralHereDocument,
-            ),
             ("cat <<EOF\n$TOKEN\nEOF\n", RedirectOperation::HereDocument),
             (
                 "cat <<-EOF\n\t$TOKEN\n\tEOF\n",
@@ -1867,34 +1873,84 @@ mod tests {
         }
     }
 
-    /// Brush ends a quoted body at its delimiter with every quote character
-    /// removed; POSIX shells remove quotes by context. Where the two differ,
-    /// bash and dash end `<<"a'b"` at `a'b` and run the next line, which the
-    /// Brush reading keeps inside the body. Each source below inspected as a
-    /// lone `cat` before this check.
+    /// Without this check each source inspects as a lone `cat`, while bash
+    /// ends the body at an earlier line and runs `printf hidden`. dash does
+    /// too, except where a comment says otherwise.
     #[test]
-    fn heredoc_delimiters_read_differently_by_posix_shells_fail_closed() {
+    fn heredoc_delimiters_that_are_not_plain_words_fail_closed() {
         for source in [
+            // Brush removes every quote character; POSIX shells remove
+            // quotes by context, so they end these at `a'b` and so on.
             "cat <<\"a'b\"\na'b\nprintf hidden\nab\n",
             "cat <<\"a\\b\"\na\\b\nprintf hidden\nab\n",
             "cat <<'a\\b'\na\\b\nprintf hidden\nab\n",
             "cat <<'a\"b'\na\"b\nprintf hidden\nab\n",
             "cat <<-\"a'b\"\n\ta'b\n\tprintf hidden\n\tab\n",
-            // bash reads `$'EOF'` as `EOF`; dash and Brush as `$EOF`.
+            // bash reads `$'EOF'` and `$"EOF"` as `EOF`; dash and Brush as
+            // `$EOF`, so here only bash runs the line.
             "cat <<$'EOF'\nEOF\nprintf hidden\n$EOF\n",
+            "cat <<$\"EOF\"\nEOF\nprintf hidden\n$EOF\n",
+            // Brush takes the first word inside `${`, `$(` or `$((` as the
+            // tag and the rest as an argument.
+            "cat <<\"${EOF}\"\n${EOF}\nprintf hidden\nEOF\n",
+            "cat <<'EOF'${x}\nEOF${x}\nprintf hidden\nx\n",
+            "cat <<\"$((1))\"\n$((1))\nprintf hidden\n1\n",
+            "cat <<${EOF}\n${EOF}\nprintf hidden\nEOF\n",
+            "cat <<\"$(EOF)\"\n$(EOF)\nprintf hidden\nEOF\n",
+            // bash expands this body; dash and Brush keep it literal.
+            "cat <<${x:-\"y\"}\n$(printf hidden)\nx:-y\n",
+            // Brush drops a leading CR or form feed from the end tag only.
+            "cat <<\r'EOF'\n\rEOF\nprintf hidden\nEOF\n",
+            "cat <<\x0c'EOF'\n\x0cEOF\nprintf hidden\nEOF\n",
+            "cat <<-\r'EOF'\n\rEOF\nprintf hidden\nEOF\n",
+            "cat <<\rEOF\n\rEOF\nprintf hidden\nEOF\n",
         ] {
             let error = inspect_shell(source).expect_err(source);
             assert!(
-                error
-                    .to_string()
-                    .contains("is read differently by Brush and POSIX shells"),
+                error.to_string().contains("is not a plain word"),
                 "{source:?}: {error}"
             );
         }
-        for source in ["cat <<\"E\\\"O\"F\nE\"OF\n", "cat <<\"$EOF\"\n$EOF\n"] {
+        for source in [
+            "cat <<EOF\nbody\nEOF\n",
+            "cat << 'EOF'\nbody\nEOF\n",
+            "cat <<\t\"EOF\"\nbody\nEOF\n",
+            "cat <<\\EOF\nbody\nEOF\n",
+            "cat <<-END_2.x-y\n\tbody\n\tEND_2.x-y\n",
+            "cat 3<<EOF\nbody\nEOF\n",
+            "cat <<EOF;\nbody\nEOF\n",
+        ] {
             let inspected = inspect_shell(source).expect(source);
             assert_eq!(inspected.commands.len(), 1, "{source:?}");
         }
+    }
+
+    /// No source is known that reaches these two refusals past the operator
+    /// and character checks, so the predicate is pinned directly: the text a
+    /// POSIX shell reads at the tag's span must be Brush's tag, and it must
+    /// end its word.
+    #[test]
+    fn plain_tag_is_brushs_tag_and_ends_its_word() {
+        let tag = |value: &str, start: usize, end: usize| {
+            let at = |index| {
+                std::sync::Arc::new(brush_parser::SourcePosition {
+                    index,
+                    line: 1,
+                    column: index + 1,
+                })
+            };
+            Word {
+                value: value.to_string(),
+                loc: Some(brush_parser::SourceSpan {
+                    start: at(start),
+                    end: at(end),
+                }),
+            }
+        };
+        let source = "cat <<EOF\nbody\nEOF\n";
+        assert!(is_plain_here_document_tag(&tag("EOF", 6, 9), source));
+        assert!(!is_plain_here_document_tag(&tag("EOX", 6, 9), source));
+        assert!(!is_plain_here_document_tag(&tag("EO", 6, 8), source));
     }
 
     #[test]

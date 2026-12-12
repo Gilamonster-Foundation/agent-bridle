@@ -552,16 +552,6 @@ async fn heredoc_projection_matches_real_brush() {
             "$(printf ran)\n",
         ),
         (
-            "/bin/cat <<E\"O\"F\n$(printf ran)\nEOF\n",
-            RedirectOperation::LiteralHereDocument,
-            "$(printf ran)\n",
-        ),
-        (
-            "/bin/cat <<E'O'F\n$(printf ran)\nEOF\n",
-            RedirectOperation::LiteralHereDocument,
-            "$(printf ran)\n",
-        ),
-        (
             "/bin/cat <<EOF\n$(printf ran)\nEOF\n",
             RedirectOperation::HereDocument,
             "ran\n",
@@ -591,25 +581,37 @@ async fn heredoc_projection_matches_real_brush() {
     }
 }
 
-/// Grounds the delimiter refusal on both readings. For `<<"a'b"`, Brush ends
-/// the body at `ab` and prints the next line as text; `/bin/sh` ends it at
-/// `a'b` and runs that line.
+/// Grounds the delimiter refusals on both readings: `/bin/sh` ends each body
+/// early and runs `printf hidden`, while Brush keeps that line in the body or
+/// never runs it.
 #[cfg(unix)]
 async fn delimiter_quotes_split_brush_and_posix_shells() {
-    let source = "/bin/cat <<\"a'b\"\na'b\nprintf hidden\nab\n";
-    agent_bridle_tool_shell::inspect_shell(source)
-        .expect_err("a delimiter POSIX shells read differently must fail closed");
-    let posix = std::process::Command::new("/bin/sh")
-        .args(["-c", source])
-        .output()
-        .expect("run /bin/sh");
-    assert_eq!(String::from_utf8_lossy(&posix.stdout), "hidden");
-    let out = tool()
-        .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
-        .await
-        .expect("invoke the quoted delimiter");
-    assert_eq!(out["exit_code"], 0, "{out}");
-    assert_eq!(out["stdout"], "a'b\nprintf hidden\n", "{out}");
+    for source in [
+        "/bin/cat <<\"a'b\"\na'b\nprintf hidden\nab\n",
+        "/bin/cat <<\"${EOF}\"\n${EOF}\nprintf hidden\nEOF\n",
+        "/bin/cat <<\r'EOF'\n\rEOF\nprintf hidden\nEOF\n",
+    ] {
+        let error = agent_bridle_tool_shell::inspect_shell(source).expect_err(source);
+        assert!(error.to_string().contains("is not a plain word"), "{error}");
+        let posix = std::process::Command::new("/bin/sh")
+            .args(["-c", source])
+            .output()
+            .expect("run /bin/sh");
+        assert_eq!(
+            String::from_utf8_lossy(&posix.stdout),
+            "hidden",
+            "{source:?}"
+        );
+        let out = tool()
+            .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
+            .await
+            .expect("invoke the delimiter");
+        let stdout = out["stdout"].as_str().unwrap_or_default();
+        assert!(
+            !stdout.lines().any(|line| line == "hidden"),
+            "{source:?}: {out}"
+        );
+    }
 }
 
 /// The private worker protocol belongs to `brush`, not `carried-coreutils`.
