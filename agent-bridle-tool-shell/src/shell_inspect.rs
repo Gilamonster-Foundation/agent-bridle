@@ -330,13 +330,27 @@ enum Reading {
 }
 
 /// Refuse `text` before brush-parser parses it if its nesting could make the
-/// parse exponential (see [`MAX_NESTING_WEIGHT`]). A quote stops a closer
-/// from closing a frame opened outside it, but it never hides an opener, so
-/// a reading that pairs quotes differently can only raise the count.
+/// parse exponential (see [`MAX_NESTING_WEIGHT`]). Where the scan pairs a
+/// quote differently from brush-parser, the count can only rise, because the
+/// scan relies on four things:
+/// - quotes hide no opener: `${`, `$(`, `$((` and `$[` always count, and `[`,
+///   `(` or `{` counts wherever the reading or any open frame is a context
+///   where brush-parser nests it;
+/// - a closer closes only the innermost frame, so an open quote stops every
+///   closer from closing a frame opened outside it;
+/// - a backslash skips the next byte except in single quotes, and where
+///   brush-parser reads that byte as text instead, it opens nothing;
+/// - brush-parser reads a construct it cannot parse again as text. Outside
+///   double quotes its quotes then pair as before, but inside them a quote
+///   can end the double quotes early, so a closer the scan pairs can be
+///   quoted text: once a quote opens inside a construct inside double
+///   quotes, nothing closes.
 fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellInspectionError> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Frame {
-        /// Single quotes, ANSI-C quotes or backquotes.
+        /// Single quotes, where a backslash is literal.
+        Single,
+        /// ANSI-C quotes or backquotes.
         Quote,
         /// Double quotes, and the top level of a here-document body.
         Double,
@@ -349,35 +363,36 @@ fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellIn
         /// `{…}`, and the top level of a word.
         Brace,
     }
-    use Frame::{Arithmetic, Brace, Command, Double, Parameter, Quote};
+    use Frame::{Arithmetic, Brace, Command, Double, Parameter, Quote, Single};
 
+    let base = match reading {
+        Reading::Word => Brace,
+        Reading::HereDocument => Double,
+        Reading::Arithmetic => Arithmetic,
+    };
     let bytes = text.as_bytes();
     // Each open frame, with the byte that closes it and its weight.
     let mut open: Vec<(Frame, u8, usize)> = Vec::new();
-    let (mut weight, mut index) = (0, 0);
+    let (mut weight, mut index, mut closing) = (0, 0, true);
     while let Some(&byte) = bytes.get(index) {
         let next = bytes.get(index + 1).copied();
+        let context = open.last().map_or(base, |&(frame, ..)| frame);
         index += 1;
-        if byte == b'\\' {
+        if byte == b'\\' && context != Single {
             index += 1;
             continue;
         }
         if let Some(&(_, close, frame_weight)) = open.last() {
-            if byte == close {
+            if closing && byte == close {
                 open.pop();
                 weight -= frame_weight;
                 continue;
             }
         }
-        let context = open.last().map_or(
-            match reading {
-                Reading::Word => Brace,
-                Reading::HereDocument => Double,
-                Reading::Arithmetic => Arithmetic,
-            },
-            |&(frame, ..)| frame,
-        );
-        let quotes = matches!(context, Parameter | Command | Arithmetic | Brace);
+        let within = |frames: &[Frame]| {
+            frames.contains(&base) || open.iter().any(|(frame, ..)| frames.contains(frame))
+        };
+        let code = matches!(context, Parameter | Command | Arithmetic | Brace);
         // (frame, closing byte, weight, opener length)
         let opened = match (byte, next) {
             (b'$', Some(b'{')) => Some((Parameter, b'}', 2, 2)),
@@ -386,19 +401,22 @@ fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellIn
             }
             (b'$', Some(b'(')) => Some((Command, b')', 3, 2)),
             (b'$', Some(b'[')) => Some((Arithmetic, b']', 2, 2)),
-            (b'$', Some(b'\'')) if quotes => Some((Quote, b'\'', 0, 2)),
-            (b'$', Some(b'"')) if quotes => Some((Double, b'"', 0, 2)),
-            (b'\'', _) if quotes => Some((Quote, b'\'', 0, 1)),
-            (b'"', _) if quotes => Some((Double, b'"', 0, 1)),
-            (b'`', _) if context != Quote => Some((Quote, b'`', 0, 1)),
-            (b'[', _) if matches!(context, Parameter | Arithmetic) => {
-                Some((Arithmetic, b']', 8, 1))
-            }
-            (b'(', _) if matches!(context, Command | Arithmetic) => Some((context, b')', 2, 1)),
-            (b'{', _) if context == Brace => Some((Brace, b'}', 3, 1)),
+            (b'$', Some(b'\'')) if code => Some((Quote, b'\'', 0, 2)),
+            (b'$', Some(b'"')) if code => Some((Double, b'"', 0, 2)),
+            (b'\'', _) if code => Some((Single, b'\'', 0, 1)),
+            (b'"', _) if code => Some((Double, b'"', 0, 1)),
+            (b'`', _) if !matches!(context, Single | Quote) => Some((Quote, b'`', 0, 1)),
+            (b'[', _) if within(&[Parameter, Arithmetic]) => Some((Arithmetic, b']', 8, 1)),
+            (b'(', _) if within(&[Arithmetic]) => Some((Arithmetic, b')', 2, 1)),
+            (b'(', _) if within(&[Command]) => Some((Command, b')', 2, 1)),
+            (b'{', _) if within(&[Brace]) => Some((Brace, b'}', 3, 1)),
             _ => None,
         };
         if let Some((frame, close, frame_weight, length)) = opened {
+            // A quote, not a backquote, opening inside double quotes.
+            if frame_weight == 0 && close != b'`' && open.iter().any(|&(f, ..)| f == Double) {
+                closing = false;
+            }
             index += length - 1;
             open.push((frame, close, frame_weight));
             weight += frame_weight;
@@ -1080,6 +1098,8 @@ fn ensure_parameter_operand_is_non_executing(
         .strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
         .map_or_else(|| format!("\"{operand}\""), str::to_owned);
+    // Defensive, so its mutant survives: a raw operand ends at its first
+    // top-level `}`, so today it never holds a whole brace expression.
     ensure_brace_expansion_is_inert(operand, &options)?;
     ensure_brace_expansion_is_inert(&quoted, &options)
 }
@@ -2545,6 +2565,41 @@ mod tests {
         ] {
             inspect_shell(source).unwrap_or_else(|error| panic!("`{source}`: {error}"));
         }
+    }
+
+    /// A quote the scan pairs differently from brush-parser must not hide
+    /// nesting from it. Before the scan counted these, each row took 0.7 to 5
+    /// seconds to parse in a debug build, doubling or tripling per level.
+    #[test]
+    fn quotes_hide_no_nesting_from_the_scan() {
+        let braces = format!("{}}}", "{a,".repeat(13));
+        let groups = "( ".repeat(18);
+        for source in [
+            // A backslash in single quotes is literal.
+            format!("echo '\\'$x{braces}"),
+            format!("cat <<EOF\n$(echo '\\' {groups}\nEOF\n"),
+            // An unpaired quote in a command substitution is text.
+            format!("cat <<EOF\n$(echo ' {groups}\nEOF\n"),
+            format!("cat <<EOF\n$(echo ` {groups}\nEOF\n"),
+            // A `${` in single quotes opens no frame for brush-parser.
+            format!("echo '${{'$x{braces}"),
+            format!("cat <<EOF\n$(echo '${{' {groups}\nEOF\n"),
+            // brush-parser reads `${(` as text.
+            format!("echo ${{({braces}"),
+            format!("cat <<EOF\n$(echo ${{( {groups}\nEOF\n"),
+            // Read as text, `${(` leaves its `'` in the double quotes, so the
+            // `"` after it ends them and each `}` is quoted text.
+            format!("cat <<EOF\n{}\nEOF\n", r#"${x:-"${('"'}"}'"#.repeat(16)),
+        ] {
+            let error = inspect_shell(&source).expect_err("hidden nesting must fail closed");
+            assert!(
+                error.message().contains("nests too deeply"),
+                "`{source}`: {error}"
+            );
+        }
+        // Each `'\'` ends its quote, so each `}` closes its `${`.
+        let source = format!("echo {}", r"${a:-'\'}".repeat(11));
+        inspect_shell(&source).unwrap_or_else(|error| panic!("`{source}`: {error}"));
     }
 
     /// brush-parser 0.4.0 unwraps out-of-range numbers in brace sequences
