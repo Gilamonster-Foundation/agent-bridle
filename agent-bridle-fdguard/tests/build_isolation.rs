@@ -42,8 +42,8 @@ const SCRATCH: u64 = (ll::LANDLOCK_ACCESS_FS_READ_FILE
     | ll::LANDLOCK_ACCESS_FS_REMOVE_DIR) as u64;
 
 /// Not a test: the confined child. One `PROBE` line of errnos (0 for
-/// success), device ids, its effective uid, account line counts and the
-/// entries of /dev/pts.
+/// success), device ids, its effective uid, account line counts, the entries
+/// of /dev/pts and whether it could allocate a PTY.
 #[test]
 #[ignore = "child-process entrypoint run by the legs below"]
 fn child() {
@@ -84,8 +84,29 @@ fn child() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     pts.sort();
+    // Allocate a PTY as a terminal library does: open the controller through
+    // /dev/ptmx, unlock it, then open its terminal by name. Both stay open
+    // until exit.
+    // SAFETY: each call gets the live descriptor just opened, and `open` the
+    // NUL-terminated name `ptsname` just returned.
+    let pty = errno(unsafe {
+        let controller = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        let name = if controller < 0
+            || libc::grantpt(controller) != 0
+            || libc::unlockpt(controller) != 0
+        {
+            std::ptr::null()
+        } else {
+            libc::ptsname(controller)
+        };
+        if name.is_null() || libc::open(name, libc::O_RDWR | libc::O_NOCTTY) < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    });
     println!(
-        "\nPROBE inet={} connect={} packet={packet} tmp={} var_tmp={} shm={} tmp_dev={} shm_dev={} pts_dev={} euid={euid} passwd={} group={} pts={}",
+        "\nPROBE inet={} connect={} packet={packet} tmp={} var_tmp={} shm={} tmp_dev={} shm_dev={} pts_dev={} euid={euid} passwd={} group={} pts={} pty={pty}",
         errno(UdpSocket::bind(("127.0.0.1", 0))),
         errno(TcpStream::connect((
             "127.0.0.1",
@@ -243,7 +264,8 @@ fn check(fields: &BTreeMap<String, String>, expected: &[(&str, &str)]) {
 }
 
 /// A root under /tmp selects the fallback before fork. The child reaches no
-/// IP socket, not even the parent's loopback listener, and no writable scratch.
+/// IP socket, not even the parent's loopback listener, no writable scratch and
+/// no PTY.
 #[test]
 fn a_covered_root_runs_the_child_under_deny_all() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -259,7 +281,7 @@ fn a_covered_root_runs_the_child_under_deny_all() {
     let (stderr, fields) = probe(&mut command).unwrap();
     assert!(stderr.starts_with(FALLBACK), "{stderr}");
     let eacces = libc::EACCES.to_string();
-    let expected = ["inet", "connect", "tmp", "var_tmp"].map(|key| (key, eacces.as_str()));
+    let expected = ["inet", "connect", "tmp", "var_tmp", "pty"].map(|key| (key, eacces.as_str()));
     check(&fields, &expected);
 }
 
@@ -300,14 +322,15 @@ fn refused_in_both_modes(stdio: impl FnOnce(&mut Command) -> &mut Command) {
     }
 }
 
-/// A network socket on stdin or on stdout refuses exec in private mode and in
-/// the fallback.
+/// A network socket on stdin, stdout or stderr refuses exec in private mode
+/// and in the fallback.
 #[test]
-fn a_network_socket_on_stdin_or_stdout_refuses_exec_in_both_modes() {
+fn a_network_socket_on_any_stdio_refuses_exec_in_both_modes() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let socket = || OwnedFd::from(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
     refused_in_both_modes(|command| command.stdin(socket()));
     refused_in_both_modes(|command| command.stdout(socket()));
+    refused_in_both_modes(|command| command.stderr(socket()));
 }
 
 /// A terminal on stdin refuses exec in private mode and in the fallback.
@@ -365,7 +388,8 @@ fn a_fallback_fence_that_cannot_be_installed_refuses_exec() {
 /// Private mode: its own network namespace with loopback only, so the parent's
 /// listener is unreachable, under its own seccomp program; a private writable
 /// /tmp and /dev/shm while /var/tmp stays fenced; a fresh devpts holding only
-/// `ptmx`; the caller's own uid; and one-line account files.
+/// `ptmx`, in which it allocates a PTY; the caller's own uid; and one-line
+/// account files.
 #[test]
 fn private_mode_isolates_loopback_scratch_accounts_and_ptys() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -427,6 +451,8 @@ fn private_mode_isolates_loopback_scratch_accounts_and_ptys() {
             ("passwd", "1"),
             ("group", "1"),
             ("pts", "ptmx"),
+            // Needs the /dev/ptmx bind and both terminal grants.
+            ("pty", "0"),
         ],
     );
 }

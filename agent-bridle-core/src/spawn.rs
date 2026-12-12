@@ -58,6 +58,31 @@ use crate::effective_sandbox_kind;
 #[cfg(test)]
 use crate::Scope;
 
+/// The build-only isolation actually in force around a `PrivateBuild` child.
+///
+/// Harness memory, read from the spawn funnel's shared fallback flag. A child's
+/// diagnostic line says the same thing but is child output, which a build can
+/// imitate; a caller that decides anything on the mode reads this instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildIsolation {
+    /// Every private mechanism was installed before the program ran.
+    Private,
+    /// Private setup was declined or failed before exec; the child ran under both
+    /// deny-all floors and never entered a namespace.
+    DenyAllFallback,
+}
+
+impl BuildIsolation {
+    #[cfg(any(target_os = "linux", test))]
+    fn from_fallback(fallback: bool) -> Self {
+        if fallback {
+            Self::DenyAllFallback
+        } else {
+            Self::Private
+        }
+    }
+}
+
 /// A spawned child together with the OS sandbox actually in force around it.
 ///
 /// The caller owns `child` (it does its own `wait`/`kill`/pipe plumbing).
@@ -82,6 +107,9 @@ pub struct ConfinedChild {
     /// The mechanism the funnel admitted, stdio posture included (#492). An
     /// engine reports this, never a mechanism it rebuilds for itself.
     pub mechanism: ConfinementMechanism,
+    /// The effective build isolation; `None` unless the child was spawned
+    /// under `ChildNetworkPolicy::PrivateBuild` on Linux.
+    pub build_isolation: Option<BuildIsolation>,
 }
 
 /// A confined child together with **every** fence whose lifetime brackets it.
@@ -125,6 +153,8 @@ pub struct SandboxedWorkerChild {
     /// The mechanism the funnel admitted for the worker, stdio posture
     /// included (#492).
     pub mechanism: ConfinementMechanism,
+    /// The worker's effective build isolation, as on [`ConfinedChild`].
+    pub build_isolation: Option<BuildIsolation>,
     /// The take-once control, or why it is gone.
     control: Result<TrustedWorkerControl, &'static str>,
 }
@@ -720,6 +750,7 @@ pub struct ConfinedCommand {
     /// Read roots the caller holds as descriptors; the Landlock ruleset
     /// anchors on them instead of re-opening the root by path (#494).
     held_read_roots: Vec<crate::HeldReadRoot>,
+    private_build_scratch: Vec<PathBuf>,
     /// The sandbox mechanism config (read/exec allow-lists). Rides the builder —
     /// NOT the `ToolContext`, which carries only authority (I5-B, #144, ADR 0017
     /// D2). Defaults to today's built-in allow-lists.
@@ -746,8 +777,19 @@ impl ConfinedCommand {
             stderr: None,
             new_process_group: false,
             held_read_roots: Vec::new(),
+            private_build_scratch: Vec::new(),
             sandbox_policy: Arc::new(SandboxPolicy::default()),
         }
+    }
+
+    /// Recreate these exact, caller-owned empty run directories in private
+    /// temporary mounts. The trusted caller must have created and retained them;
+    /// never supply model-selected paths, input directories, or environment values.
+    /// Host-side consumers must not expect files back from the private copy.
+    #[must_use]
+    pub fn private_build_scratch(mut self, paths: Vec<PathBuf>) -> Self {
+        self.private_build_scratch = paths;
+        self
     }
 
     /// Set the sandbox mechanism policy (read/exec allow-lists, ABI floors) the
@@ -1099,6 +1141,7 @@ impl ConfinedCommand {
             stderr,
             new_process_group,
             held_read_roots,
+            private_build_scratch,
             // Already consumed above into `sandbox` via `best_available_sandbox`.
             sandbox_policy: _,
             // Consulted only on the `spawn_tokio` path, not this sync `spawn`.
@@ -1107,7 +1150,7 @@ impl ConfinedCommand {
         } = self;
 
         let apply_admitted = admitted.clone();
-        let spawned = std::thread::spawn(move || -> ToolResult<Child> {
+        let spawned = std::thread::spawn(move || -> ToolResult<(Child, Option<BuildIsolation>)> {
             // Prepare the exact Command operand first. NamedRoot currently
             // supports only Landlock (no wrapper), so the actual program operand
             // is the root; unsupported wrappers refuse rather than guessing at
@@ -1184,38 +1227,56 @@ impl ConfinedCommand {
             // involved, and calling `apply` would be wrong (AppContainer fails
             // closed; Seatbelt is a no-op). Skip `apply` when the prefix is
             // non-empty. The held roots stay alive here, past `restrict_self`.
-            if prefix.is_empty() {
-                if let Some(image) = &worker_image {
-                    sandbox.apply_with_worker(
-                        &mechanism_effective,
-                        &image.program,
-                        &image.file,
-                        &held_read_roots,
-                        crate::ApplyToken::core(),
-                    )?;
-                } else {
-                    sandbox.apply_with_held_roots(
-                        &mechanism_effective,
-                        &held_read_roots,
-                        crate::ApplyToken::core(),
-                    )?;
-                }
-            }
+            let preparation = if prefix.is_empty() {
+                sandbox.apply_to_command(
+                    &mut cmd,
+                    &mechanism_effective,
+                    worker_image
+                        .as_ref()
+                        .map(|image| (image.program.as_str(), &image.file)),
+                    &held_read_roots,
+                    &private_build_scratch,
+                    crate::ApplyToken::core(),
+                )?
+            } else {
+                None
+            };
 
             after_apply();
-            cmd.spawn().map_err(ToolError::from)
+            let spawned = cmd.spawn();
+            #[cfg(target_os = "linux")]
+            if let Some(prepared) = preparation {
+                use std::sync::atomic::Ordering::Relaxed;
+                // The first child failed in namespace setup BEFORE exec.
+                // Retry only that failure, once, with both deny-all floors.
+                let retry = matches!(&spawned, Err(error) if error.raw_os_error()
+                    == Some(agent_bridle_fdguard::build_isolation::RETRY_DENY_ALL));
+                let child = if retry {
+                    prepared.fallback.store(true, Relaxed);
+                    cmd.spawn()
+                } else {
+                    spawned
+                }?;
+                let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
+                return Ok((child, Some(isolation)));
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = preparation;
+            Ok((spawned?, None))
         })
         .join()
         .map_err(|_| ToolError::denied("confined-spawn thread panicked before exec"))?;
+        let (child, build_isolation) = spawned?;
 
         Ok(ConfinedChild {
-            child: spawned?,
+            child,
             sandbox_kind: reported_kind,
             // The identity of the object admission produced and `verify_applied`
             // confirmed above — copied out, never recomputed downstream.
             fence_id: admitted.fence_id().clone(),
             admitted: admitted.admitted_body().cloned(),
             mechanism: admitted.mechanism(),
+            build_isolation,
         })
     }
 
@@ -1325,6 +1386,8 @@ pub struct SandboxedWorker {
     kind: TrustedWorkerKind,
     sandbox_policy: Arc<SandboxPolicy>,
     held_read_roots: Vec<crate::HeldReadRoot>,
+    temporary_env: Vec<(String, String)>,
+    private_build_scratch: Vec<PathBuf>,
 }
 
 impl SandboxedWorker {
@@ -1340,7 +1403,41 @@ impl SandboxedWorker {
             kind: TrustedWorkerKind::Brush,
             sandbox_policy: Arc::new(SandboxPolicy::default()),
             held_read_roots: Vec::new(),
+            temporary_env: Vec::new(),
+            private_build_scratch: Vec::new(),
         }
+    }
+
+    /// Carry build directory controls (including PATH and tool homes) into pre-exec
+    /// setup. The full environment remains in the authenticated worker payload;
+    /// loader controls and the worker nonce cannot enter through this seam.
+    #[must_use]
+    pub fn temporary_env(mut self, env: &std::collections::BTreeMap<String, String>) -> Self {
+        self.temporary_env = {
+            #[cfg(target_os = "linux")]
+            {
+                env.iter()
+                    .filter(|(name, _)| {
+                        agent_bridle_fdguard::build_isolation::is_path_env(name.as_ref())
+                    })
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = env;
+                Vec::new()
+            }
+        };
+        self
+    }
+
+    /// Carry trusted empty run directories independently of worker environment.
+    /// See [`ConfinedCommand::private_build_scratch`] for the ownership contract.
+    #[must_use]
+    pub fn private_build_scratch(mut self, paths: Vec<PathBuf>) -> Self {
+        self.private_build_scratch = paths;
+        self
     }
 
     /// Set the sandbox mechanism policy used by the shared spawn funnel.
@@ -1424,8 +1521,12 @@ impl SandboxedWorker {
         let (stderr, child_stderr) = WorkerOutputHandle::pair()
             .map_err(|error| ToolError::denied(format!("create worker stderr channel: {error}")))?;
 
-        let command = ConfinedCommand::new(executable)
+        let private_build = self.sandbox_policy.child_network
+            == crate::ChildNetworkPolicy::PrivateBuild
+            && crate::sandbox::net_fully_denied(cx.caveats());
+        let mut command = ConfinedCommand::new(executable)
             .held_read_roots(self.held_read_roots)
+            .private_build_scratch(self.private_build_scratch)
             .args([flag, kind])
             .env("AGENT_BRIDLE_WORKER_NONCE", nonce)
             .current_dir(cwd)
@@ -1436,6 +1537,11 @@ impl SandboxedWorker {
             .stderr(ConfinedStdio::WorkerOutput(child_stderr))
             .new_process_group()
             .sandbox_policy(self.sandbox_policy);
+        if private_build {
+            for (name, value) in self.temporary_env {
+                command = command.env(name, value);
+            }
+        }
 
         let mut confined = if crate::is_unbridled() {
             command.spawn_authorized(cx, Caveats::top(), SpawnAuthority::TrustedWorker)
@@ -1458,6 +1564,7 @@ impl SandboxedWorker {
             child: confined.child,
             sandbox_kind: confined.sandbox_kind,
             mechanism: confined.mechanism,
+            build_isolation: confined.build_isolation,
             control: Ok(TrustedWorkerControl {
                 hello: None,
                 #[cfg(target_os = "linux")]
@@ -2258,6 +2365,53 @@ mod tests {
         assert_eq!(parent.read(&mut byte).unwrap(), 0, "parent receives EOF");
     }
 
+    /// The shared fallback flag is the only source of the reported mode. It
+    /// covers both a pre-fork decision and a retry after failed private setup.
+    #[test]
+    fn build_isolation_is_read_from_the_fallback_flag() {
+        assert_eq!(
+            BuildIsolation::from_fallback(false),
+            BuildIsolation::Private
+        );
+        assert_eq!(
+            BuildIsolation::from_fallback(true),
+            BuildIsolation::DenyAllFallback
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_worker_bootstrap_excludes_loader_and_authentication_controls() {
+        let env = [
+            ("HOME", "/tmp/home"),
+            ("TMPDIR", "/tmp/scratch"),
+            ("XDG_RUNTIME_DIR", "/dev/shm/runtime"),
+            ("PATH", "/usr/bin:/tmp/bin"),
+            ("CARGO_HOME", "/tmp/cargo"),
+            ("RUSTUP_HOME", "/dev/shm/rustup"),
+            ("JAVA_HOME", "/tmp/java"),
+            ("LD_PRELOAD", "/tmp/attacker.so"),
+            ("BASH_ENV", "/tmp/attacker.sh"),
+            ("AGENT_BRIDLE_WORKER_NONCE", "forged"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert!(SandboxedWorker::brush().temporary_env.is_empty());
+        assert_eq!(
+            SandboxedWorker::brush().temporary_env(&env).temporary_env,
+            vec![
+                ("CARGO_HOME".to_owned(), "/tmp/cargo".to_owned()),
+                ("HOME".to_owned(), "/tmp/home".to_owned()),
+                ("JAVA_HOME".to_owned(), "/tmp/java".to_owned()),
+                ("PATH".to_owned(), "/usr/bin:/tmp/bin".to_owned()),
+                ("RUSTUP_HOME".to_owned(), "/dev/shm/rustup".to_owned()),
+                ("TMPDIR".to_owned(), "/tmp/scratch".to_owned()),
+                ("XDG_RUNTIME_DIR".to_owned(), "/dev/shm/runtime".to_owned()),
+            ]
+        );
+    }
+
     /// macOS installs a descriptor a peer attaches to a Unix socket even on a
     /// plain read, so worker output is a socket on Linux only (ADR 0015 E8).
     #[cfg(unix)]
@@ -2530,6 +2684,7 @@ mod tests {
                 SandboxKind::None,
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
+            build_isolation: None,
             control: Ok(hello_control(host)),
         };
         let timeout = Duration::from_secs(5);
@@ -2794,6 +2949,7 @@ mod tests {
                 SandboxKind::None,
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
+            build_isolation: None,
             control: Ok(control),
         };
         let forged_payload = serde_json::json!({

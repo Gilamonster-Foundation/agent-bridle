@@ -37,6 +37,13 @@
 use crate::{Caveats, SandboxPolicy, ToolError, ToolResult};
 use std::sync::Arc;
 
+/// Parent-side preparation for the build-only pre-exec hook.
+/// Kernel handles and the shared fallback decision, never child output.
+pub struct BuildPreparation {
+    #[cfg(target_os = "linux")]
+    pub(crate) fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// A read root the caller already HOLDS as a directory descriptor, for a
 /// backend that can anchor its rule on the descriptor itself (Linux Landlock:
 /// `PathBeneath` takes any `AsFd`). The fence then covers the object the
@@ -224,6 +231,30 @@ pub trait Sandbox: Send + Sync {
         Err(crate::ToolError::denied(
             "sandbox cannot bind worker rules to a held image",
         ))
+    }
+
+    /// Prepare the confinement for this command. Most backends confine the
+    /// disposable spawning thread; private build networking must instead apply
+    /// its prepared rules in the fork child, after namespace setup. A returned
+    /// flag permits ONE fresh-child deny-all retry after a namespace-only
+    /// pre-exec failure; no program code has run at that point. Sealed by the
+    /// [`ApplyToken`] like `apply`.
+    fn apply_to_command(
+        &self,
+        _command: &mut std::process::Command,
+        effective: &Caveats,
+        worker: Option<(&str, &std::fs::File)>,
+        held: &[HeldReadRoot],
+        _private_scratch: &[std::path::PathBuf],
+        token: crate::ApplyToken,
+    ) -> ToolResult<Option<BuildPreparation>> {
+        match worker {
+            Some((program, image)) => {
+                self.apply_with_worker(effective, program, image, held, token)
+            }
+            None => self.apply_with_held_roots(effective, held, token),
+        }?;
+        Ok(None)
     }
 
     /// The argv prefix that wraps a child so a *wrapper-based* L3 backend
@@ -1819,8 +1850,8 @@ pub(crate) mod landlock_impl {
     use super::{Sandbox, SandboxKind};
     use crate::{Caveats, ChildNetworkPolicy, SandboxPolicy, Scope, ToolError, ToolResult};
     use landlock::{
-        path_beneath_rules, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath,
-        Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI,
+        path_beneath_rules, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible,
+        PathBeneath, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI,
     };
     use std::sync::Arc;
 
@@ -1898,6 +1929,21 @@ pub(crate) mod landlock_impl {
             .handle_access(AccessNet::from_all(ABI::V4))
             .and_then(|r| r.create())
             .is_ok()
+    }
+
+    /// The rights in `access` this kernel handles. A `BestEffort` ruleset
+    /// drops the others silently, so a raw rule that names one of them, as the
+    /// private build grants do, fails with EINVAL.
+    fn kernel_handled(access: BitFlags<AccessFs>) -> BitFlags<AccessFs> {
+        access
+            .iter()
+            .filter(|&right| {
+                Ruleset::default()
+                    .set_compatibility(CompatLevel::HardRequirement)
+                    .handle_access(right)
+                    .is_ok()
+            })
+            .collect()
     }
 
     // The Landlock read/exec allow-lists now live in `SandboxPolicy`
@@ -2049,12 +2095,13 @@ pub(crate) mod landlock_impl {
     }
 
     impl LandlockSandbox {
-        fn apply_rules(
+        fn prepare_rules(
             &self,
             effective: &Caveats,
             worker: Option<(&str, &std::fs::File)>,
             held: &[super::HeldReadRoot],
-        ) -> ToolResult<()> {
+            confine_net: bool,
+        ) -> ToolResult<(landlock::RulesetCreated, BitFlags<AccessFs>)> {
             let write = AccessFs::from_write(fs_abi_floor(&self.policy));
             // Pure read rights — `from_read` also bundles `Execute`, which we
             // govern separately (only when `exec` is restricted), never via the
@@ -2070,7 +2117,6 @@ pub(crate) mod landlock_impl {
             // Non-empty host allow-lists are not expressible in Landlock (port-
             // based, not hostname-based) and stay advisory — only the empty-set
             // case maps cleanly to a deny-all TCP rule.
-            let confine_net = super::net_fully_denied(effective);
             let mut handled = write;
             if confine_read {
                 handled |= read;
@@ -2185,6 +2231,63 @@ pub(crate) mod landlock_impl {
             } else {
                 ruleset
             };
+            Ok((ruleset, handled & (write | read)))
+        }
+
+        fn apply_rules(
+            &self,
+            effective: &Caveats,
+            worker: Option<(&str, &std::fs::File)>,
+            held: &[super::HeldReadRoot],
+            command: Option<&mut std::process::Command>,
+            private_scratch: &[std::path::PathBuf],
+        ) -> ToolResult<Option<super::BuildPreparation>> {
+            let confine_net = super::net_fully_denied(effective);
+            let private_build = confine_net
+                && self.policy.child_network == ChildNetworkPolicy::PrivateBuild
+                && command.is_some();
+            let (ruleset, scratch_access) =
+                self.prepare_rules(effective, worker, held, confine_net && !private_build)?;
+            if private_build {
+                // Both choices reuse the full filesystem rules. A separate
+                // net-only Landlock domain would implicitly deny REFER and
+                // break cross-directory build renames even in fallback mode.
+                let require_fd = |rules: landlock::RulesetCreated| {
+                    let fd: Option<std::os::fd::OwnedFd> = rules.into();
+                    fd.ok_or_else(|| ToolError::denied("Landlock filesystem rules unavailable"))
+                };
+                let (fallback_rules, _) = self.prepare_rules(effective, worker, held, true)?;
+                // Inspect the original request roots, including unresolved ones:
+                // dropping a missing grant here could hide a later build input.
+                // A granted program is an input too: the private /tmp would hide it.
+                let roots = [&effective.fs_read, &effective.fs_write, &effective.exec]
+                    .into_iter()
+                    .filter_map(|scope| match scope {
+                        Scope::Only(paths) => Some(paths.iter()),
+                        Scope::All => None,
+                    })
+                    .flatten()
+                    .map(std::path::Path::new);
+                use agent_bridle_fdguard::build_isolation::{confine, BuildFences, Fences};
+                // Private mode keeps inet sockets, which reach only the new
+                // namespace's loopback; the fallback denies every off-box family.
+                let fallback = confine(
+                    command.expect("private build requires a command"),
+                    BuildFences {
+                        private: Fences {
+                            filesystem: require_fd(ruleset)?,
+                            network: seccomp_egress_program(true)?,
+                        },
+                        fallback: Fences {
+                            filesystem: require_fd(fallback_rules)?,
+                            network: seccomp_egress_program(false)?,
+                        },
+                    },
+                    (kernel_handled(scratch_access).bits(), private_scratch),
+                    roots,
+                )?;
+                return Ok(Some(super::BuildPreparation { fallback }));
+            }
             let status = ruleset.restrict_self().map_err(landlock_denied)?;
 
             // Fail closed: if the kernel did not actually enforce the ruleset,
@@ -2201,10 +2304,14 @@ pub(crate) mod landlock_impl {
             // already fully denied (a granted net scope leaves it inert), and
             // fail-closed: a failed install refuses the spawn rather than let the
             // caller believe UDP/DNS/raw egress is denied when it is not.
-            if self.policy.child_network == ChildNetworkPolicy::DenyDirect && confine_net {
+            if matches!(
+                self.policy.child_network,
+                ChildNetworkPolicy::DenyDirect | ChildNetworkPolicy::PrivateBuild
+            ) && confine_net
+            {
                 install_seccomp_egress_deny()?;
             }
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -2218,7 +2325,8 @@ pub(crate) mod landlock_impl {
         }
 
         fn apply(&self, effective: &Caveats, _token: crate::ApplyToken) -> ToolResult<()> {
-            self.apply_rules(effective, None, &[])
+            self.apply_rules(effective, None, &[], None, &[])
+                .map(|_| ())
         }
 
         fn apply_with_held_roots(
@@ -2227,7 +2335,8 @@ pub(crate) mod landlock_impl {
             held: &[super::HeldReadRoot],
             _token: crate::ApplyToken,
         ) -> ToolResult<()> {
-            self.apply_rules(effective, None, held)
+            self.apply_rules(effective, None, held, None, &[])
+                .map(|_| ())
         }
 
         fn apply_with_worker(
@@ -2238,7 +2347,20 @@ pub(crate) mod landlock_impl {
             held: &[super::HeldReadRoot],
             _token: crate::ApplyToken,
         ) -> ToolResult<()> {
-            self.apply_rules(effective, Some((program, image)), held)
+            self.apply_rules(effective, Some((program, image)), held, None, &[])
+                .map(|_| ())
+        }
+
+        fn apply_to_command(
+            &self,
+            command: &mut std::process::Command,
+            effective: &Caveats,
+            worker: Option<(&str, &std::fs::File)>,
+            held: &[super::HeldReadRoot],
+            private_scratch: &[std::path::PathBuf],
+            _token: crate::ApplyToken,
+        ) -> ToolResult<Option<super::BuildPreparation>> {
+            self.apply_rules(effective, worker, held, Some(command), private_scratch)
         }
 
         fn resolved_authority(
@@ -2307,7 +2429,10 @@ pub(crate) mod landlock_impl {
             let net = if matches!(effective.net, Scope::All) {
                 ResolvedScope::Unbounded
             } else if super::net_fully_denied(effective)
-                && self.policy.child_network == ChildNetworkPolicy::DenyDirect
+                && matches!(
+                    self.policy.child_network,
+                    ChildNetworkPolicy::DenyDirect | ChildNetworkPolicy::PrivateBuild
+                )
             {
                 ResolvedScope::from_scope(&effective.net)
             } else {
@@ -2430,9 +2555,14 @@ pub(crate) mod landlock_impl {
     /// `apply_filter` is a safe fn, so core keeps `unsafe_code = forbid`. Must run
     /// on the confining thread, after `restrict_self`, immediately before the spawn.
     fn install_seccomp_egress_deny() -> ToolResult<()> {
+        seccompiler::apply_filter(&seccomp_egress_program(false)?)
+            .map_err(|e| ToolError::denied(format!("seccomp egress deny not installed: {e}")))
+    }
+
+    fn seccomp_egress_program(private_loopback: bool) -> ToolResult<seccompiler::BpfProgram> {
         use seccompiler::{
-            apply_filter, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp,
-            SeccompCondition, SeccompFilter, SeccompRule, TargetArch,
+            BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
+            SeccompFilter, SeccompRule, TargetArch,
         };
         use std::collections::BTreeMap;
 
@@ -2447,6 +2577,7 @@ pub(crate) mod landlock_impl {
         ];
         let rules: Vec<SeccompRule> = families
             .into_iter()
+            .filter(|family| !private_loopback || *family == libc::AF_PACKET as u64)
             .map(|fam| {
                 let cond = SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, fam)
                     .map_err(|e| denied(e.to_string()))?;
@@ -2456,6 +2587,25 @@ pub(crate) mod landlock_impl {
 
         let mut per_syscall: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
         per_syscall.insert(libc::SYS_socket, rules);
+        if private_loopback {
+            // Terminal settings and PTY allocation need device ioctls. These
+            // legacy injection/console operations are never part of that grant,
+            // even on kernels where unprivileged TIOCSTI is still enabled.
+            let rules = [libc::TIOCSTI, libc::TIOCLINUX]
+                .into_iter()
+                .map(|request| {
+                    let condition = SeccompCondition::new(
+                        1,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::Eq,
+                        u64::from(request as u32),
+                    )
+                    .map_err(|e| denied(e.to_string()))?;
+                    SeccompRule::new(vec![condition]).map_err(|e| denied(e.to_string()))
+                })
+                .collect::<ToolResult<_>>()?;
+            per_syscall.insert(libc::SYS_ioctl, rules);
+        }
         // Empty rule vec ⇒ the syscall is denied UNCONDITIONALLY (the filter's
         // match action, EACCES). Closes the io_uring egress bypass of `net: none`.
         per_syscall.insert(libc::SYS_io_uring_setup, Vec::new());
@@ -2474,8 +2624,7 @@ pub(crate) mod landlock_impl {
         )
         .map_err(|e| denied(e.to_string()))?;
 
-        let prog: BpfProgram = BpfProgram::try_from(filter).map_err(|e| denied(e.to_string()))?;
-        apply_filter(&prog).map_err(|e| denied(e.to_string()))
+        BpfProgram::try_from(filter).map_err(|e| denied(e.to_string()))
     }
 
     /// Resolve the granted `exec` scope to absolute, existing program **files**
@@ -3260,24 +3409,29 @@ pub(crate) mod landlock_impl {
                 net: Scope::only(Vec::<String>::new()),
                 ..Caveats::top()
             };
-            let policy = crate::SandboxPolicy {
-                child_network: crate::ChildNetworkPolicy::DenyDirect,
-                ..crate::SandboxPolicy::default()
-            };
-            let resolved = LandlockSandbox::with_policy(Arc::new(policy))
-                .resolved_authority(&delegated, crate::StdioPosture::Unaudited);
-            assert_ne!(
-                resolved.net,
-                ResolvedScope::Unknown,
-                "DenyDirect net:none must be BOUNDED (io_uring closed), not Unknown"
-            );
-            assert!(
-                matches!(
-                    admit(&resolved, &delegated, &empty_closure()),
-                    AdmissionDecision::Admit
-                ),
-                "enforced net:none (DenyDirect) must admit"
-            );
+            for child_network in [
+                crate::ChildNetworkPolicy::DenyDirect,
+                crate::ChildNetworkPolicy::PrivateBuild,
+            ] {
+                let policy = crate::SandboxPolicy {
+                    child_network,
+                    ..crate::SandboxPolicy::default()
+                };
+                let resolved = LandlockSandbox::with_policy(Arc::new(policy))
+                    .resolved_authority(&delegated, crate::StdioPosture::Unaudited);
+                assert_ne!(
+                    resolved.net,
+                    ResolvedScope::Unknown,
+                    "DenyDirect net:none must be BOUNDED (io_uring closed), not Unknown"
+                );
+                assert!(
+                    matches!(
+                        admit(&resolved, &delegated, &empty_closure()),
+                        AdmissionDecision::Admit
+                    ),
+                    "enforced net:none (DenyDirect) must admit"
+                );
+            }
         }
 
         /// The conservative rule only bites RESTRICTED axes: an unrestricted grant
