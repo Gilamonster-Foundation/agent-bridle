@@ -375,12 +375,14 @@ the field trace and the end-to-end probe under the operator's real config.
 
 ## Amendment E8 — worker output is a named audited shape (2026-12-12, agent-bridle#554)
 
-A sandboxed worker's stdout and stderr are no longer pipes. Each is one end of
-a fresh `UnixStream::pair()`, wrapped as `ConfinedStdio::WorkerOutput`
-(`agent-bridle-core/src/spawn.rs`), and `is_audited` credits it. For worker
-output only, this supersedes E6 (c)'s "a pipe or `/dev/null`" and E7's
-record of those streams as `ConfinedStdio::Piped`. Every other inherited,
-redirected or wrapped descriptor stays `Other` and `Advisory`.
+A sandboxed worker's stdout and stderr are wrapped as
+`ConfinedStdio::WorkerOutput` (`agent-bridle-core/src/spawn.rs`), and
+`is_audited` credits it. On Linux each is one end of a fresh
+`UnixStream::pair()`. On macOS each is still a fresh pipe, for the reason in
+the last bullet below. For worker output only, this supersedes E6 (c)'s "a pipe
+or `/dev/null`" and E7's record of those streams as `ConfinedStdio::Piped`.
+Every other inherited, redirected or wrapped descriptor stays `Other` and
+`Advisory`.
 
 E7's argument does not carry over. The control channel carries one message,
 and then the host drops its end; an output channel stays open for the
@@ -388,25 +390,31 @@ worker's whole life. The argument here is about direction:
 
 - `WorkerOutputHandle::pair` shuts the host end for writing before it
   returns, so before the spawn. From then on the kernel refuses every host
-  send on it, `SCM_RIGHTS` included (`EPIPE`, measured on Linux 6.8; XNU's
-  `unp_shutdown` gives the same contract). The shutdown belongs to the
-  socket, so a duplicate of the host end cannot send either, and the worker
-  reads only EOF.
-- A pipe's read end can be reopened for writing through
+  send on it, `SCM_RIGHTS` included (`EPIPE`, measured on Linux 6.8 and on
+  macOS, where XNU's `uipc_shutdown` calls `socantsendmore`). The shutdown
+  belongs to the socket, so a duplicate of the host end cannot send either,
+  and the worker reads only EOF.
+- On Linux, a pipe's read end can be reopened for writing through
   `/proc/<pid>/fd/N`, which is the frame-injection path this shape closes.
   The same open on a socket fails with `ENXIO` (measured on Linux 6.8).
 - Only the spawn module can mint the handle. `pair` is private, the handle
   has no `Clone`, `From` or `Default`, and it is not re-exported, so no
   caller can claim this credit for another descriptor.
-- No request protocol rides the channel. The host reads frames and EOF, as
-  it did from the pipes. It reads with plain `read(2)`, so a descriptor the
-  worker sends back is discarded (measured on Linux: no new descriptor in
-  the host's table).
+- No request protocol rides the channel. The host reads frames and EOF with
+  plain `read(2)`, as it did from the pipes. On Linux that discards a
+  descriptor the worker attaches with `SCM_RIGHTS` (measured: no new
+  descriptor in the host's table). On macOS the same read installs it in the
+  host, without close-on-exec (measured: 6 descriptors became 7), and a worker
+  that sent its own output end that way would keep the host from ever reading
+  EOF. So on macOS `pair` returns a fresh pipe, which is E6's shape: it
+  carries no descriptors, and `/dev/fd/N` cannot reopen its read end for
+  writing (measured: `EACCES`), while it does reopen both socket ends.
 
 So the channel carries bytes from the worker to the host and nothing back,
 which is the property E6 (c) asked of a pipe. **Verified:**
-`worker_output_pair_is_one_way` (`spawn.rs`) passes on Linux and in CI's
-macOS Seatbelt job.
+`worker_output_pair_is_one_way` (`spawn.rs`, Linux) and
+`worker_output_is_a_socket_only_on_linux` (Linux, and CI's macOS Seatbelt
+job).
 
 ## Question
 

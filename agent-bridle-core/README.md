@@ -103,7 +103,7 @@ is closed. Consequently, on macOS:
   and the spawn's stdio must be audited: a pipe or `/dev/null` for each of
   stdin/stdout/stderr, plus the trusted-worker's one-shot authenticated control
   channel (#417), which the worker retires before any governed action, and the
-  worker's one-way output sockets (ADR 0015 amendment E8). A
+  worker's output channels (ADR 0015 amendment E8). A
   root-owned caller or unaudited stdio (an inherited or redirected descriptor)
   makes the net scope `Unknown` (`resolved_authority`, `sandbox.rs:3091-3096`),
   so it is refused at scope admission **regardless of the requested strength

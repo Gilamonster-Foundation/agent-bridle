@@ -433,9 +433,10 @@ pub enum ConfinedStdio {
     /// claim this credit for an arbitrary fd.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     WorkerControl(WorkerControlHandle),
-    /// A fresh, one-way worker output socket. The host only drains bytes and
-    /// has its write direction shut down; this endpoint has reads shut down.
-    /// There is no host I/O service or request protocol on this channel.
+    /// A fresh worker output endpoint (ADR 0015 amendment E8): on Linux one
+    /// end of a socketpair whose host end has writes shut down, elsewhere the
+    /// write end of a fresh pipe. The host only drains bytes. There is no host
+    /// I/O service or request protocol on this channel.
     /// Only this module's worker spawn can mint the opaque handle, so an
     /// arbitrary connected descriptor cannot acquire audited stdio credit.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -459,15 +460,25 @@ impl WorkerControlHandle {
     }
 }
 
-/// Opaque owner of a fresh worker output endpoint. Socketpairs cannot be
-/// opened again by pathname; the only constructor also seals both endpoints'
-/// unused directions before either reaches the child.
+/// Opaque owner of a fresh worker output endpoint. On Linux it is a socket,
+/// which `/proc/<pid>/fd` cannot reopen, and the only constructor shuts the
+/// host end's writes before either end reaches the child.
 #[cfg(all(unix, any(test, target_os = "linux", target_os = "macos")))]
 #[derive(Debug)]
 pub struct WorkerOutputHandle(std::os::fd::OwnedFd);
 
 #[cfg(all(unix, any(test, target_os = "linux", target_os = "macos")))]
 impl WorkerOutputHandle {
+    /// On macOS a plain `read(2)` on a Unix socket installs any descriptor the
+    /// peer attaches with `SCM_RIGHTS`. The host reads worker output with plain
+    /// reads, so off Linux the worker writes to a fresh pipe (E6's shape).
+    #[cfg(not(target_os = "linux"))]
+    fn pair() -> std::io::Result<(std::os::fd::OwnedFd, Self)> {
+        let (reader, writer) = std::io::pipe()?;
+        Ok((reader.into(), Self(writer.into())))
+    }
+
+    #[cfg(target_os = "linux")]
     fn pair() -> std::io::Result<(std::os::fd::OwnedFd, Self)> {
         use std::net::Shutdown;
         let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
@@ -493,8 +504,8 @@ impl ConfinedStdio {
     }
 
     /// `true` for [`Self::Piped`]/[`Self::Null`] (ADR 0015 amendment E6),
-    /// [`Self::WorkerControl`] (amendment E7) and the one-way
-    /// [`Self::WorkerOutput`] sockets (amendment E8).
+    /// [`Self::WorkerControl`] (amendment E7) and [`Self::WorkerOutput`]
+    /// (amendment E8).
     fn is_audited(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1204,7 +1215,7 @@ impl SandboxedWorker {
         self
     }
 
-    /// Spawn the fixed worker with empty ambient environment, socketpair output, and
+    /// Spawn the fixed worker with empty ambient environment, one-way output, and
     /// a private authenticated-control transport in place of ordinary stdin.
     ///
     /// `nonce` binds the worker request carried over stdin to this launch. The
@@ -1282,8 +1293,10 @@ impl SandboxedWorker {
         }?;
         // Keep the existing Child reader interface for framing, diagnostics,
         // EOF and supervisor ownership; only the underlying transport changes.
-        // std documents `From<OwnedFd>` for these types as taking a pipe. These
-        // are sockets: the host relies only on read and EOF, which both share.
+        // std documents `From<OwnedFd>` for these types as taking a pipe. On
+        // Linux these are sockets, where a plain read discards any descriptor
+        // the worker attaches; macOS would install it, so `pair` makes pipes
+        // there (ADR 0015 E8).
         confined.child.stdout = Some(std::process::ChildStdout::from(stdout));
         confined.child.stderr = Some(std::process::ChildStderr::from(stderr));
         Ok(SandboxedWorkerChild {
@@ -2009,7 +2022,7 @@ mod tests {
 
     /// Real socket grounding for the sealed output handle's one-way contract.
     /// Nonblocking I/O makes a missing half-close fail instead of hanging.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn worker_output_pair_is_one_way() {
         use std::io::{Read, Write};
@@ -2031,6 +2044,21 @@ mod tests {
         assert_eq!(&result, b"result");
         drop(child);
         assert_eq!(parent.read(&mut byte).unwrap(), 0, "parent receives EOF");
+    }
+
+    /// macOS installs a descriptor a peer attaches to a Unix socket even on a
+    /// plain read, so worker output is a socket on Linux only (ADR 0015 E8).
+    #[cfg(unix)]
+    #[test]
+    fn worker_output_is_a_socket_only_on_linux() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let (parent, child) = WorkerOutputHandle::pair().expect("worker output pair");
+        for end in [parent, child.0] {
+            let kind = std::fs::File::from(end).metadata().unwrap().file_type();
+            assert_eq!(kind.is_socket(), cfg!(target_os = "linux"), "{kind:?}");
+            assert_eq!(kind.is_fifo(), !cfg!(target_os = "linux"), "{kind:?}");
+        }
     }
 
     /// Mint a `ToolContext` the only legitimate way — through the gate.
