@@ -17,6 +17,7 @@ use agent_bridle_fdguard::build_isolation::{FALLBACK, PRIVATE};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -29,7 +30,8 @@ const USERNS: &str = "BRIDLE_REQUIRE_USERNS";
 
 /// Not a test: the confined child. One `PROBE` line of errnos (0 for
 /// success): a UDP socket, a loopback listener, a connection to the host's
-/// listener, a write in /tmp and a write in the run directory.
+/// listener, a write in /tmp and a write in the run directory; then the
+/// object it finds at Git's exec-path alias.
 #[test]
 #[ignore = "child-process entrypoint run by the legs below"]
 fn child() {
@@ -46,7 +48,7 @@ fn child() {
             .map_or(0, |error| error.raw_os_error().unwrap_or(-1))
     }
     println!(
-        "\nPROBE inet={} bind={} connect={} tmp={} run={}",
+        "\nPROBE inet={} bind={} connect={} tmp={} run={} git={}",
         errno(UdpSocket::bind(("127.0.0.1", 0))),
         errno(TcpListener::bind(("127.0.0.1", 0))),
         errno(TcpStream::connect((
@@ -55,7 +57,42 @@ fn child() {
         ))),
         errno(std::fs::write(marker, "probe")),
         errno(std::fs::write(Path::new(&run).join("probe"), "probe")),
+        git_alias().map_or(String::new(), |alias| object(&alias)),
     );
+}
+
+/// A file's object identity, `device:inode`.
+fn object(path: &Path) -> String {
+    std::fs::metadata(path).map_or(String::new(), |meta| {
+        format!("{}:{}", meta.dev(), meta.ino())
+    })
+}
+
+/// The copy of itself that a Git installed in /usr/bin re-executes.
+fn git_alias() -> Option<PathBuf> {
+    ["/usr/lib/git-core/git", "/usr/libexec/git-core/git"]
+        .into_iter()
+        .find_map(|alias| Path::new(alias).canonicalize().ok())
+}
+
+/// `/usr/bin/git`, when this host has the pair a private build binds: a
+/// distinct, byte-identical [`git_alias`], with both reached through
+/// directories that are root-owned and writable by no group or other.
+fn bound_git() -> Option<PathBuf> {
+    let primary = Path::new("/usr/bin/git").canonicalize().ok()?;
+    let alias = git_alias()?;
+    let root_owned = |path: &Path| {
+        path.ancestors().all(|part| {
+            std::fs::symlink_metadata(part)
+                .is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0)
+        })
+    };
+    let pair = primary.parent() == Some(Path::new("/usr/bin"))
+        && object(&primary) != object(&alias)
+        && root_owned(&primary)
+        && root_owned(&alias)
+        && std::fs::read(&primary).ok()? == std::fs::read(&alias).ok()?;
+    pair.then_some(primary)
 }
 
 /// An empty run directory the test owns in the host's /tmp, an unused name
@@ -230,11 +267,17 @@ fn hidden(required: &str) -> bool {
 /// listener is refused while the child binds its own; a private /tmp whose
 /// writes never reach the host; and the caller's empty run directory
 /// recreated in it. A floor above the kernel's Landlock ABI changes nothing:
-/// the private grants ask only for rights the kernel handles.
+/// the private grants ask only for rights the kernel handles. On a host with
+/// the system Git pair, the child reaches /usr/bin/git's own object under the
+/// alias's name, which no grant of the child named.
 #[test]
 fn private_build_gives_the_child_its_own_loopback_tmp_and_run_directory() {
     if no_landlock() || hidden(USERNS) {
         return;
+    }
+    let git = bound_git();
+    if git.is_none() {
+        eprintln!("not checked: this host has no distinct system Git pair to bind");
     }
     // Floor 5 asks for IOCTL_DEV, which kernels before ABI 5 do not handle.
     for floor in [3, 5] {
@@ -271,6 +314,9 @@ fn private_build_gives_the_child_its_own_loopback_tmp_and_run_directory() {
             host_run, 0,
             "{what}: a private run-directory write reached the host"
         );
+        if let Some(git) = &git {
+            check(&what, &fields, &[("git", &object(git))]);
+        }
     }
 }
 
