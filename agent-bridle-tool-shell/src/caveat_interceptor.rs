@@ -282,14 +282,14 @@ impl CaveatInterceptor {
                     let reason = e.to_string();
                     // Record the denial as a structured signal BEFORE returning.
                     self.record(DenialKind::Exec, program, &reason);
-                    Err(permission_error(reason))
+                    Err(exec_denied(program, reason))
                 }
             },
             // Fail-closed default: no caveats means no authority.
             None => {
                 let reason = "no effective caveats (default interceptor); exec denied".to_string();
                 self.record(DenialKind::Exec, program, &reason);
-                Err(permission_error(reason))
+                Err(exec_denied(program, reason))
             }
         }
     }
@@ -355,6 +355,16 @@ fn permission_error(reason: String) -> brush_core::Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason).into()
 }
 
+/// A refused exec reads as a command that cannot execute, so Brush exits 126
+/// and names the program, as it does for a non-executable file.
+fn exec_denied(program: &str, reason: String) -> brush_core::Error {
+    brush_core::ErrorKind::FailedToExecuteCommand(
+        program.to_owned(),
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason),
+    )
+    .into()
+}
+
 fn cancelled_error(reason: String) -> brush_core::Error {
     brush_core::Error::from(std::io::Error::new(std::io::ErrorKind::Interrupted, reason))
         .into_terminating()
@@ -379,12 +389,9 @@ impl CmdExecFilter for CaveatInterceptor {
         // this final launch state; original_command() and argv0 are metadata.
         self.check_cancelled(&params.original_command().to_string_lossy())?;
         let deny = |reason: &str| {
-            self.record(
-                DenialKind::Exec,
-                params.command.program().to_string_lossy(),
-                reason,
-            );
-            permission_error(reason.to_owned())
+            let program = params.command.program().to_string_lossy();
+            self.record(DenialKind::Exec, program.as_ref(), reason);
+            exec_denied(&program, reason.to_owned())
         };
         let cwd = params
             .command
@@ -397,6 +404,13 @@ impl CmdExecFilter for CaveatInterceptor {
         if !params.command.env_clear() {
             return Err(deny(
                 "final executable must not inherit the worker's ambient environment",
+            ));
+        }
+        // Only a transform delegates descriptors, and this interceptor has none.
+        #[cfg(unix)]
+        if !params.command.delegated_fds().is_empty() {
+            return Err(deny(
+                "final executable must not receive delegated descriptors",
             ));
         }
         let supplied = Path::new(params.command.program());
@@ -840,6 +854,30 @@ mod tests {
             .to_string()
             .contains("ambient environment"));
         assert_eq!(drain(&sink).len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn final_authorization_refuses_delegated_descriptors() {
+        let shell = policy_test_shell().await;
+        let cwd = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory");
+        let (policy, sink) = interceptor_with_sink(Caveats::top());
+        let mut command = brush_core::filter::ExternalCommand::new(cwd.join("fixture-program"));
+        command.clear_env();
+        command.set_current_dir(&cwd);
+        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        command
+            .delegate_fd(brush_core::filter::DelegatedFd::new(3, null.into()).expect("delegation"))
+            .expect("delegate");
+        let params = ExternalCmdParams::new(&shell, command);
+        let error = policy.authorize_external_cmd(&params).await.unwrap_err();
+        assert!(
+            error.to_string().contains("delegated descriptors"),
+            "{error}"
+        );
+        assert_eq!(drain(&sink).len(), 1);
     }
 
     #[tokio::test]

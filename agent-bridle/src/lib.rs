@@ -51,9 +51,9 @@ pub use agent_bridle_tool_shell::{Cell, Check, Operation, Origin, ShellEngine, S
 #[cfg(feature = "host-shell")]
 pub use agent_bridle_tool_shell::HostShellTool;
 // The carried brush engine (agent-bridle#20): a bash-in-Rust shell run in a
-// dedicated worker. Its CommandInterceptor provides the worker-local L2 leash;
+// dedicated worker. Its static filters provide the worker-local L2 leash;
 // when effective caveats engage a native L3 backend, the worker and descendants
-// inherit it. Behind the `brush` feature (the crates.io `brush-ocap-*` fork);
+// inherit it. Behind the `brush` feature (the crates.io `brush-ocap-*` prereleases);
 // NOT auto-added to `registry()` — it shares the `"shell"` name with ShellTool
 // (ADR 0005 D2), so the embedder selects it.
 #[cfg(feature = "brush")]

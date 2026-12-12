@@ -143,10 +143,11 @@ The judges verified against brush 0.5 source that the naive in-process leash is
    worker plus descendants inherit it. An unrestricted run may honestly report
    `SandboxKind::None`; a restricted filesystem axis fails closed without a
    kernel backend.
-2. **Carry the published `brush-ocap-*` fork's exec/open hook.** Its
-   `CommandInterceptor` asks bridle before Brush-originated external spawns and
-   `Shell::open_file` operations. This is the worker-local L2 leash and denial
-   telemetry. It does not observe a permitted external program's own syscalls:
+2. **Gate Brush with the `brush-ocap-*` static filters.** `CaveatInterceptor`
+   implements them: `authorize_external_cmd` checks the final launch state of
+   every Brush-originated external spawn and carried utility, and
+   `pre_open_file` every `Shell::open_file`. This is the worker-local L2 leash
+   and denial telemetry. It does not observe a permitted external program's own syscalls:
    carried-uutils file opens and delegated descendants such as `find -exec`
    rely on the inherited L3 boundary.
 
@@ -177,26 +178,24 @@ Native L3 coverage is deliberately scope-shaped and reported per axis:
   matching — with the active L3 backend as backstop. Closes the
   `@repo`/`../../etc` traversal.
 
-**Second-layer hardening — the hook is necessary but not sufficient (verified
-against the fork at rev 4e65a06):** wiring `before_exec`/`before_open` is not the
-whole story, because not every brush *builtin* routes through those funnels.
+**Second-layer hardening — the filters are necessary but not sufficient:** a
+builtin can replace or start a process, so the builtin set matters too.
 
-- **The `exec` builtin bypasses `before_exec`.** Its non-subshell branch
-  (`brush-builtins/src/exec.rs`) calls `compose_std_command(...)` then
-  `cmd.exec()` (replace-process) **directly**, never consulting the hook. Proven:
-  under `exec=only{echo}`, `exec /usr/bin/touch MARKER` ran `touch` and replaced
-  the host process image — the leash never fired. So the confined shell is built
-  with a **curated builtin set** that omits `exec` (`brush_shell::confined_builtins`
-  / `REMOVED_BUILTINS`). `default_builtins` hands back a plain owned map and the
-  shell builder seeds an empty one, so omission is robust-by-construction; nothing
-  re-registers it (`enable -f` is `unimp`, `enable`/`builtin exec` only act on
-  already-present entries). A confined shell has nothing to replace into, so
-  losing `exec` costs nothing. *Every other* program/file path was audited and
-  funnels through a hook and is kept: `command`, `eval`, `.`/`source`, `fc`,
-  `coproc`, background `&`, `<(...)`/`>(...)`, and ordinary externals all reach
-  `execute_external_command` (→ `before_exec`); `mapfile`/`read` consume only
-  already-open fds; redirections and `source` open via `Shell::open_file`
-  (→ `before_open`).
+- **The `exec` builtin stays out of the confined builtin set.** In brush-ocap
+  0.6.0-rc.1 it passes `authorize_external_cmd`; the fork before it did not
+  (under `exec=only{echo}`, `exec /usr/bin/touch MARKER` ran `touch` and
+  replaced the host process image). It stays omitted because replacing the
+  worker process would break the worker's framed response protocol. The
+  confined shell is built with a **curated builtin set** that omits `exec`
+  (`brush_shell::confined_builtins` / `REMOVED_BUILTINS`). `default_builtins`
+  hands back a plain owned map and the shell builder seeds an empty one, so
+  omission is robust-by-construction; nothing re-registers it (`enable -f` is
+  `unimp`, `enable`/`builtin exec` only act on already-present entries).
+  *Every other* program/file path was audited and reaches a filter: `command`,
+  `eval`, `.`/`source`, `fc`, `coproc`, background `&`, `<(...)`/`>(...)`,
+  carried coreutils and ordinary externals all reach `authorize_external_cmd`;
+  `mapfile`/`read` consume only already-open fds; redirections and `source`
+  open via `Shell::open_file` (→ `pre_open_file`).
 - **The confined runtime must enable IO, not just time.** `$(...)` command
   substitution sets up real pipes via tokio's IO driver; a time-only runtime
   panics ("IO is disabled") and surfaces from `invoke` as an opaque `Err` instead
@@ -204,9 +203,7 @@ whole story, because not every brush *builtin* routes through those funnels.
   `enable_all()` so substitution flows through the funnel and an out-of-scope
   inner command yields a clean recorded denial (fail-closed and legible).
 
-A complementary upstream follow-up is to teach Brush's `exec` builtin to consult
-`before_exec` itself. Until then, omitting that builtin closes the worker-local
-L2 bypass; the process-tree guarantee remains the job of L3.
+The process-tree guarantee remains the job of L3.
 
 ## 7. Web tools = the `net` enforcer
 
@@ -268,9 +265,9 @@ Downloads to a file are gated by `fs_write`.
    PR #18 (Python `Caveats`) is NOT in 0.6.0 → it ships in **0.6.1**, which gates
    only the Python pillars (§8), not P0. Decision: publish agent-mesh **0.6.1**
    (merge #18 → bump → tag `v0.6.1` → release.yml publishes wheels+crates).
-2. **brush exec/open hook — CARRIED.** The published `brush-ocap-*` fork provides
-   the `CommandInterceptor` API used inside the dedicated worker. Contribute the
-   hook upstream and retire the temporary fork when an upstream release carries
+2. **brush static filters — CARRIED.** The published `brush-ocap-*` prereleases
+   provide the static-filter API (proposed upstream in reubeno/brush#1314) used
+   inside the dedicated worker. Retire them when an upstream release carries
    it; L3 availability and per-axis strength remain independent of that merge.
 3. **Registry default — explicit.** `Registry::builder()` explicit registration
    is the default (safe under newt's `strip+lto`); `inventory` is opt-in sugar
@@ -302,6 +299,6 @@ lock-step workspace version.
   native-L3 hardening.
 - **P4** `agent-bridle-mcp` + PyPI wheel (Pillars A & B); web tools.
 - **P5** mesh-delegation demo (Desk mints attenuated AgentKey → worker enforces).
-- **Upstream** merge the carried Brush `CommandInterceptor` hook.
+- **Upstream** land the Brush static-filter API (reubeno/brush#1314).
 
 Prereq (done): agent-mesh Caveats exposed to Python — PR #18.

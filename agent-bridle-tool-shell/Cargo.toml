@@ -50,11 +50,11 @@ shell = ["dep:tokio"]
 # tokio (spawn_blocking) like `shell`; independent of the safe-subset modules.
 host-shell = ["dep:tokio"]
 # The carried **brush** engine (agent-bridle#20 / Track 2): a bash-in-Rust shell
-# run in a dedicated sandboxed worker, with the `CommandInterceptor` L2 leash
-# inside the inherited L3 boundary. Uses the
-# temporary `brush-ocap-*` fork, published to crates.io (reubeno/brush#1184 not
-# yet upstream). Off by default in this leaf crate; the facade enables it by
-# default through `carried-coreutils`.
+# run in a dedicated sandboxed worker, gated by `CaveatInterceptor`'s static
+# filters (the L2 leash) inside the inherited L3 boundary. Uses the temporary
+# `brush-ocap-*` prereleases on crates.io, built on the static-filter API
+# proposed upstream in reubeno/brush#1314. Off by default in this leaf crate;
+# the facade enables it by default through `carried-coreutils`.
 brush = [
     "dep:tokio",
     "dep:brush-ocap-core",
@@ -99,18 +99,16 @@ rustix = { version = "1", features = ["process"] }
 content-addressable = { version = "0.1.2", features = ["unstable-merkle"], optional = true }
 serde_bytes = { version = "0.11", optional = true }
 
-# The `brush-ocap-*` fork on crates.io (github.com/hartsock/brush @ brush-ocap):
-# upstream brush + the CommandInterceptor hook (reubeno/brush#1184), renamed +
-# published so this crate is crates.io-publishable with `brush` on. Temporary —
-# retire once #1184 merges upstream and a hooked `brush-*` release ships
+# The `brush-ocap-*` prereleases on crates.io (github.com/hartsock/brush):
+# upstream brush plus the static-filter API proposed in reubeno/brush#1314,
+# renamed and published so this crate is crates.io-publishable with `brush`
+# on. Temporary: retire once that API ships in an upstream `brush-*` release
 # (agent-bridle#20).
-# MIN-VERSION MATTERS: the interceptor code here uses the
-# `brush_core::extensions::CommandDecision` / `before_command` /
-# `Error::is_terminating` API that first shipped in brush-ocap-core 0.5.1. A
-# bare "0.5" lets a downstream resolver satisfy us with 0.5.0 (cargo's
-# conservative update does exactly that from an old lock) → unresolved imports
-# in a published crate (broke newt-agent's mesh contract job, newt-agent#1327).
-# The requirement must name the API floor we compile against.
+# EXACT PINS: a prerelease API can change between release candidates, so each
+# `brush-ocap-*` requirement names the one prerelease this code compiles
+# against. (A loose "0.5" once let a downstream resolver pick a release without
+# the API this crate used, and broke newt-agent's mesh contract job,
+# newt-agent#1327.)
 brush-ocap-core = { version = "=0.6.0-rc.1", optional = true }
 brush-ocap-builtins = { version = "=0.3.0-rc.1", optional = true }
 brush-parser = { package = "brush-ocap-parser", version = "=0.5.0-rc.1", optional = true }
