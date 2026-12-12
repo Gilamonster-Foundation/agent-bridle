@@ -1,7 +1,8 @@
 //! Kernel proofs of `build_isolation::confine`'s pre-exec hook, through the
 //! public API: the deny-all fallback, the deny-all retry after a failed private
-//! setup, the stdio refusal and, where user namespaces work, private mode. The
-//! child is this test binary's `child` fixture, which reports what it reached.
+//! setup, the stdio refusal, the refusal of a fallback fence that cannot be
+//! installed and, where user namespaces work, private mode. The child is this
+//! test binary's `child` fixture, which reports what it reached.
 //!
 //! A leg whose prerequisite is missing skips. It fails instead when
 //! `BRIDLE_REQUIRE_LANDLOCK` is set (every leg) or `BRIDLE_REQUIRE_USERNS` is
@@ -9,16 +10,20 @@
 
 #![cfg(target_os = "linux")]
 
-use agent_bridle_fdguard::build_isolation::{confine, Fences, FALLBACK, PRIVATE, RETRY_DENY_ALL};
+use agent_bridle_fdguard::build_isolation::{
+    confine, BuildFences, Fences, FALLBACK, PRIVATE, RETRY_DENY_ALL,
+};
 use linux_raw_sys::landlock as ll;
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule,
 };
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +42,8 @@ const SCRATCH: u64 = (ll::LANDLOCK_ACCESS_FS_READ_FILE
     | ll::LANDLOCK_ACCESS_FS_REMOVE_DIR) as u64;
 
 /// Not a test: the confined child. One `PROBE` line of errnos (0 for
-/// success), account line counts and the entries of /dev/pts.
+/// success), device ids, its effective uid, account line counts and the
+/// entries of /dev/pts.
 #[test]
 #[ignore = "child-process entrypoint run by the legs below"]
 fn child() {
@@ -57,6 +63,19 @@ fn child() {
         }
         errno(written)
     };
+    // An id that cannot be read prints empty, which the private leg rejects.
+    let dev = |path: &str| {
+        std::fs::metadata(path)
+            .map(|meta| meta.dev().to_string())
+            .unwrap_or_default()
+    };
+    // SAFETY: no pointer arguments; a created socket stays open until exit.
+    let packet = match unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0) } {
+        -1 => io::Error::last_os_error().raw_os_error().unwrap_or(-1),
+        _ => 0,
+    };
+    // SAFETY: no arguments, and it cannot fail.
+    let euid = unsafe { libc::geteuid() };
     let lines = |path: &str| std::fs::read_to_string(path).map_or(0, |text| text.lines().count());
     let mut pts: Vec<_> = std::fs::read_dir("/dev/pts")
         .into_iter()
@@ -66,7 +85,7 @@ fn child() {
         .collect();
     pts.sort();
     println!(
-        "\nPROBE inet={} connect={} tmp={} var_tmp={} passwd={} group={} pts={}",
+        "\nPROBE inet={} connect={} packet={packet} tmp={} var_tmp={} shm={} tmp_dev={} shm_dev={} pts_dev={} euid={euid} passwd={} group={} pts={}",
         errno(UdpSocket::bind(("127.0.0.1", 0))),
         errno(TcpStream::connect((
             "127.0.0.1",
@@ -74,6 +93,10 @@ fn child() {
         ))),
         write("/tmp"),
         write("/var/tmp"),
+        write("/dev/shm"),
+        dev("/tmp"),
+        dev("/dev/shm"),
+        dev("/dev/pts"),
         lines("/etc/passwd"),
         lines("/etc/group"),
         pts.join(","),
@@ -157,9 +180,14 @@ fn sockets(op: SeccompCmpOp, family: i32) -> BpfProgram {
     .unwrap()
 }
 
-/// The child command, confined, and its fallback flag. `None` (skipped)
-/// without Landlock.
-fn confined(port: u16, scratch: u64, roots: &[&Path]) -> Option<(Command, Arc<AtomicBool>)> {
+/// The child command, confined, and its fallback flag. `edit` may break a
+/// fence first. `None` (skipped) without Landlock.
+fn confined(
+    port: u16,
+    scratch: u64,
+    roots: &[&Path],
+    edit: impl FnOnce(&mut BuildFences),
+) -> Option<(Command, Arc<AtomicBool>)> {
     let rulesets = ruleset().zip(ruleset());
     if skip_unless(rulesets.is_some(), LANDLOCK, "the kernel lacks Landlock") {
         return None;
@@ -174,21 +202,18 @@ fn confined(port: u16, scratch: u64, roots: &[&Path]) -> Option<(Command, Arc<At
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let private = Fences {
-        filesystem: private,
-        network: sockets(SeccompCmpOp::Eq, libc::AF_PACKET),
+    let mut fences = BuildFences {
+        private: Fences {
+            filesystem: private,
+            network: sockets(SeccompCmpOp::Eq, libc::AF_PACKET),
+        },
+        fallback: Fences {
+            filesystem: fallback,
+            network: sockets(SeccompCmpOp::Ne, libc::AF_UNIX),
+        },
     };
-    let fallback = Fences {
-        filesystem: fallback,
-        network: sockets(SeccompCmpOp::Ne, libc::AF_UNIX),
-    };
-    let flag = confine(
-        &mut command,
-        private,
-        fallback,
-        (scratch, &[]),
-        roots.iter().copied(),
-    );
+    edit(&mut fences);
+    let flag = confine(&mut command, fences, (scratch, &[]), roots.iter().copied());
     Some((command, flag.unwrap()))
 }
 
@@ -209,6 +234,7 @@ fn probe(command: &mut Command) -> io::Result<(String, BTreeMap<String, String>)
     Ok((stderr, fields))
 }
 
+#[track_caller]
 fn check(fields: &BTreeMap<String, String>, expected: &[(&str, &str)]) {
     for (key, value) in expected {
         let actual = fields.get(*key).map(String::as_str);
@@ -222,7 +248,8 @@ fn check(fields: &BTreeMap<String, String>, expected: &[(&str, &str)]) {
 fn a_covered_root_runs_the_child_under_deny_all() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let Some((mut command, fallback)) = confined(port, SCRATCH, &[Path::new("/tmp")]) else {
+    let Some((mut command, fallback)) = confined(port, SCRATCH, &[Path::new("/tmp")], |_| ())
+    else {
         return;
     };
     assert!(
@@ -242,7 +269,7 @@ fn a_covered_root_runs_the_child_under_deny_all() {
 #[test]
 fn a_failed_private_setup_retries_under_deny_all() {
     let scratch = SCRATCH | u64::from(ll::LANDLOCK_ACCESS_FS_REFER);
-    let Some((mut command, fallback)) = confined(0, scratch, &[]) else {
+    let Some((mut command, fallback)) = confined(0, scratch, &[], |_| ()) else {
         return;
     };
     let what = "the fallback is chosen before fork: a checkout under /tmp or /dev/shm, or no account entry";
@@ -257,15 +284,14 @@ fn a_failed_private_setup_retries_under_deny_all() {
     check(&fields, &[("inet", &libc::EACCES.to_string())]);
 }
 
-/// A network socket on stdio refuses exec in private mode and in the fallback.
-#[test]
-fn a_network_socket_on_stdin_refuses_exec_in_both_modes() {
-    let Some((mut command, fallback)) = confined(0, SCRATCH, &[]) else {
+/// Spawn the child with `stdio` attached in private mode, then in the
+/// fallback: each spawn must refuse exec with EACCES.
+#[track_caller]
+fn refused_in_both_modes(stdio: impl FnOnce(&mut Command) -> &mut Command) {
+    let Some((mut command, fallback)) = confined(0, SCRATCH, &[], |_| ()) else {
         return;
     };
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    command.stdin(OwnedFd::from(stream));
+    stdio(&mut command);
     for mode in ["private", "fallback"] {
         let spawned = command.spawn().map(|mut child| child.wait());
         let error = spawned.expect_err(mode);
@@ -274,14 +300,77 @@ fn a_network_socket_on_stdin_refuses_exec_in_both_modes() {
     }
 }
 
+/// A network socket on stdin or on stdout refuses exec in private mode and in
+/// the fallback.
+#[test]
+fn a_network_socket_on_stdin_or_stdout_refuses_exec_in_both_modes() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let socket = || OwnedFd::from(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+    refused_in_both_modes(|command| command.stdin(socket()));
+    refused_in_both_modes(|command| command.stdout(socket()));
+}
+
+/// A terminal on stdin refuses exec in private mode and in the fallback.
+#[test]
+fn a_terminal_on_stdin_refuses_exec_in_both_modes() {
+    let (mut controller, mut terminal) = (-1, -1);
+    // SAFETY: two live outputs; no name, termios or window size.
+    let opened = unsafe {
+        libc::openpty(
+            &mut controller,
+            &mut terminal,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(opened, 0, "{}", io::Error::last_os_error());
+    // SAFETY: openpty just returned both descriptors; nothing else owns them.
+    let (_controller, terminal) = unsafe {
+        (
+            OwnedFd::from_raw_fd(controller),
+            OwnedFd::from_raw_fd(terminal),
+        )
+    };
+    refused_in_both_modes(|command| command.stdin(terminal));
+}
+
+/// Spawn the child in the fallback after `edit` breaks a fence: the spawn
+/// must refuse exec with `errno`.
+#[track_caller]
+fn fallback_refused(errno: i32, edit: impl FnOnce(&mut BuildFences)) {
+    let Some((mut command, fallback)) = confined(0, SCRATCH, &[], edit) else {
+        return;
+    };
+    fallback.store(true, Ordering::Relaxed);
+    let spawned = command.spawn().map(|mut child| child.wait());
+    let error = spawned.expect_err("the fallback ran");
+    assert_eq!(error.raw_os_error(), Some(errno), "{error}");
+}
+
+/// A fallback fence that cannot be installed refuses exec. A descriptor that
+/// is not a Landlock ruleset fails `landlock_restrict_self` with EBADFD. An
+/// empty seccomp program fails with EACCES before it sets no_new_privs; were
+/// that error ignored, Landlock would refuse with EPERM instead.
+#[test]
+fn a_fallback_fence_that_cannot_be_installed_refuses_exec() {
+    fallback_refused(libc::EBADFD, |fences| {
+        fences.fallback.filesystem = File::open("/").unwrap().into();
+    });
+    fallback_refused(libc::EACCES, |fences| {
+        fences.fallback.network = BpfProgram::new();
+    });
+}
+
 /// Private mode: its own network namespace with loopback only, so the parent's
-/// listener is unreachable; a private writable /tmp while /var/tmp stays
-/// fenced; one-line account files; and a fresh devpts holding only `ptmx`.
+/// listener is unreachable, under its own seccomp program; a private writable
+/// /tmp and /dev/shm while /var/tmp stays fenced; a fresh devpts holding only
+/// `ptmx`; the caller's own uid; and one-line account files.
 #[test]
 fn private_mode_isolates_loopback_scratch_accounts_and_ptys() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let Some((mut command, fallback)) = confined(port, SCRATCH, &[]) else {
+    let Some((mut command, fallback)) = confined(port, SCRATCH, &[], |_| ()) else {
         return;
     };
     // The private tmpfs mounts would hide a test binary under them, and a
@@ -306,14 +395,35 @@ fn private_mode_isolates_loopback_scratch_accounts_and_ptys() {
         result => result.unwrap(),
     };
     assert!(stderr.starts_with(PRIVATE), "{stderr}");
+    // A host mount granted in place of a fresh one keeps the host's device id,
+    // however many PTYs the host has open.
+    for (key, path) in [
+        ("tmp_dev", "/tmp"),
+        ("shm_dev", "/dev/shm"),
+        ("pts_dev", "/dev/pts"),
+    ] {
+        let host = std::fs::metadata(path).unwrap().dev();
+        let child = fields.get(key).and_then(|id| id.parse::<u64>().ok());
+        assert!(
+            child.is_some_and(|id| id != host),
+            "{key}: the host's {path} is {host}, in {fields:?}"
+        );
+    }
     let (eacces, refused) = (libc::EACCES.to_string(), libc::ECONNREFUSED.to_string());
+    // SAFETY: no arguments, and it cannot fail.
+    let euid = unsafe { libc::geteuid() }.to_string();
     check(
         &fields,
         &[
             ("inet", "0"),
             ("connect", &refused),
+            // The private program's EACCES. Without it the capability check
+            // answers EPERM: exec drops the namespace's capabilities.
+            ("packet", &eacces),
             ("tmp", "0"),
             ("var_tmp", &eacces),
+            ("shm", "0"),
+            ("euid", &euid),
             ("passwd", "1"),
             ("group", "1"),
             ("pts", "ptmx"),

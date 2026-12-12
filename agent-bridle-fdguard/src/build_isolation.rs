@@ -113,11 +113,20 @@ pub const FALLBACK: &str = "Build isolation: deny-all fallback; loopback, privat
 /// and the seccomp network program it applies.
 pub struct Fences {
     /// The prepared Landlock ruleset; the child restricts itself to it last,
-    /// just before exec. In private mode it first adds its private mounts' rules.
+    /// just before exec.
     pub filesystem: OwnedFd,
-    /// The seccomp program, applied before the ruleset. The fallback child
-    /// shares the host network namespace, so its program must be the deny-all.
+    /// The seccomp program, applied before the ruleset.
     pub network: seccompiler::BpfProgram,
+}
+
+/// Both modes' fences, as one argument: every call site names each mode.
+pub struct BuildFences {
+    /// Private mode's fences. The child first adds its private mounts' rules
+    /// to the ruleset, and applies the program in its own network namespace.
+    pub private: Fences,
+    /// The fallback's fences. The fallback child shares the host network
+    /// namespace, so its program must be the deny-all.
+    pub fallback: Fences,
 }
 
 /// Install the prepared filesystem fence after new user, network and mount
@@ -143,8 +152,7 @@ pub struct Fences {
 /// build but never widens a grant.
 pub fn confine<'a>(
     command: &mut Command,
-    private: Fences,
-    fallback: Fences,
+    fences: BuildFences,
     (scratch_access, private_scratch): (u64, &[PathBuf]),
     roots: impl Iterator<Item = &'a Path>,
 ) -> io::Result<Arc<AtomicBool>> {
@@ -212,7 +220,7 @@ pub fn confine<'a>(
                 }
             }
             let private_mode = !child_fallback.load(Ordering::Relaxed);
-            let ruleset = private.filesystem.as_raw_fd();
+            let ruleset = fences.private.filesystem.as_raw_fd();
             if private_mode
                 && namespace(&uid_map, &gid_map)
                     .and_then(|()| private_filesystems(ruleset, scratch_access, &empty_dirs))
@@ -228,7 +236,11 @@ pub fn confine<'a>(
                 // the parent retries with a fresh child under deny-all.
                 return Err(io::Error::from_raw_os_error(RETRY_DENY_ALL));
             }
-            let fences = if private_mode { &private } else { &fallback };
+            let fences = if private_mode {
+                &fences.private
+            } else {
+                &fences.fallback
+            };
             seccompiler::apply_filter(&fences.network)
                 .map_err(|_| io::Error::from_raw_os_error(libc::EACCES))?;
             restrict(fences.filesystem.as_raw_fd())?;
