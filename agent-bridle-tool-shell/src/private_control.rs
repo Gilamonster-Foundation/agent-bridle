@@ -468,6 +468,24 @@ fn verify_parent(
     post: Result<ParentSnapshot, String>,
     frame: FrameCredentials,
 ) -> Result<(), String> {
+    verify_parent_with(
+        pre,
+        post,
+        frame,
+        current_image,
+        #[cfg(target_os = "linux")]
+        nix::unistd::getuid().as_raw(),
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_parent_with(
+    pre: Result<ParentSnapshot, String>,
+    post: Result<ParentSnapshot, String>,
+    frame: FrameCredentials,
+    own_image: impl FnOnce() -> Result<ImageIdentity, String>,
+    #[cfg(target_os = "linux")] own_uid: u32,
+) -> Result<(), String> {
     let pre = pre?;
     let post = post?;
     if pre.ppid != post.ppid
@@ -482,14 +500,19 @@ fn verify_parent(
             pre.peer_pid, pre.ppid
         ));
     }
+    // Linux reports parent PID 0 for a launcher outside this PID namespace.
+    // This worker cannot name that process or check its image.
+    if pre.ppid <= 0 {
+        return Err("worker-control parent is outside this PID namespace".to_string());
+    }
     if let ImageIdentityState::Known(peer_image) = pre.image {
-        if current_image()? != peer_image {
+        if own_image()? != peer_image {
             return Err("worker-control parent image is not this executable".to_string());
         }
     }
     #[cfg(target_os = "linux")]
     {
-        if frame.pid != pre.peer_pid || frame.uid != nix::unistd::getuid().as_raw() {
+        if frame.pid != pre.peer_pid || frame.uid != own_uid {
             return Err("worker authority frame sender credentials do not match its parent".into());
         }
     }
@@ -707,6 +730,79 @@ fn set_cloexec(fd: &impl AsFd) -> Result<(), String> {
 mod tests {
     #[cfg(any(target_os = "linux", feature = "carried-coreutils"))]
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_credentials_match_the_parent() {
+        for (ppid, peer, sender, uid, accepted) in [
+            (21, 21, 21, 42, true),
+            (22, 21, 21, 42, false),
+            (21, 21, 22, 42, false),
+            (21, 21, 21, 43, false),
+        ] {
+            let snapshot = ParentSnapshot {
+                ppid,
+                peer_pid: peer,
+                image: ImageIdentityState::Unknown,
+            };
+            let result = verify_parent_with(
+                Ok(snapshot.clone()),
+                Ok(snapshot),
+                FrameCredentials { pid: sender, uid },
+                || panic!("unknown parent image needs no current-image lookup"),
+                42,
+            );
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "ppid={ppid} peer={peer} sender={sender} uid={uid}: {result:?}"
+            );
+        }
+    }
+
+    /// `getppid`, `SO_PEERCRED` and the frame's credentials all read 0 for a
+    /// launcher outside this PID namespace, and this worker cannot name its
+    /// image. Any same-uid process can be that launcher, so it is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_outside_the_pid_namespace_is_refused() {
+        let snapshot = ParentSnapshot {
+            ppid: 0,
+            peer_pid: 0,
+            image: ImageIdentityState::Unknown,
+        };
+        let result = verify_parent_with(
+            Ok(snapshot.clone()),
+            Ok(snapshot),
+            FrameCredentials { pid: 0, uid: 42 },
+            || panic!("an unknown parent image needs no current-image lookup"),
+            42,
+        );
+        assert!(result.is_err(), "an all-zero launcher was accepted");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn flat_launcher_keeps_image_and_snapshot_checks() {
+        let snapshot = ParentSnapshot {
+            ppid: 21,
+            peer_pid: 21,
+            image: ImageIdentityState::Known(ImageIdentity { dev: 7, ino: 11 }),
+        };
+        let frame = FrameCredentials { pid: 21, uid: 42 };
+        let verify = |post, image| {
+            verify_parent_with(Ok(snapshot.clone()), Ok(post), frame, || Ok(image), 42)
+        };
+        assert!(verify(snapshot.clone(), ImageIdentity { dev: 7, ino: 11 }).is_ok());
+        assert!(verify(snapshot.clone(), ImageIdentity { dev: 7, ino: 12 }).is_err());
+        assert!(verify(snapshot.clone(), ImageIdentity { dev: 8, ino: 11 }).is_err());
+        let mut changed = snapshot.clone();
+        changed.ppid = 22;
+        assert!(verify(changed, ImageIdentity { dev: 7, ino: 11 }).is_err());
+        let mut changed = snapshot.clone();
+        changed.peer_pid = 22;
+        assert!(verify(changed, ImageIdentity { dev: 7, ino: 11 }).is_err());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
