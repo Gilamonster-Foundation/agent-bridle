@@ -1,8 +1,8 @@
 //! Kernel proofs of `build_isolation::confine`'s pre-exec hook, through the
 //! public API: the deny-all fallback, the deny-all retry after a failed private
 //! setup, the stdio refusal, the refusal of a fallback fence that cannot be
-//! installed and, where user namespaces work, private mode. The child is this
-//! test binary's `child` fixture, which reports what it reached.
+//! installed and, where user namespaces work, private mode and its binds. The
+//! child is this test binary's `child` fixture, which reports what it reached.
 //!
 //! A leg whose prerequisite is missing skips. It fails instead when
 //! `BRIDLE_REQUIRE_LANDLOCK` is set (every leg) or `BRIDLE_REQUIRE_USERNS` is
@@ -11,7 +11,7 @@
 #![cfg(target_os = "linux")]
 
 use agent_bridle_fdguard::build_isolation::{
-    confine, BuildFences, Fences, FALLBACK, PRIVATE, RETRY_DENY_ALL,
+    confine, BuildFences, Fences, SameObjectBind, FALLBACK, PRIVATE, RETRY_DENY_ALL,
 };
 use linux_raw_sys::landlock as ll;
 use seccompiler::{
@@ -23,13 +23,16 @@ use std::fs::File;
 use std::io;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const PORT: &str = "BRIDLE_BUILD_ISOLATION_PORT";
+/// The path the child reports as `alias`: a bind leg's target.
+const ALIAS: &str = "BRIDLE_BUILD_ISOLATION_ALIAS";
 const LANDLOCK: &str = "BRIDLE_REQUIRE_LANDLOCK";
 const USERNS: &str = "BRIDLE_REQUIRE_USERNS";
 /// The rights the private /tmp and /dev/shm are granted.
@@ -43,13 +46,23 @@ const SCRATCH: u64 = (ll::LANDLOCK_ACCESS_FS_READ_FILE
 
 /// Not a test: the confined child. One `PROBE` line of errnos (0 for
 /// success), device ids, its effective uid, account line counts, the entries
-/// of /dev/pts and whether it could allocate a PTY.
+/// of /dev/pts, whether it could allocate a PTY, and the object at `ALIAS`
+/// with its mount's read-only, nosuid and nodev flags.
 #[test]
 #[ignore = "child-process entrypoint run by the legs below"]
 fn child() {
-    let Ok(port) = std::env::var(PORT) else {
+    let (Ok(port), Some(alias)) = (std::env::var(PORT), std::env::var_os(ALIAS)) else {
         return;
     };
+    let alias_id = std::fs::metadata(&alias).map_or(String::new(), |meta| object(&meta));
+    let alias_flags = std::ffi::CString::new(alias.as_bytes()).map_or(String::new(), |path| {
+        // SAFETY: a NUL-terminated path and zeroed storage of the type statvfs fills.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        match unsafe { libc::statvfs(path.as_ptr(), &mut stat) } {
+            0 => (stat.f_flag & (libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV)).to_string(),
+            _ => String::new(),
+        }
+    });
     fn errno<T>(result: io::Result<T>) -> i32 {
         result
             .err()
@@ -106,7 +119,7 @@ fn child() {
         }
     });
     println!(
-        "\nPROBE inet={} connect={} packet={packet} tmp={} var_tmp={} shm={} tmp_dev={} shm_dev={} pts_dev={} euid={euid} passwd={} group={} pts={} pty={pty}",
+        "\nPROBE inet={} connect={} packet={packet} tmp={} var_tmp={} shm={} tmp_dev={} shm_dev={} pts_dev={} euid={euid} passwd={} group={} pts={} pty={pty} alias={alias_id} alias_flags={alias_flags}",
         errno(UdpSocket::bind(("127.0.0.1", 0))),
         errno(TcpStream::connect((
             "127.0.0.1",
@@ -122,6 +135,19 @@ fn child() {
         lines("/etc/group"),
         pts.join(","),
     );
+}
+
+/// A file's object identity, `device:inode`.
+fn object(meta: &std::fs::Metadata) -> String {
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+
+/// A bind leg's target, outside the private /tmp: a file under this process's
+/// own directory in Cargo's per-target scratch.
+fn alias() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("build-isolation-{}", std::process::id()))
+        .join("target")
 }
 
 /// Whether to skip for a missing prerequisite. Fails instead when `required`
@@ -219,6 +245,7 @@ fn confined(
         .args(["--exact", "child", "--ignored", "--nocapture"])
         .env_clear()
         .env(PORT, port.to_string())
+        .env(ALIAS, alias())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -228,6 +255,7 @@ fn confined(
             filesystem: private,
             network: sockets(SeccompCmpOp::Eq, libc::AF_PACKET),
         },
+        private_binds: Vec::new(),
         fallback: Fences {
             filesystem: fallback,
             network: sockets(SeccompCmpOp::Ne, libc::AF_UNIX),
@@ -385,6 +413,34 @@ fn a_fallback_fence_that_cannot_be_installed_refuses_exec() {
     });
 }
 
+/// Run the child in private mode, which must say so on stderr: its `PROBE`
+/// fields, or `None` (skipped) where private mode cannot run here.
+fn private(command: &mut Command, fallback: &AtomicBool) -> Option<BTreeMap<String, String>> {
+    // The private tmpfs mounts would hide a test binary under them, and a
+    // checkout under them selects the fallback before fork.
+    let exe = std::env::current_exe().unwrap();
+    let hidden = ["/tmp", "/dev/shm"]
+        .iter()
+        .any(|root| exe.starts_with(root));
+    let what = "a checkout or test binary under /tmp or /dev/shm, or no account entry";
+    if skip_unless(!hidden && !fallback.load(Ordering::Relaxed), USERNS, what) {
+        return None;
+    }
+    let (stderr, fields) = match probe(command) {
+        Err(error) if error.raw_os_error() == Some(RETRY_DENY_ALL) => {
+            skip_unless(
+                false,
+                USERNS,
+                "unprivileged user namespaces are unavailable",
+            );
+            return None;
+        }
+        result => result.unwrap(),
+    };
+    assert!(stderr.starts_with(PRIVATE), "{stderr}");
+    Some(fields)
+}
+
 /// Private mode: its own network namespace with loopback only, so the parent's
 /// listener is unreachable, under its own seccomp program; a private writable
 /// /tmp and /dev/shm while /var/tmp stays fenced; a fresh devpts holding only
@@ -397,28 +453,9 @@ fn private_mode_isolates_loopback_scratch_accounts_and_ptys() {
     let Some((mut command, fallback)) = confined(port, SCRATCH, &[], |_| ()) else {
         return;
     };
-    // The private tmpfs mounts would hide a test binary under them, and a
-    // checkout under them selects the fallback before fork.
-    let exe = std::env::current_exe().unwrap();
-    let hidden = ["/tmp", "/dev/shm"]
-        .iter()
-        .any(|root| exe.starts_with(root));
-    let what = "a checkout or test binary under /tmp or /dev/shm, or no account entry";
-    if skip_unless(!hidden && !fallback.load(Ordering::Relaxed), USERNS, what) {
+    let Some(fields) = private(&mut command, &fallback) else {
         return;
-    }
-    let (stderr, fields) = match probe(&mut command) {
-        Err(error) if error.raw_os_error() == Some(RETRY_DENY_ALL) => {
-            skip_unless(
-                false,
-                USERNS,
-                "unprivileged user namespaces are unavailable",
-            );
-            return;
-        }
-        result => result.unwrap(),
     };
-    assert!(stderr.starts_with(PRIVATE), "{stderr}");
     // A host mount granted in place of a fresh one keeps the host's device id,
     // however many PTYs the host has open.
     for (key, path) in [
@@ -455,4 +492,55 @@ fn private_mode_isolates_loopback_scratch_accounts_and_ptys() {
             ("pty", "0"),
         ],
     );
+}
+
+/// Private mode attaches a bind's held source over its target in the child's
+/// own mount namespace: read-only, nosuid and nodev, so the child reaches the
+/// source's object under the target's name. The host's target is untouched,
+/// and the fallback child sees no binding. A source or target replaced after
+/// it was held fails the private setup, so the funnel's retry runs deny-all.
+#[test]
+fn private_mode_binds_only_the_held_source_over_its_target() {
+    let target = alias();
+    let directory = target.parent().unwrap();
+    let source = directory.join("source");
+    std::fs::create_dir_all(directory).unwrap();
+    std::fs::write(&source, "source").unwrap();
+    std::fs::write(&target, "target").unwrap();
+    let id = |path: &Path| object(&std::fs::metadata(path).unwrap());
+    let bound = |fences: &mut BuildFences| {
+        let held = |path: &Path| OwnedFd::from(File::open(path).unwrap());
+        let bind = SameObjectBind::new(&source, held(&source), &target, held(&target));
+        fences.private_binds.push(bind.unwrap());
+    };
+    let Some((mut command, fallback)) = confined(0, SCRATCH, &[], bound) else {
+        return;
+    };
+    let host_target = id(&target);
+    let Some(fields) = private(&mut command, &fallback) else {
+        return;
+    };
+    let attached = (libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV).to_string();
+    check(
+        &fields,
+        &[("alias", &id(&source)), ("alias_flags", &attached)],
+    );
+    assert_eq!(id(&target), host_target, "the bind reached the host");
+    fallback.store(true, Ordering::Relaxed);
+    let (stderr, fields) = probe(&mut command).unwrap();
+    assert!(stderr.starts_with(FALLBACK), "{stderr}");
+    check(&fields, &[("alias", &host_target)]);
+    for replaced in [&source, &target] {
+        let (mut command, _) = confined(0, SCRATCH, &[], bound).unwrap();
+        let replacement = directory.join("replacement");
+        std::fs::write(&replacement, "replacement").unwrap();
+        std::fs::rename(&replacement, replaced).unwrap();
+        let error = probe(&mut command).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(RETRY_DENY_ALL),
+            "{replaced:?} replaced after it was held: {error}"
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
 }
