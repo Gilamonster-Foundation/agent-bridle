@@ -37,6 +37,8 @@ pub struct InspectedCommand {
     /// pipeline/list separators. The inspection root always retains the exact
     /// complete source; a redirect written before the first word may begin just
     /// outside this best-effort stage slice.
+    /// A here-document's delimiter and body are not redirect targets here,
+    /// so they can fall outside the slice; the body is its redirect's `target`.
     pub source: String,
     /// Statically resolved executable/builtin name, when the node executes one.
     pub program: Option<String>,
@@ -77,8 +79,14 @@ pub enum RedirectOperation {
     DuplicateInput,
     /// Duplicate an output descriptor.
     DuplicateOutput,
-    /// Supply a here-document.
+    /// Supply a here-document whose body Brush expands (an unquoted
+    /// delimiter, as in `<<EOF`). Its parameter expansions, substitutions
+    /// and arithmetic run with the command; `constructs` lists the
+    /// substitutions and arithmetic.
     HereDocument,
+    /// Supply a here-document whose body is passed verbatim (a quoted
+    /// delimiter, as in `<<'EOF'`). Nothing in the body expands.
+    LiteralHereDocument,
     /// Supply a here-string.
     HereString,
     /// Redirect stdout and stderr together.
@@ -113,7 +121,8 @@ pub struct InspectedConstruct {
     pub source: String,
     /// Construct body without its outer delimiters.
     pub body: String,
-    /// Whether the construct occurs inside double quotes.
+    /// Whether the construct occurs inside double quotes or an expanding
+    /// here-document body. Either way, its output is not field-split.
     pub quoted: bool,
     /// Recursive command inspection for command substitutions. State-free
     /// arithmetic expansions have no nested command inventory and use `None`.
@@ -611,7 +620,15 @@ fn inspect_redirect(
             })
         }
         IoRedirect::HereDocument(fd, document) => {
-            if document.requires_expansion {
+            let operation = if document.requires_expansion {
+                // POSIX shells read `\<newline>` in an expanding body as a line
+                // continuation; Brush keeps it as text. Refuse rather than
+                // project one reading.
+                if document.doc.value.contains("\\\n") {
+                    return Err(ShellInspectionError::new(
+                        "cannot inspect expanding here-document: a backslash-newline continues the line in POSIX shells but is text in Brush",
+                    ));
+                }
                 // Heredoc quotes are literal characters, unlike argv words.
                 // Reuse the same parser as Brush's basic heredoc expansion;
                 // quoted delimiters leave the entire body opaque.
@@ -629,10 +646,13 @@ fn inspect_redirect(
                     constructs,
                     warnings,
                 )?;
-            }
+                RedirectOperation::HereDocument
+            } else {
+                RedirectOperation::LiteralHereDocument
+            };
             Ok(InspectedRedirect {
                 fd: *fd,
-                operation: RedirectOperation::HereDocument,
+                operation,
                 target: document.doc.value.clone(),
             })
         }
@@ -923,7 +943,7 @@ fn contains_nested_command_syntax(source: &str) -> bool {
 fn substitution_value_warning(source: &str, quoted: bool) -> String {
     if quoted {
         format!(
-            "substitution `{source}` has no inspectable value until its inner command source runs; double quotes preserve the captured output as one shell field"
+            "substitution `{source}` has no inspectable value until its inner command source runs; inside double quotes or a here-document body the captured output is not field-split or pathname-expanded"
         )
     } else {
         format!(
@@ -1697,7 +1717,7 @@ mod tests {
             inspected.commands[0].redirects,
             vec![InspectedRedirect {
                 fd: None,
-                operation: RedirectOperation::HereDocument,
+                operation: RedirectOperation::LiteralHereDocument,
                 target: body.to_owned(),
             }]
         );
@@ -1755,6 +1775,64 @@ mod tests {
             assert!(
                 inspect_shell(source).is_err(),
                 "must retain nested refusal: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn heredoc_operation_records_whether_the_body_expands() {
+        for (source, operation) in [
+            (
+                "cat <<'EOF'\n$TOKEN\nEOF\n",
+                RedirectOperation::LiteralHereDocument,
+            ),
+            (
+                "cat <<\"EOF\"\n$TOKEN\nEOF\n",
+                RedirectOperation::LiteralHereDocument,
+            ),
+            (
+                "cat <<\\EOF\n$TOKEN\nEOF\n",
+                RedirectOperation::LiteralHereDocument,
+            ),
+            ("cat <<EOF\n$TOKEN\nEOF\n", RedirectOperation::HereDocument),
+            (
+                "cat <<-EOF\n\t$TOKEN\n\tEOF\n",
+                RedirectOperation::HereDocument,
+            ),
+        ] {
+            let inspected = inspect_shell(source).expect(source);
+            let redirect = &inspected.commands[0].redirects[0];
+            assert_eq!(redirect.operation, operation, "{source:?}");
+            assert_eq!(redirect.target, "$TOKEN\n", "{source:?}");
+        }
+    }
+
+    #[test]
+    fn expanding_heredoc_refuses_what_it_cannot_project() {
+        for source in [
+            // An unmatched backquote does not parse as an expanding body.
+            "cat <<EOF\n`printf open\nEOF\n",
+            // POSIX shells join `$\` and `(printf ran)` into a substitution;
+            // Brush keeps the backslash-newline as text.
+            "cat <<EOF\n$\\\n(printf ran)\nEOF\n",
+        ] {
+            let error = inspect_shell(source).expect_err(source);
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot inspect expanding here-document"),
+                "{source:?}: {error}"
+            );
+        }
+        for source in [
+            "cat <<'EOF'\n`printf open\nEOF\n",
+            "cat <<'EOF'\n$\\\n(printf ran)\nEOF\n",
+        ] {
+            let inspected = inspect_shell(source).expect(source);
+            assert_eq!(
+                inspected.commands[0].redirects[0].operation,
+                RedirectOperation::LiteralHereDocument,
+                "{source:?}"
             );
         }
     }
