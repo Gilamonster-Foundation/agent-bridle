@@ -3554,10 +3554,12 @@ print(
         }
 
         /// The walk on held descriptors reaches the verdict of the walk by
-        /// name. On a host that is root-owned system Git; inside a user
-        /// namespace that hides host owners both refuse, because the overflow
-        /// uid is not root. A caller-owned file and a symlinked spelling are
-        /// refused everywhere.
+        /// name on the system Git: both accept it where root owns it, and both
+        /// refuse it inside a user namespace that hides host owners, because
+        /// the overflow uid is not root. The caller-owned file and the symlink
+        /// here sit under the temp dir, whose mode refuses them before a
+        /// leaf's owner is read; `the_rules_hold_on_real_files_seen_from_a_user_namespace`
+        /// pins the leaf's owner.
         #[test]
         fn the_held_walk_refuses_whatever_the_named_walk_refuses() {
             let dir = unique_dir("held-walk").canonicalize().unwrap();
@@ -3635,6 +3637,152 @@ print(
                 );
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Real files seen from a user and mount namespace, where host root
+        /// shows as the overflow uid and this test's own files show as root.
+        /// The child `chroot`s into a tree whose `/usr/bin/git`, `/sbin/git`
+        /// and `/libexec/git-core/git` are binds of the system Git, so root
+        /// does not own them there. Its `/usr/lib/git-core/git` is a copy that
+        /// root does own, as root owns every directory in the tree:
+        /// - a granted Git that root does not own lists no alias, though its
+        ///   alias is a root-owned copy of it;
+        /// - an alias that is the granted object itself is listed, whoever
+        ///   owns it;
+        /// - the held walk refuses a leaf that root does not own under
+        ///   root-owned directories, so that pair is never held.
+        ///
+        /// Skips unless `unshare -Urm` works, or fails when
+        /// `BRIDLE_REQUIRE_USERNS` is set.
+        #[test]
+        fn the_rules_hold_on_real_files_seen_from_a_user_namespace() {
+            const TREE: &str = "BRIDLE_GIT_ALIAS_TREE";
+            const BOUND: [&str; 3] = ["usr/bin/git", "sbin/git", "libexec/git-core/git"];
+            if let Some(tree) = std::env::var_os(TREE) {
+                use std::os::unix::fs::MetadataExt;
+                std::os::unix::fs::chroot(tree).unwrap();
+                std::env::set_current_dir("/").unwrap();
+                let path = std::path::Path::new;
+                let (granted, copy) = (path("/usr/bin/git"), path("/usr/lib/git-core/git"));
+                let owner = |path| {
+                    std::fs::symlink_metadata(path)
+                        .map_or_else(|error| error.to_string(), |meta| meta.uid().to_string())
+                };
+                let held = open_held_root_owned;
+                for (key, value) in [
+                    ("granted-owner", owner(granted)),
+                    ("copy-owner", owner(copy)),
+                    (
+                        "copy-chain-root-owned",
+                        ancestry_is_root_owned_and_unwritable(copy).to_string(),
+                    ),
+                    ("same-image", same_image(granted, copy).to_string()),
+                    (
+                        "listed-for-usr-bin-git",
+                        format!("{:?}", git_exec_path_binaries(granted)),
+                    ),
+                    (
+                        "listed-for-sbin-git",
+                        format!("{:?}", git_exec_path_binaries(path("/sbin/git"))),
+                    ),
+                    ("held-copy", held(copy).is_ok().to_string()),
+                    ("held-granted", held(granted).is_ok().to_string()),
+                    (
+                        "held-pair",
+                        hold_same_image(granted, copy).is_some().to_string(),
+                    ),
+                ] {
+                    println!("alias-tree {key} {value}");
+                }
+                return;
+            }
+            if rustix::process::geteuid().is_root() {
+                eprintln!("skipping: a user namespace does not hide root's own files from root");
+                return;
+            }
+            let probe = std::process::Command::new("unshare")
+                .args(["-Urm", "true"])
+                .output();
+            if !probe.as_ref().is_ok_and(|probe| probe.status.success()) {
+                assert!(
+                    std::env::var_os("BRIDLE_REQUIRE_USERNS").is_none(),
+                    "BRIDLE_REQUIRE_USERNS is set, but `unshare -Urm` failed: {probe:?}"
+                );
+                eprintln!("skipping: `unshare -Urm` failed here: {probe:?}");
+                return;
+            }
+            let Some(git) = system_git() else {
+                eprintln!("skipping: no git in a GIT_TRUSTED_DIRS location on this host");
+                return;
+            };
+            let tree = unique_dir("userns-tree");
+            for dir in ["usr/bin", "usr/lib/git-core", "sbin", "libexec/git-core"] {
+                std::fs::create_dir_all(tree.join(dir)).unwrap();
+            }
+            for dir in [
+                "",
+                "usr",
+                "usr/bin",
+                "usr/lib",
+                "usr/lib/git-core",
+                "sbin",
+                "libexec",
+                "libexec/git-core",
+            ] {
+                std::fs::set_permissions(tree.join(dir), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            std::fs::copy(&git, tree.join("usr/lib/git-core/git")).unwrap();
+            for bound in BOUND {
+                std::fs::write(tree.join(bound), b"").unwrap();
+            }
+            let output = std::process::Command::new("unshare")
+                .args(["-Urm", "sh", "-c"])
+                .arg(format!(
+                    r#"for bound in {}; do mount --bind "$1" "$2/$bound" || exit; done; exec "$3" --exact "$4" --nocapture --test-threads=1"#,
+                    BOUND.join(" ")
+                ))
+                .arg("sh")
+                .arg(&git)
+                .arg(&tree)
+                .arg(std::env::current_exe().unwrap())
+                .arg("sandbox::landlock_impl::git_exec_path_tests::the_rules_hold_on_real_files_seen_from_a_user_namespace")
+                .env(TREE, &tree)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&tree);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let context = format!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            assert!(output.status.success(), "the child failed:\n{context}");
+            // The harness's own `test … ...` can precede the first report.
+            let fields: std::collections::BTreeMap<&str, &str> = stdout
+                .lines()
+                .filter_map(|line| line.split_once("alias-tree ")?.1.split_once(' '))
+                .collect();
+            assert!(
+                fields.get("granted-owner").is_some_and(|uid| *uid != "0"),
+                "host root must not show as root:\n{context}"
+            );
+            for (key, expected) in [
+                // The copy and every directory are root's.
+                ("copy-owner", "0"),
+                ("copy-chain-root-owned", "true"),
+                ("same-image", "true"),
+                // A granted Git that root does not own lists no alias.
+                ("listed-for-usr-bin-git", "[]"),
+                // The granted object itself under another name is listed.
+                ("listed-for-sbin-git", r#"["/libexec/git-core/git"]"#),
+                // The held walk refuses a leaf that root does not own.
+                ("held-copy", "true"),
+                ("held-granted", "false"),
+                ("held-pair", "false"),
+            ] {
+                assert_eq!(
+                    fields.get(key).copied(),
+                    Some(expected),
+                    "{key}:\n{context}"
+                );
+            }
         }
     }
 
