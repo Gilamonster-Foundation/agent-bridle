@@ -415,7 +415,10 @@ fn a_fallback_fence_that_cannot_be_installed_refuses_exec() {
 
 /// Run the child in private mode, which must say so on stderr: its `PROBE`
 /// fields, or `None` (skipped) where private mode cannot run here.
-fn private(command: &mut Command, fallback: &AtomicBool) -> Option<BTreeMap<String, String>> {
+fn private(
+    command: &mut Command,
+    fallback: &AtomicBool,
+) -> Option<(String, BTreeMap<String, String>)> {
     // The private tmpfs mounts would hide a test binary under them, and a
     // checkout under them selects the fallback before fork.
     let exe = std::env::current_exe().unwrap();
@@ -438,7 +441,7 @@ fn private(command: &mut Command, fallback: &AtomicBool) -> Option<BTreeMap<Stri
         result => result.unwrap(),
     };
     assert!(stderr.starts_with(PRIVATE), "{stderr}");
-    Some(fields)
+    Some((stderr, fields))
 }
 
 /// Private mode: its own network namespace with loopback only, so the parent's
@@ -453,7 +456,7 @@ fn private_mode_isolates_loopback_scratch_accounts_and_ptys() {
     let Some((mut command, fallback)) = confined(port, SCRATCH, &[], |_| ()) else {
         return;
     };
-    let Some(fields) = private(&mut command, &fallback) else {
+    let Some((_, fields)) = private(&mut command, &fallback) else {
         return;
     };
     // A host mount granted in place of a fresh one keeps the host's device id,
@@ -517,9 +520,15 @@ fn private_mode_binds_only_the_held_source_over_its_target() {
         return;
     };
     let host_target = id(&target);
-    let Some(fields) = private(&mut command, &fallback) else {
+    let Some((stderr, fields)) = private(&mut command, &fallback) else {
         return;
     };
+    let banner = format!(
+        "Build isolation: {} bound read-only over {}.\n",
+        source.display(),
+        target.display()
+    );
+    assert!(stderr.contains(&banner), "{stderr}");
     let attached = (libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV).to_string();
     check(
         &fields,

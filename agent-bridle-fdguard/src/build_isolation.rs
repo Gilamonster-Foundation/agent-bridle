@@ -106,6 +106,9 @@ fn needs_fallback<'a, 'b>(
             })
 }
 
+/// Private mode's banner, written last before exec. Each bind the child
+/// attached adds a line after it:
+/// `Build isolation: <source> bound read-only over <target>.`
 pub const PRIVATE: &str = "Build isolation: private loopback only; private tmpfs /tmp (2 GiB) and /dev/shm (256 MiB); private devpts (64 PTYs); private account files; host process IDs remain visible and signalable; external networking unavailable.\n";
 pub const FALLBACK: &str = "Build isolation: deny-all fallback; loopback, private scratch and private PTYs unavailable; host process IDs remain visible and signalable. Local tests may fail because of this fence.\n";
 
@@ -223,6 +226,23 @@ pub fn confine<'a>(
     let child_fallback = Arc::clone(&use_fallback);
     let uid_map = format!("{uid} {uid} 1\n").into_bytes();
     let gid_map = format!("{gid} {gid} 1\n").into_bytes();
+    // A line per bind, written only once every bind is attached.
+    let private_banner =
+        fences
+            .private_binds
+            .iter()
+            .fold(PRIVATE.as_bytes().to_vec(), |mut banner, bind| {
+                for part in [
+                    b"Build isolation: ".as_slice(),
+                    bind.source.0.as_bytes(),
+                    b" bound read-only over ",
+                    bind.target.0.as_bytes(),
+                    b".\n",
+                ] {
+                    banner.extend_from_slice(part);
+                }
+                banner
+            });
     // SAFETY: the hook uses only raw syscalls, stack storage and preallocated
     // rules/maps. Owned rule fds outlive the hook and remain CLOEXEC. No locks,
     // allocation, environment mutation or Rust stdio occur after fork.
@@ -285,7 +305,11 @@ pub fn confine<'a>(
             seccompiler::apply_filter(&fences.network)
                 .map_err(|_| io::Error::from_raw_os_error(libc::EACCES))?;
             restrict(fences.filesystem.as_raw_fd())?;
-            let message = if private_mode { PRIVATE } else { FALLBACK };
+            let message = if private_mode {
+                private_banner.as_slice()
+            } else {
+                FALLBACK.as_bytes()
+            };
             libc::write(2, message.as_ptr().cast(), message.len());
             Ok(())
         });
