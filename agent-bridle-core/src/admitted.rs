@@ -270,12 +270,14 @@ impl AdmittedFence {
     /// to `project` what it will actually install for those caveats, then
     /// refuses unless ALL hold:
     ///
-    /// 1. **L3 harness-disjoint:** the backend-declared runtime closure touches
-    ///    no harness-private store and no undecidable axis
+    /// 1. **L3 harness-disjoint:** the runtime closure — the backend-declared
+    ///    closure plus the declared `closure`'s `fs_read` entries — touches no
+    ///    harness-private store and no undecidable axis
     ///    ([`closure_is_harness_disjoint`]).
     /// 2. **L3 scope (ruleset grain):** the backend's *resolved* authority — the
     ///    conservative upper bound on what the installed fence permits a hostile
-    ///    child — is `⊆ delegated ∪ runtime_closure` over the resolved lattice
+    ///    child — is `⊆ delegated ∪ runtime_closure`, with the closure of item 1
+    ///    (ADR 0002 INV-BOUND), over the resolved lattice
     ///    ([`admit`]). This is the #317 fix: the operand is the backend's real
     ///    projection ([`BackendProjection`]), not `from_delegated(mechanism_caveats)`,
     ///    so authority the ruleset installs beyond the grant (Landlock's

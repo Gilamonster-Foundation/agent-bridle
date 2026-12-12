@@ -1127,7 +1127,7 @@ impl ConfinedCommand {
                         // ACEs: they are real host-side fs widenings, so preserve their
                         // declared named closure for admission without borrowing the
                         // backend's ordinary fs/exec projection.
-                        let mut projection = trusted_worker_projection(
+                        return trusted_worker_projection(
                             &effective,
                             kind,
                             !self
@@ -1140,12 +1140,6 @@ impl ConfinedCommand {
                                 runtime_closure: sandbox.runtime_closure(mechanism_caveats),
                             },
                         );
-                        // The worker's read-only resource directories are in the
-                        // mechanism fs_read and the OS fence, so the projection
-                        // states them too; admission counts them as declared closure.
-                        let read = crate::ResolvedScope::from_scope(&mechanism_caveats.fs_read);
-                        projection.resolved.fs_read = projection.resolved.fs_read.union(&read);
-                        return projection;
                     }
 
                     // The backend's CONSERVATIVE projection of what it will actually
@@ -1219,11 +1213,23 @@ impl ConfinedCommand {
             private_build_scratch,
             // Already consumed above into `sandbox` via `best_available_sandbox`.
             sandbox_policy: _,
-            worker_read_resources: _,
+            worker_read_resources,
             // Consulted only on the `spawn_tokio` path, not this sync `spawn`.
             #[cfg(all(unix, feature = "spawn-tokio"))]
                 private_hosts: _,
         } = self;
+        // PrivateBuild must see the declared roots, and the executable their
+        // aliases name, whatever the caveats say: one under a temporary
+        // directory selects the fallback, which keeps the host's view of it.
+        let build_inputs: Vec<PathBuf> = if worker_read_resources.is_empty() {
+            Vec::new()
+        } else {
+            worker_read_resources
+                .iter()
+                .chain([&program])
+                .map(PathBuf::from)
+                .collect()
+        };
 
         let apply_admitted = admitted.clone();
         let spawned = std::thread::spawn(move || -> ToolResult<(Child, Option<BuildIsolation>)> {
@@ -1312,6 +1318,7 @@ impl ConfinedCommand {
                         .map(|image| (image.program.as_str(), &image.file)),
                     &held_read_roots,
                     &private_build_scratch,
+                    &build_inputs,
                     crate::ApplyToken::core(),
                 )?
             } else {
@@ -1528,12 +1535,23 @@ impl SandboxedWorker {
     /// Declare read-only directories of aliases for this fixed worker executable.
     ///
     /// Each must be an absolute path to an existing directory that is empty or
-    /// holds only symlinks resolving to the exact current executable: arbitrary
-    /// files, subdirectories and other executables are refused. Roots must be outside all write authority and any
-    /// configured protected-root inventory. An unrestricted or unresolved write
-    /// grant refuses these resources. Validation occurs at spawn; the caller must
-    /// retain the directories unchanged for the worker's lifetime. No execution
-    /// authority or model-facing ToolContext grant is added by this declaration.
+    /// holds only symlinks whose target is the current executable's canonical
+    /// path: files, subdirectories, chains, relative links and other targets
+    /// are refused. A root may neither contain nor lie under write authority
+    /// (the request's write grants, private-build scratch, configured device
+    /// sinks), nor may any ancestor of it or the executable, and it must be
+    /// outside any configured protected-root inventory. These checks compare
+    /// canonical paths, so they cannot see a bind mount or firmlink that names
+    /// a write root another way. An unrestricted or unresolved write grant
+    /// refuses these resources. Validation occurs at spawn; the caller must
+    /// retain the directories unchanged for the worker's lifetime.
+    ///
+    /// When the request restricts `fs_read`, the roots reach the mechanism
+    /// caveats and the fence id. With `fs_read: All` they change neither,
+    /// because the applied fence is the same, but PrivateBuild still sees them:
+    /// a root or the executable under a temporary directory selects its
+    /// deny-all fallback. No execution authority or model-facing ToolContext
+    /// grant is added by this declaration.
     #[must_use]
     pub fn read_only_resources(mut self, roots: Vec<PathBuf>) -> Self {
         self.read_only_resources = roots;
@@ -1592,13 +1610,16 @@ impl SandboxedWorker {
         let executable = std::env::current_exe()
             .and_then(std::fs::canonicalize)
             .map_err(|error| ToolError::denied(format!("worker executable is invalid: {error}")))?;
+        // Read once, so validation and the spawn below cannot disagree.
+        let unbridled = crate::is_unbridled();
         let worker_read_resources = canonical_worker_read_resources(
             &self.read_only_resources,
-            if crate::is_unbridled() {
+            if unbridled {
                 &crate::Scope::All
             } else {
                 &request_caveats.fs_write
             },
+            &self.private_build_scratch,
             &executable,
             &self.sandbox_policy,
         )?;
@@ -1647,7 +1668,7 @@ impl SandboxedWorker {
         }
         command.worker_read_resources = worker_read_resources;
 
-        let mut confined = if crate::is_unbridled() {
+        let mut confined = if unbridled {
             command.spawn_authorized(cx, Caveats::top(), SpawnAuthority::TrustedWorker)
         } else {
             // No user-namespace precondition: a thread under a Landlock
@@ -1694,6 +1715,7 @@ impl SandboxedWorker {
 fn canonical_worker_read_resources(
     resources: &[PathBuf],
     writable: &crate::Scope<String>,
+    scratch: &[PathBuf],
     executable: &Path,
     policy: &SandboxPolicy,
 ) -> ToolResult<BTreeSet<String>> {
@@ -1705,7 +1727,7 @@ fn canonical_worker_read_resources(
             "read-only worker resources require bounded write authority",
         ));
     };
-    let write_roots = write_grants
+    let mut write_roots = write_grants
         .iter()
         .map(|grant| {
             let path = Path::new(grant);
@@ -1721,10 +1743,39 @@ fn canonical_worker_read_resources(
             })
         })
         .collect::<ToolResult<Vec<_>>>()?;
-    let protected_roots = if policy.named_root_protected_roots.is_some() {
-        policy.resolve_named_root_protected_roots()?
-    } else {
-        BTreeSet::new()
+    // Write authority beyond the request's grant: private-build scratch, which
+    // private mode recreates empty and writable, and the device sinks. Each
+    // counts only where it exists, as in the fence and the mode choice.
+    write_roots.extend(
+        scratch
+            .iter()
+            .cloned()
+            .chain(
+                policy
+                    .device_sink_paths
+                    .resolve()
+                    .into_iter()
+                    .map(PathBuf::from),
+            )
+            .filter_map(|path| path.canonicalize().ok()),
+    );
+    // Every alias names the executable, so it must be as fixed as they are.
+    if write_roots
+        .iter()
+        .any(|write| executable.starts_with(write))
+    {
+        return Err(ToolError::denied(
+            "the worker executable lies under write authority",
+        ));
+    }
+    let protected_roots = match &policy.named_root_protected_roots {
+        None => BTreeSet::new(),
+        Some(inventory) if inventory.is_empty() => {
+            return Err(ToolError::denied(
+                "worker resources cannot be checked against an empty protected-root inventory",
+            ));
+        }
+        Some(_) => policy.resolve_named_root_protected_roots()?,
     };
     let mut roots = BTreeSet::new();
     for resource in resources {
@@ -1787,14 +1838,13 @@ fn canonical_worker_read_resources(
                     "cannot inspect worker resource entry type: {error}"
                 ))
             })?;
+            // One absolute hop to the canonical executable. A chain, a relative
+            // link or /proc/self/exe resolves through paths it does not fix.
             if !file_type.is_symlink()
-                || !entry
-                    .path()
-                    .canonicalize()
-                    .is_ok_and(|target| target == executable)
+                || !std::fs::read_link(entry.path()).is_ok_and(|target| target == executable)
             {
                 return Err(ToolError::denied(
-                    "worker resources permit only flat aliases of the current executable",
+                    "worker resources hold only direct symlinks to the current executable",
                 ));
             }
         }
@@ -1840,7 +1890,7 @@ mod read_resource_tests {
         std::env::current_exe().unwrap().canonicalize().unwrap()
     }
     fn resolve(roots: &[PathBuf], writable: Scope<String>) -> ToolResult<BTreeSet<String>> {
-        canonical_worker_read_resources(roots, &writable, &exe(), &SandboxPolicy::default())
+        canonical_worker_read_resources(roots, &writable, &[], &exe(), &SandboxPolicy::default())
     }
     fn only(path: &Path) -> Scope<String> {
         Scope::only([path.to_str().unwrap().to_owned()])
@@ -1945,6 +1995,7 @@ mod read_resource_tests {
             assert!(canonical_worker_read_resources(
                 std::slice::from_ref(&resource),
                 &Scope::only([]),
+                &[],
                 &std::env::current_exe().unwrap(),
                 &policy
             )
@@ -2052,6 +2103,7 @@ mod read_resource_tests {
         let error = canonical_worker_read_resources(
             std::slice::from_ref(&sink),
             &Scope::only([]),
+            &[],
             &exe(),
             &policy,
         )
@@ -2075,6 +2127,7 @@ mod read_resource_tests {
         let error = canonical_worker_read_resources(
             &[dir.dir("resource")],
             &Scope::only([]),
+            &[],
             &exe(),
             &policy,
         )

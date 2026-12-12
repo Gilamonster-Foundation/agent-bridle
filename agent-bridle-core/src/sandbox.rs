@@ -239,6 +239,11 @@ pub trait Sandbox: Send + Sync {
     /// flag permits ONE fresh-child deny-all retry after a namespace-only
     /// pre-exec failure; no program code has run at that point. Sealed by the
     /// [`ApplyToken`] like `apply`.
+    ///
+    /// `build_inputs` are paths the child must see as the host does, beyond
+    /// the scopes `effective` names; private build mode takes its fallback
+    /// when one lies under a private mount.
+    #[allow(clippy::too_many_arguments)]
     fn apply_to_command(
         &self,
         _command: &mut std::process::Command,
@@ -246,6 +251,7 @@ pub trait Sandbox: Send + Sync {
         worker: Option<(&str, &std::fs::File)>,
         held: &[HeldReadRoot],
         _private_scratch: &[std::path::PathBuf],
+        _build_inputs: &[std::path::PathBuf],
         token: crate::ApplyToken,
     ) -> ToolResult<Option<BuildPreparation>> {
         match worker {
@@ -2241,6 +2247,7 @@ pub(crate) mod landlock_impl {
             held: &[super::HeldReadRoot],
             command: Option<&mut std::process::Command>,
             private_scratch: &[std::path::PathBuf],
+            build_inputs: &[std::path::PathBuf],
         ) -> ToolResult<Option<super::BuildPreparation>> {
             let confine_net = super::net_fully_denied(effective);
             let private_build = confine_net
@@ -2260,6 +2267,7 @@ pub(crate) mod landlock_impl {
                 // Inspect the original request roots, including unresolved ones:
                 // dropping a missing grant here could hide a later build input.
                 // A granted program is an input too: the private /tmp would hide it.
+                // So is each caller-named input, which an `All` scope does not list.
                 let roots = [&effective.fs_read, &effective.fs_write, &effective.exec]
                     .into_iter()
                     .filter_map(|scope| match scope {
@@ -2267,7 +2275,8 @@ pub(crate) mod landlock_impl {
                         Scope::All => None,
                     })
                     .flatten()
-                    .map(std::path::Path::new);
+                    .map(std::path::Path::new)
+                    .chain(build_inputs.iter().map(std::path::PathBuf::as_path));
                 use agent_bridle_fdguard::build_isolation::{confine, BuildFences, Fences};
                 // Each program's socket rule is a denylist. Private mode denies
                 // AF_PACKET and keeps inet sockets, which reach only the new
@@ -2327,7 +2336,7 @@ pub(crate) mod landlock_impl {
         }
 
         fn apply(&self, effective: &Caveats, _token: crate::ApplyToken) -> ToolResult<()> {
-            self.apply_rules(effective, None, &[], None, &[])
+            self.apply_rules(effective, None, &[], None, &[], &[])
                 .map(|_| ())
         }
 
@@ -2337,7 +2346,7 @@ pub(crate) mod landlock_impl {
             held: &[super::HeldReadRoot],
             _token: crate::ApplyToken,
         ) -> ToolResult<()> {
-            self.apply_rules(effective, None, held, None, &[])
+            self.apply_rules(effective, None, held, None, &[], &[])
                 .map(|_| ())
         }
 
@@ -2349,7 +2358,7 @@ pub(crate) mod landlock_impl {
             held: &[super::HeldReadRoot],
             _token: crate::ApplyToken,
         ) -> ToolResult<()> {
-            self.apply_rules(effective, Some((program, image)), held, None, &[])
+            self.apply_rules(effective, Some((program, image)), held, None, &[], &[])
                 .map(|_| ())
         }
 
@@ -2360,9 +2369,17 @@ pub(crate) mod landlock_impl {
             worker: Option<(&str, &std::fs::File)>,
             held: &[super::HeldReadRoot],
             private_scratch: &[std::path::PathBuf],
+            build_inputs: &[std::path::PathBuf],
             _token: crate::ApplyToken,
         ) -> ToolResult<Option<super::BuildPreparation>> {
-            self.apply_rules(effective, worker, held, Some(command), private_scratch)
+            self.apply_rules(
+                effective,
+                worker,
+                held,
+                Some(command),
+                private_scratch,
+                build_inputs,
+            )
         }
 
         fn resolved_authority(
