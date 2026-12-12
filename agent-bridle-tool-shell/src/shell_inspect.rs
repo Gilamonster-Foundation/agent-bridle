@@ -620,6 +620,19 @@ fn inspect_redirect(
             })
         }
         IoRedirect::HereDocument(fd, document) => {
+            // Brush ends a quoted body at its delimiter with every quote
+            // character removed; POSIX shells remove quotes by context. Where
+            // the two differ, a line inside Brush's body ends a POSIX shell's
+            // body early and runs as a command. Refuse rather than project one.
+            let delimiter = &document.here_end.value;
+            if !document.requires_expansion
+                && posix_here_document_delimiter(delimiter).as_deref()
+                    != Some(brush_parser::unquote_str(delimiter).as_str())
+            {
+                return Err(ShellInspectionError::new(format!(
+                    "here-document delimiter `{delimiter}` is read differently by Brush and POSIX shells"
+                )));
+            }
             let operation = if document.requires_expansion {
                 // POSIX shells read `\<newline>` in an expanding body as a line
                 // continuation; Brush keeps it as text. Refuse rather than
@@ -934,6 +947,43 @@ fn parameter_reference(expression: &ParameterExpr) -> Option<(&Parameter, bool)>
         } => Some((parameter, *indirect)),
         ParameterExpr::VariableNames { .. } | ParameterExpr::MemberKeys { .. } => None,
     }
+}
+
+/// The delimiter a POSIX shell matches, after quote removal by context.
+/// `None` where shells disagree among themselves (`$'…'`, `$"…"`), and for
+/// backquotes, newlines and unclosed quotes.
+fn posix_here_document_delimiter(raw: &str) -> Option<String> {
+    if raw.contains(['`', '\n']) || raw.contains("$'") || raw.contains("$\"") {
+        return None;
+    }
+    let mut delimiter = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => delimiter.push(chars.next()?),
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => delimiter.push(c),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => {
+                        let escaped = chars.next()?;
+                        if !matches!(escaped, '$' | '`' | '"' | '\\') {
+                            delimiter.push('\\');
+                        }
+                        delimiter.push(escaped);
+                    }
+                    c => delimiter.push(c),
+                }
+            },
+            c => delimiter.push(c),
+        }
+    }
+    Some(delimiter)
 }
 
 fn contains_nested_command_syntax(source: &str) -> bool {
@@ -1744,6 +1794,8 @@ mod tests {
                     .as_deref(),
                 Some("printf")
             );
+            // A body's substitution output is not field-split or globbed.
+            assert!(construct.quoted, "{construct:?}");
         }
         assert_eq!(
             inspected.commands[0].redirects[0].operation,
@@ -1794,6 +1846,14 @@ mod tests {
                 "cat <<\\EOF\n$TOKEN\nEOF\n",
                 RedirectOperation::LiteralHereDocument,
             ),
+            (
+                "cat <<E\"O\"F\n$TOKEN\nEOF\n",
+                RedirectOperation::LiteralHereDocument,
+            ),
+            (
+                "cat <<E'O'F\n$TOKEN\nEOF\n",
+                RedirectOperation::LiteralHereDocument,
+            ),
             ("cat <<EOF\n$TOKEN\nEOF\n", RedirectOperation::HereDocument),
             (
                 "cat <<-EOF\n\t$TOKEN\n\tEOF\n",
@@ -1804,6 +1864,36 @@ mod tests {
             let redirect = &inspected.commands[0].redirects[0];
             assert_eq!(redirect.operation, operation, "{source:?}");
             assert_eq!(redirect.target, "$TOKEN\n", "{source:?}");
+        }
+    }
+
+    /// Brush ends a quoted body at its delimiter with every quote character
+    /// removed; POSIX shells remove quotes by context. Where the two differ,
+    /// bash and dash end `<<"a'b"` at `a'b` and run the next line, which the
+    /// Brush reading keeps inside the body. Each source below inspected as a
+    /// lone `cat` before this check.
+    #[test]
+    fn heredoc_delimiters_read_differently_by_posix_shells_fail_closed() {
+        for source in [
+            "cat <<\"a'b\"\na'b\nprintf hidden\nab\n",
+            "cat <<\"a\\b\"\na\\b\nprintf hidden\nab\n",
+            "cat <<'a\\b'\na\\b\nprintf hidden\nab\n",
+            "cat <<'a\"b'\na\"b\nprintf hidden\nab\n",
+            "cat <<-\"a'b\"\n\ta'b\n\tprintf hidden\n\tab\n",
+            // bash reads `$'EOF'` as `EOF`; dash and Brush as `$EOF`.
+            "cat <<$'EOF'\nEOF\nprintf hidden\n$EOF\n",
+        ] {
+            let error = inspect_shell(source).expect_err(source);
+            assert!(
+                error
+                    .to_string()
+                    .contains("is read differently by Brush and POSIX shells"),
+                "{source:?}: {error}"
+            );
+        }
+        for source in ["cat <<\"E\\\"O\"F\nE\"OF\n", "cat <<\"$EOF\"\n$EOF\n"] {
+            let inspected = inspect_shell(source).expect(source);
+            assert_eq!(inspected.commands.len(), 1, "{source:?}");
         }
     }
 

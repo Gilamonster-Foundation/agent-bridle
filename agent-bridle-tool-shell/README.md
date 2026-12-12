@@ -133,6 +133,12 @@ double-quoted word, except that quotes inside it stay literal characters. An
 expanding body that contains a backslash-newline fails closed, because POSIX
 shells continue the line there and Brush does not.
 
+A quoted delimiter must read the same in Brush and in POSIX shells. Brush
+removes every quote character from it, while POSIX shells remove quotes by
+context, so `<<"a'b"` ends at `ab` in Brush and at `a'b` in bash and dash. A
+delimiter the two read differently fails closed, as does one with `$'…'`,
+`$"…"`, a backquote or a newline.
+
 Static executable and literal-argument classification models Brush's runtime.
 Unquoted extended-glob patterns, later expanding brace groups, and
 array-assignment words are dynamic. Quoted or escaped parentheses remain literal.
