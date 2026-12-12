@@ -194,6 +194,12 @@ fn run_platform() {
         "restricted_exec_refuses_a_carried_utility_in_worker",
         restricted_exec_refuses_a_carried_utility_in_worker,
     );
+    #[cfg(feature = "carried-coreutils")]
+    run_async_case(
+        &runtime,
+        "restricted_descriptor_argument_refuses_a_carried_utility_in_worker",
+        restricted_descriptor_argument_refuses_a_carried_utility_in_worker,
+    );
     #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
     run_async_case(
         &runtime,
@@ -944,8 +950,39 @@ async fn restricted_exec_refuses_a_carried_utility_in_worker() {
     let denials = out["denials"].as_array().expect("denials");
     assert_eq!(denials.len(), 1, "{out}");
     assert_eq!(denials[0]["kind"], "exec", "{out}");
-    assert!(denials[0].to_string().contains("cat"), "{out}");
+    // The logical name: only the carried shim produces it, not a PATH `cat`.
+    assert_eq!(denials[0]["target"], "cat", "{out}");
     assert_eq!(out["stdout"], "status=126\n", "{out}");
+}
+
+/// A carried utility handed a raw `/dev/fd` path, as process substitution
+/// does, is refused at the open filter on the utility's behalf: one `open`
+/// denial for the path, and exit 126 naming the utility, as the fork did.
+#[cfg(feature = "carried-coreutils")]
+async fn restricted_descriptor_argument_refuses_a_carried_utility_in_worker() {
+    let out = tool()
+        .invoke(
+            serde_json::json!({ "cmd": "cat <(echo hi)\necho \"status=$?\"" }),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("invoke");
+    let denials = out["denials"].as_array().expect("denials");
+    assert_eq!(denials.len(), 1, "{out}");
+    assert_eq!(denials[0]["kind"], "open", "{out}");
+    assert!(
+        denials[0]["target"]
+            .as_str()
+            .is_some_and(|target| target.starts_with("/dev/fd/")),
+        "{out}"
+    );
+    assert_eq!(out["stdout"], "status=126\n", "{out}");
+    assert!(
+        out["stderr"]
+            .as_str()
+            .is_some_and(|stderr| stderr.contains("'cat'")),
+        "{out}"
+    );
 }
 
 /// A redirect outside the `fs_write` grant is refused at Brush's open filter
@@ -953,6 +990,14 @@ async fn restricted_exec_refuses_a_carried_utility_in_worker() {
 /// `fs_write` needs the kernel backend, or the tool refuses to spawn at all.
 #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
 async fn restricted_fs_write_denies_a_redirect_in_worker() {
+    if !agent_bridle_core::landlock_is_supported() {
+        assert!(
+            std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none(),
+            "BRIDLE_REQUIRE_LANDLOCK is set, but this kernel lacks Landlock"
+        );
+        eprintln!("skipping: kernel lacks Landlock");
+        return;
+    }
     let (granted, outside) = (unique_temp("write-granted"), unique_temp("write-outside"));
     std::fs::create_dir_all(&granted).expect("granted dir");
     std::fs::create_dir_all(&outside).expect("outside dir");

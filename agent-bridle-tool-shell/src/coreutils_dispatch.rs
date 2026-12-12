@@ -328,10 +328,11 @@ fn shim_execute<SE: ShellExtensions>(
                 .collect();
             let bundled_name = logical_carried_command(
                 &params.command.program().to_string_lossy(), &protocol_args,
-            ).ok_or_else(|| brush_core::Error::from(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "transformed carried command no longer identifies the authenticated utility protocol",
-            )))?;
+            ).ok_or_else(|| crate::caveat_interceptor::exec_denied(
+                &bundled_name,
+                "transformed carried command no longer identifies the authenticated utility protocol"
+                    .to_string(),
+            ))?;
             let identity_args = params.command.args()[3..].to_vec();
             let output: ExternalCmdOutput = async {
                 for arg in &identity_args {
@@ -345,7 +346,10 @@ fn shim_execute<SE: ShellExtensions>(
                                 path,
                                 path,
                                 FileOpenAccess::Read,
-                            ))?;
+                            ))
+                            .map_err(|error| {
+                                crate::caveat_interceptor::open_refuses_exec(&bundled_name, error)
+                            })?;
                     }
                 }
                 // Preserve the exact authorized env, cwd, argv0 and argv. Only

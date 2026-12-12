@@ -357,12 +357,23 @@ fn permission_error(reason: String) -> brush_core::Error {
 
 /// A refused exec reads as a command that cannot execute, so Brush exits 126
 /// and names the program, as it does for a non-executable file.
-fn exec_denied(program: &str, reason: String) -> brush_core::Error {
+pub(crate) fn exec_denied(program: &str, reason: String) -> brush_core::Error {
     brush_core::ErrorKind::FailedToExecuteCommand(
         program.to_owned(),
         std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason),
     )
     .into()
+}
+
+/// An open refused on an exec's behalf (its working directory, or a raw
+/// descriptor path a carried utility would read) refuses that exec: exit 126,
+/// naming the program. The `open` denial is already recorded. A terminating
+/// error (cancellation) is returned unchanged.
+pub(crate) fn open_refuses_exec(program: &str, error: brush_core::Error) -> brush_core::Error {
+    match error.as_io_error() {
+        Some(io) if !error.is_terminating() => exec_denied(program, io.to_string()),
+        _ => error,
+    }
 }
 
 fn cancelled_error(reason: String) -> brush_core::Error {
@@ -400,7 +411,9 @@ impl CmdExecFilter for CaveatInterceptor {
             .ok_or_else(|| {
                 deny("final executable requires an explicit absolute working directory")
             })?;
-        self.check_open(cwd, false)?;
+        self.check_open(cwd, false).map_err(|error| {
+            open_refuses_exec(&params.command.program().to_string_lossy(), error)
+        })?;
         if !params.command.env_clear() {
             return Err(deny(
                 "final executable must not inherit the worker's ambient environment",
@@ -878,6 +891,40 @@ mod tests {
             "{error}"
         );
         assert_eq!(drain(&sink).len(), 1);
+    }
+
+    /// A working directory outside `fs_read` refuses the exec as a command
+    /// that cannot execute (exit 126, naming the program), with the one `open`
+    /// denial recorded. Cancellation stays terminating.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_working_directory_refuses_the_exec_with_126() {
+        let shell = policy_test_shell().await;
+        let cwd = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory");
+        let (policy, sink) = interceptor_with_sink(Caveats {
+            fs_read: Scope::none(),
+            ..Caveats::top()
+        });
+        let mut command = brush_core::filter::ExternalCommand::new(cwd.join("fixture-program"));
+        command.clear_env();
+        command.set_current_dir(&cwd);
+        let params = ExternalCmdParams::new(&shell, command);
+        let error = policy.authorize_external_cmd(&params).await.unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                brush_core::ErrorKind::FailedToExecuteCommand(program, _)
+                    if program.ends_with("fixture-program")
+            ),
+            "{error}"
+        );
+        let recorded = drain(&sink);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, DenialKind::Open);
+        let cancelled = open_refuses_exec("cat", cancelled_error("cancelled".to_string()));
+        assert!(cancelled.is_terminating(), "{cancelled}");
     }
 
     #[tokio::test]

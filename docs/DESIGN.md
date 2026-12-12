@@ -181,8 +181,9 @@ Native L3 coverage is deliberately scope-shaped and reported per axis:
 **Second-layer hardening — the filters are necessary but not sufficient:** a
 builtin can replace or start a process, so the builtin set matters too.
 
-- **The `exec` builtin stays out of the confined builtin set.** In brush-ocap
-  0.6.0-rc.1 it passes `authorize_external_cmd`; the fork before it did not
+- **The `exec` builtin stays out of the confined builtin set.** In
+  brush-ocap-builtins 0.3.0-rc.1, which ships it, `exec` passes
+  `authorize_external_cmd`; the fork before it did not
   (under `exec=only{echo}`, `exec /usr/bin/touch MARKER` ran `touch` and
   replaced the host process image). It stays omitted because replacing the
   worker process would break the worker's framed response protocol. The
