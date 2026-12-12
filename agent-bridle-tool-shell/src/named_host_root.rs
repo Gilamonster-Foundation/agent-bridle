@@ -6,7 +6,9 @@ use agent_bridle_core::{Caveats, Scope};
 use brush_parser::ast::{Command, CommandPrefixOrSuffixItem, SeparatorOperator};
 use brush_parser::{Parser, ParserOptions};
 
-use crate::shell_inspect::{static_shell_word, ShellInspectionError, MAX_SOURCE_BYTES};
+use crate::shell_inspect::{
+    refuse_parser_panic, static_shell_word, ShellInspectionError, MAX_SOURCE_BYTES,
+};
 
 /// Lower one synchronous, literal, absolute command without evaluating it.
 ///
@@ -18,8 +20,15 @@ use crate::shell_inspect::{static_shell_word, ShellInspectionError, MAX_SOURCE_B
 ///
 /// # Errors
 ///
-/// Returns the normal parse error for malformed Brush syntax.
+/// Returns the normal parse error for malformed Brush syntax, and an error
+/// for a source that panics the parser.
 pub fn lower_named_host_root_command(
+    source: &str,
+) -> Result<Option<(String, Vec<String>)>, ShellInspectionError> {
+    refuse_parser_panic(|| lower_literal_command(source))
+}
+
+fn lower_literal_command(
     source: &str,
 ) -> Result<Option<(String, Vec<String>)>, ShellInspectionError> {
     // Keep large requests on the ordinary route, which owns its existing

@@ -182,7 +182,21 @@ impl std::error::Error for ShellInspectionError {}
 /// every `printf -v` form: Brush reparses that option's assignment target, so
 /// even an apparently simple target is outside this projection's safe subset.
 pub fn inspect_shell(cmd: &str) -> Result<ShellInspection, ShellInspectionError> {
-    inspect_shell_at_depth(cmd, 0)
+    refuse_parser_panic(|| inspect_shell_at_depth(cmd, 0))
+}
+
+/// brush-parser 0.4.0 panics on some sources, unwrapping an out-of-range
+/// number in a brace sequence or a tilde prefix. Refuse such a source rather
+/// than unwind into the caller. Under `panic = "abort"` the process aborts
+/// instead, so nothing runs either way.
+pub(crate) fn refuse_parser_panic<T>(
+    inspect: impl FnOnce() -> Result<T, ShellInspectionError> + std::panic::UnwindSafe,
+) -> Result<T, ShellInspectionError> {
+    std::panic::catch_unwind(inspect).unwrap_or_else(|_| {
+        Err(ShellInspectionError::new(
+            "the shell parser panicked on this source, so it cannot be inspected",
+        ))
+    })
 }
 
 /// Resolve exactly one literal argument with the inspector's existing word
@@ -208,13 +222,15 @@ pub fn literal_shell_word(source: &str) -> Result<String, ShellInspectionError> 
             "expected exactly one literal argument",
         ));
     }
-    static_shell_word(
-        &Word {
-            value: source.to_owned(),
-            loc: None,
-        },
-        &ParserOptions::default(),
-    )
+    refuse_parser_panic(|| {
+        static_shell_word(
+            &Word {
+                value: source.to_owned(),
+                loc: None,
+            },
+            &ParserOptions::default(),
+        )
+    })
 }
 
 fn inspect_shell_at_depth(
@@ -2281,6 +2297,24 @@ mod tests {
         let nested = format!("echo {}x{}", "${a:-".repeat(40), "}".repeat(40));
         let error = inspect_shell(&nested).expect_err("unbounded operand nesting");
         assert!(error.message().contains("maximum nesting depth"), "{error}");
+    }
+
+    /// brush-parser 0.4.0 unwraps out-of-range numbers in brace sequences
+    /// and tilde prefixes. Each row panicked the caller at f761402.
+    #[test]
+    fn parser_panics_are_refused() {
+        for source in [
+            "{1..99999999999999999999}",
+            "echo ~99999999999999999999999",
+            "echo ${a:-'${b:-~99999999999999999999999}'}",
+        ] {
+            let error = inspect_shell(source).expect_err("a parser panic must fail closed");
+            assert!(error.message().contains("panicked"), "`{source}`: {error}");
+        }
+        let error = literal_shell_word("{1..99999999999999999999}")
+            .expect_err("a parser panic must fail closed");
+        assert!(error.message().contains("panicked"), "{error}");
+        inspect_shell("echo still-usable").expect("the parser stays usable after a panic");
     }
 
     #[test]
