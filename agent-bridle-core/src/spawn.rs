@@ -303,31 +303,13 @@ impl TrustedWorkerControl {
         let (reported_pid, challenge) = decode_trusted_worker_hello(&hello)
             .map_err(|error| ToolError::denied(format!("invalid worker hello: {error}")))?;
         #[cfg(target_os = "linux")]
-        let pid = {
-            // The payload is not this process's child: its relay reaps it, and
-            // its number could then be reused. Its handle must be live, with
-            // the reported number, before and after procfs is read.
-            let payload = namespace.map(live_worker_payload).transpose()?;
-            let pid = verify_worker_hello(
-                child_pid,
-                payload,
-                reported_pid,
-                credentials,
-                rustix::process::getuid().as_raw(),
-                |pid| {
-                    use std::os::unix::fs::MetadataExt;
-                    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
-                    let image = std::fs::metadata(format!("/proc/{pid}/exe"))?;
-                    Ok((status, (image.dev(), image.ino()) == self.image))
-                },
-            )?;
-            if namespace.map(live_worker_payload).transpose()? != payload {
-                return Err(ToolError::denied(
-                    "worker payload changed during authentication",
-                ));
-            }
-            pid
-        };
+        let pid =
+            verify_live_worker_hello(child_pid, namespace, reported_pid, credentials, |pid| {
+                use std::os::unix::fs::MetadataExt;
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+                let image = std::fs::metadata(format!("/proc/{pid}/exe"))?;
+                Ok((status, (image.dev(), image.ino()) == self.image))
+            })?;
         #[cfg(target_os = "macos")]
         let pid = {
             if reported_pid != child_pid {
@@ -541,6 +523,33 @@ fn live_worker_payload(namespace: &BuildNamespace) -> ToolResult<u32> {
     if pid != namespace.payload_pid {
         return Err(ToolError::denied(
             "worker payload handle does not match its startup report",
+        ));
+    }
+    Ok(pid)
+}
+
+/// The relay can reap its payload during inspection. Its pidfd must still
+/// identify the reported process on both sides of the numeric procfs lookup.
+#[cfg(target_os = "linux")]
+fn verify_live_worker_hello(
+    child_pid: u32,
+    namespace: Option<&BuildNamespace>,
+    reported_pid: u32,
+    credentials: (u32, u32),
+    inspect: impl FnOnce(u32) -> ToolResult<(String, bool)>,
+) -> ToolResult<u32> {
+    let payload = namespace.map(live_worker_payload).transpose()?;
+    let pid = verify_worker_hello(
+        child_pid,
+        payload,
+        reported_pid,
+        credentials,
+        rustix::process::getuid().as_raw(),
+        inspect,
+    )?;
+    if namespace.map(live_worker_payload).transpose()? != payload {
+        return Err(ToolError::denied(
+            "worker payload changed during authentication",
         ));
     }
     Ok(pid)
@@ -1416,26 +1425,8 @@ impl ConfinedCommand {
                     // The hook holds this process's copy of the report sender.
                     drop(cmd);
                     let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
-                    // A private child always reports: the channel exists unless
-                    // the fallback was chosen before fork.
-                    let namespace = match (isolation, prepared.report) {
-                        (BuildIsolation::Private, Some(report)) => {
-                            BuildNamespace::receive(report, child.id()).map(Some)
-                        }
-                        (BuildIsolation::Private, None) => {
-                            Err(std::io::Error::other("private build has no startup report"))
-                        }
-                        (BuildIsolation::DenyAllFallback, _) => Ok(None),
-                    };
-                    match namespace {
-                        Ok(namespace) => (child, Some(isolation), namespace),
-                        Err(error) => {
-                            // The relay's death ends its namespace.
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(error.into());
-                        }
-                    }
+                    let namespace = BuildNamespace::from_spawn(&mut child, isolation, prepared.report)?;
+                    (child, Some(isolation), namespace)
                 }
                 None => (spawned?, None, None),
             };
