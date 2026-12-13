@@ -41,6 +41,33 @@ impl Drop for BuildNamespace {
 }
 
 impl BuildNamespace {
+    /// Finish a private spawn only with a validated report. On error the
+    /// caller must regain control only after its relay has been reaped.
+    pub(super) fn from_spawn(
+        child: &mut std::process::Child,
+        isolation: super::BuildIsolation,
+        report: Option<OwnedFd>,
+    ) -> io::Result<Option<Self>> {
+        let namespace = match (isolation, report) {
+            (super::BuildIsolation::Private, Some(report)) => {
+                Self::receive(report, child.id()).map(Some)
+            }
+            (super::BuildIsolation::Private, None) => {
+                Err(io::Error::other("private build has no startup report"))
+            }
+            (super::BuildIsolation::DenyAllFallback, _) => Ok(None),
+        };
+        match namespace {
+            Ok(namespace) => Ok(namespace),
+            Err(error) => {
+                // The relay's death ends its namespace.
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        }
+    }
+
     /// Read the relay's one record, after the spawn returned. `relay` is the
     /// spawned child's pid. The record was sent before the spawn could return,
     /// so nothing here waits: a missing record is refused, and so is a second
