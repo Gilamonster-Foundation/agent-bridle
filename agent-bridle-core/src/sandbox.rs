@@ -42,6 +42,10 @@ use std::sync::Arc;
 pub struct BuildPreparation {
     #[cfg(target_os = "linux")]
     pub(crate) fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The private PID namespace's startup report; `None` when the fallback
+    /// was chosen before fork.
+    #[cfg(target_os = "linux")]
+    pub(crate) report: Option<std::os::fd::OwnedFd>,
 }
 
 /// A read root the caller already HOLDS as a directory descriptor, for a
@@ -2282,7 +2286,7 @@ pub(crate) mod landlock_impl {
                 // AF_PACKET and keeps inet sockets, which reach only the new
                 // namespace's loopback. The fallback denies AF_INET, AF_INET6 and
                 // AF_PACKET, as DenyDirect does. Neither filters other families.
-                let fallback = confine(
+                let (fallback, report) = confine(
                     command.expect("private build requires a command"),
                     BuildFences {
                         private: Fences {
@@ -2300,7 +2304,7 @@ pub(crate) mod landlock_impl {
                     (kernel_handled(scratch_access).bits(), private_scratch),
                     roots,
                 )?;
-                return Ok(Some(super::BuildPreparation { fallback }));
+                return Ok(Some(super::BuildPreparation { fallback, report }));
             }
             let status = ruleset.restrict_self().map_err(landlock_denied)?;
 

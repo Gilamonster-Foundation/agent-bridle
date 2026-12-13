@@ -8,7 +8,7 @@ use brush_parser::ast::{
 use brush_parser::word::{
     self, Parameter, ParameterExpr, ParameterTransformOp, WordPiece, WordPieceWithSource,
 };
-use brush_parser::{Parser, ParserOptions};
+use brush_parser::{Parser, ParserOptions, SourceSpan};
 use serde::Serialize;
 
 const INSPECTION_SCHEMA_VERSION: u8 = 1;
@@ -149,9 +149,11 @@ pub struct ShellInspectionError {
 }
 
 impl ShellInspectionError {
+    /// Every refusal is built here, so the shell text it quotes is escaped
+    /// here, by [`escape_for_message`].
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
+            message: escape_for_message(&message.into()),
         }
     }
 
@@ -240,7 +242,7 @@ fn inspect_shell_at_depth(
     let mut nodes = Vec::new();
     let mut control_warnings = Vec::new();
     collect_inspection_nodes(&program, &mut nodes, &mut control_warnings)?;
-    refuse_here_tags_inside_words(&nodes, source, &options)?;
+    refuse_untiled_tokens(source, &here_document_tags(&nodes), &options, depth)?;
 
     let mut constructs = Vec::new();
     let mut warnings = control_warnings;
@@ -265,12 +267,23 @@ fn inspect_shell_at_depth(
         }
     }
 
+    // Warnings and descendant reasons quote shell text, and leave the
+    // inspector here, so they are escaped here, as refusals are.
+    for child in commands
+        .iter_mut()
+        .flat_map(|command| &mut command.descendant_execs)
+    {
+        child.reason = escape_for_message(&child.reason);
+    }
     Ok(ShellInspection {
         schema_version: INSPECTION_SCHEMA_VERSION,
         source: source.to_string(),
         commands,
         constructs,
-        warnings,
+        warnings: warnings
+            .iter()
+            .map(|warning| escape_for_message(warning))
+            .collect(),
     })
 }
 
@@ -644,9 +657,7 @@ fn inspect_redirect(
             if !is_plain_here_document_tag(&document.here_end, source) {
                 let tag = &document.here_end;
                 let written = source_between_words(tag, tag, source)
-                    .map_or_else(String::new, |written| {
-                        format!(" `{}`", escape_control_characters(&written))
-                    });
+                    .map_or_else(String::new, |written| format!(" `{written}`"));
                 return Err(ShellInspectionError::new(format!(
                     "here-document delimiter{written} is not a plain word, the only delimiter \
                      the inspector accepts"
@@ -718,13 +729,18 @@ fn inspect_word_constructs(
     constructs: &mut Vec<InspectedConstruct>,
     warnings: &mut Vec<String>,
 ) -> Result<(), ShellInspectionError> {
-    let pieces = word::parse(&word.value, options).map_err(|error| {
-        ShellInspectionError::new(format!(
-            "cannot inspect shell word `{}`: {error}",
-            word.value
-        ))
-    })?;
+    let pieces = parse_word(&word.value, options)?;
     inspect_word_pieces(&word.value, &pieces, false, depth, constructs, warnings)
+}
+
+/// Parse a shell word for inspection, as Brush renders it or as written.
+fn parse_word(
+    text: &str,
+    options: &ParserOptions,
+) -> Result<Vec<WordPieceWithSource>, ShellInspectionError> {
+    word::parse(text, options).map_err(|error| {
+        ShellInspectionError::new(format!("cannot inspect shell word `{text}`: {error}"))
+    })
 }
 
 fn inspect_word_pieces(
@@ -792,6 +808,18 @@ fn inspect_word_pieces(
                     ));
                 }
                 ensure_parameter_expansion_is_non_executing(expression)?;
+            }
+            // Brush's word parser reads `$(` as text when its tokenizer cannot
+            // find the substitution's end, as when a here-document's state
+            // crosses a later construct inside it. POSIX shells run it.
+            WordPiece::Text(text)
+                if text.ends_with('$')
+                    && (raw_word.get(piece_with_source.end_index..))
+                        .is_some_and(|rest| rest.starts_with('(')) =>
+            {
+                return Err(ShellInspectionError::new(
+                    "Brush reads a `$(` as text, where POSIX shells start a command substitution",
+                ));
             }
             WordPiece::Text(_)
             | WordPiece::SingleQuotedText(_)
@@ -968,19 +996,8 @@ fn parameter_reference(expression: &ParameterExpr) -> Option<(&Parameter, bool)>
     }
 }
 
-/// Refuses a here-document whose tag lies inside any other token of the
-/// source at this depth. Brush's tokenizer can take a token inside a `${…}`
-/// or `$(…)` as the tag, and a `<<` there as the operator: it ends
-/// `cat <<"${<<'EOF' }"` at `EOF` where bash and dash end it at
-/// `${<<'EOF' }`, and gives the one-line `echo $(cat <<'EOF')` a body that
-/// dash runs as commands. The spans come from the tokens, not the parse tree:
-/// after `; for` or `; y=(` the word that holds the tag becomes a for-loop
-/// name or an array element, and the tree keeps no span for either.
-fn refuse_here_tags_inside_words(
-    nodes: &[InspectNode<'_>],
-    source: &str,
-    options: &ParserOptions,
-) -> Result<(), ShellInspectionError> {
+/// The here-document tags of the simple commands among `nodes`.
+fn here_document_tags(nodes: &[InspectNode<'_>]) -> Vec<SourceSpan> {
     let mut tags = Vec::new();
     for node in nodes {
         if let InspectNode::Simple(simple) = node {
@@ -996,8 +1013,32 @@ fn refuse_here_tags_inside_words(
             }
         }
     }
-    if tags.is_empty() {
-        return Ok(());
+    tags
+}
+
+/// Refuses source whose Brush tokens do not tile it: a token inside another,
+/// or text outside every token that is more than blanks, a comment or a line
+/// continuation. While a here-document is pending, Brush's tokenizer moves the
+/// tokens inside a later `$(…)` or `${…}` on the operator's line out to the
+/// outer command (`cat <<EOF; echo "$(printf hidden)"` reports `printf` as an
+/// argument), and at a newline inside a `$(…)` it starts the body there (the
+/// line after `cat <<EOF $(true` is body text). POSIX shells read each
+/// construct whole. A tag inside another token is refused first, with the
+/// delimiter's message; the parse tree keeps no span for a for-loop name or an
+/// array element, so the spans come from the tokens. Each `$(…)` body is
+/// checked again as written: the inspector reads Brush's rendering of it,
+/// which keeps such a move but not its spans.
+fn refuse_untiled_tokens(
+    source: &str,
+    tags: &[SourceSpan],
+    options: &ParserOptions,
+    depth: usize,
+) -> Result<(), ShellInspectionError> {
+    // The as-written recursion below gets the inspector's depth limit too.
+    if depth > MAX_INSPECTION_DEPTH {
+        return Err(ShellInspectionError::new(format!(
+            "shell inspection exceeded the maximum nesting depth of {MAX_INSPECTION_DEPTH}"
+        )));
     }
     let tokens = brush_parser::tokenize_str_with_options(source, &options.tokenizer_options())
         .map_err(|error| ShellInspectionError::new(format!("malformed shell syntax: {error}")))?;
@@ -1014,27 +1055,109 @@ fn refuse_here_tags_inside_words(
             return Err(ShellInspectionError::new(format!(
                 "here-document delimiter lies inside the word `{}`, which is not a plain word, \
                  the only delimiter the inspector accepts",
-                escape_control_characters(slice_char_range(
-                    source,
-                    word.start.index,
-                    word.end.index
-                )?)
+                slice_char_range(source, word.start.index, word.end.index)?
             )));
+        }
+    }
+    let bytes: Vec<usize> = (source.char_indices().map(|(byte, _)| byte))
+        .chain([source.len()])
+        .collect();
+    let text = |start: usize, end: usize| {
+        (bytes.get(start).zip(bytes.get(end)))
+            .and_then(|(&start, &end)| source.get(start..end))
+            .ok_or_else(|| {
+                ShellInspectionError::new("tokenizer returned a source span outside the command")
+            })
+    };
+    let refuse_text_between = |start: usize, end: usize| {
+        let mut between = text(start, end)?;
+        // A line continuation's newline can start the next token's span.
+        if between.ends_with('\\') {
+            between = text(start, end + 1)?;
+        }
+        let blank = between.chars().all(|c| c == ' ' || c == '\t')
+            || brush_parser::tokenize_str_with_options(between, &options.tokenizer_options())
+                .is_ok_and(|tokens| tokens.is_empty());
+        if blank {
+            Ok(())
+        } else {
+            Err(ShellInspectionError::new(format!(
+                "`{}` lies outside every token Brush reads; POSIX shells read it where it \
+                 is written",
+                between.trim_matches([' ', '\t'])
+            )))
+        }
+    };
+    let mut spans: Vec<_> = (tokens.iter().map(brush_parser::Token::location))
+        .filter(|span| span.start.index < span.end.index)
+        .collect();
+    // A word sorts before the tokens inside it.
+    spans.sort_by_key(|span| (span.start.index, std::cmp::Reverse(span.end.index)));
+    let mut covered = 0;
+    for (index, span) in spans.iter().enumerate() {
+        if span.start.index < covered {
+            let word = spans[index - 1];
+            return Err(ShellInspectionError::new(format!(
+                "`{}` lies inside the word `{}`, but Brush reads it as a token of its own; \
+                 POSIX shells read the word whole",
+                text(span.start.index, span.end.index)?.trim_start(),
+                text(word.start.index, word.end.index)?.trim_start()
+            )));
+        }
+        refuse_text_between(covered, span.start.index)?;
+        covered = span.end.index;
+    }
+    refuse_text_between(covered, bytes.len() - 1)?;
+    for (index, token) in tokens.iter().enumerate() {
+        let brush_parser::Token::Word(_, span) = token else {
+            continue;
+        };
+        // A word before an empty token is a here-document body before its end
+        // tag: data, or inspected as written.
+        let next = tokens.get(index + 1).map(brush_parser::Token::location);
+        if next.is_some_and(|next| next.start.index == next.end.index) {
+            continue;
+        }
+        let written = text(span.start.index, span.end.index)?;
+        if written.contains("$(") {
+            refuse_untiled_substitutions(&parse_word(written, options)?, options, depth)?;
         }
     }
     Ok(())
 }
 
-/// Source text for a refusal message, as written except that each control
-/// character is escaped: a raw carriage return lets the rest of the message
-/// overwrite its start, and a raw newline splits it.
-fn escape_control_characters(text: &str) -> String {
+/// Checks each `$(…)` body in `pieces`, as written, with `refuse_untiled_tokens`.
+fn refuse_untiled_substitutions(
+    pieces: &[WordPieceWithSource],
+    options: &ParserOptions,
+    depth: usize,
+) -> Result<(), ShellInspectionError> {
+    for piece_with_source in pieces {
+        match &piece_with_source.piece {
+            WordPiece::DoubleQuotedSequence(nested)
+            | WordPiece::GettextDoubleQuotedSequence(nested) => {
+                refuse_untiled_substitutions(nested, options, depth)?;
+            }
+            WordPiece::CommandSubstitution(body) => {
+                refuse_untiled_tokens(body, &[], options, depth + 1)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A refusal or warning as written, except that every character `escape_debug`
+/// escapes, other than quotes and backslashes, is escaped: a raw carriage
+/// return lets the rest of the message overwrite its start, a raw newline
+/// splits it, and a bidirectional control such as U+202E reorders it. Its
+/// output is text it leaves alone, so escaping twice changes nothing.
+fn escape_for_message(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() {
-            escaped.extend(c.escape_debug());
-        } else {
-            escaped.push(c);
+        match c {
+            '\'' | '"' | '\\' => escaped.push(c),
+            _ => escaped.extend(c.escape_debug()),
         }
     }
     escaped
@@ -2028,7 +2151,7 @@ mod tests {
     /// No known source is refused by these three checks alone, so they are
     /// pinned directly: the text at the tag's span must be Brush's tag, follow
     /// `<<` or `<<-`, and end its word. A tag split from its word lies inside
-    /// that word, which `refuse_here_tags_inside_words` refuses first, and a
+    /// that word, which `refuse_untiled_tokens` refuses first, and a
     /// backslash-newline in or before the tag also fails the character check.
     #[test]
     fn plain_tag_is_brushs_tag_and_ends_its_word() {
@@ -2056,9 +2179,10 @@ mod tests {
     }
 
     /// A refusal quotes the delimiter, or the word that holds it, as written
-    /// except for control characters, which it escapes: a raw carriage return
-    /// lets the rest of the message overwrite its start, and a backslash-newline
-    /// splits it over two lines.
+    /// except for the characters `escape_debug` escapes, other than quotes and
+    /// backslashes: a raw carriage return lets the rest of the message
+    /// overwrite its start, a backslash-newline splits it over two lines, and a
+    /// right-to-left override reorders the rest of the line on display.
     #[test]
     fn heredoc_refusals_escape_the_text_they_quote() {
         for (source, quoted) in [
@@ -2070,10 +2194,112 @@ mod tests {
             ),
             // A plain quoted delimiter is quoted exactly as written.
             ("cat <<\"a'b\"\na'b\nprintf hidden\nab\n", r#"`"a'b"`"#),
+            (
+                "cat <<\"a\u{202e}b\"\nbody\na\u{202e}b\n",
+                r#"`"a\u{202e}b"`"#,
+            ),
         ] {
             let error = inspect_shell(source).expect_err(source).to_string();
             assert!(error.contains(quoted), "{error:?}");
-            assert!(!error.contains(char::is_control), "{error:?}");
+            let as_is = |c: char| matches!(c, '\'' | '"' | '\\') || c.escape_debug().eq([c]);
+            assert!(error.chars().all(as_is), "{error:?}");
+        }
+    }
+
+    /// Every refusal is escaped where it is built, so shell text quoted at any
+    /// site reaches the operator escaped. This site quoted it raw before.
+    #[test]
+    fn refusals_escape_shell_text_where_they_are_built() {
+        let error = inspect_shell("\"$x\u{202e}\n\" a").expect_err("dynamic name");
+        let error = error.to_string();
+        assert!(error.contains(r#"`"$x\u{202e}\n"`"#), "{error:?}");
+        assert!(!error.contains(['\u{202e}', '\n']), "{error:?}");
+    }
+
+    /// Warnings and descendant reasons are escaped where they leave the
+    /// inspector, as refusals are. These sites quoted the text raw before.
+    #[test]
+    fn warnings_escape_shell_text_where_they_leave_the_inspector() {
+        let substitution = inspect_shell("echo \"$(\nprintf '\u{202e}'\n)\"").unwrap();
+        let warnings = &substitution.warnings;
+        assert!(
+            warnings[0].contains(r"`$(\nprintf '\u{202e}'\n)`"),
+            "{warnings:?}"
+        );
+        let timeout = inspect_shell("timeout 5 'git\u{202e}\n' status").unwrap();
+        let reason = &timeout.commands[0].descendant_execs[0].reason;
+        assert!(reason.contains(r"`git\u{202e}\n`"), "{reason:?}");
+        assert!(timeout.warnings.contains(reason));
+        for text in warnings.iter().chain(&timeout.warnings) {
+            assert!(!text.contains(['\u{202e}', '\n']), "{text:?}");
+        }
+    }
+
+    /// While a here-document is pending, Brush's tokenizer reads a later `$(…)`
+    /// or `${…}` on the operator's line apart from POSIX shells: it moves the
+    /// tokens inside out to the outer command, or starts the body at a newline
+    /// inside it. Without these checks the inspector accepts each source and
+    /// does not report `printf`, which bash, dash and busybox run, except where
+    /// a comment says otherwise.
+    #[test]
+    fn heredoc_state_crossing_a_construct_fails_closed() {
+        let inside = "but Brush reads it as a token of its own";
+        let outside = "lies outside every token Brush reads";
+        for (source, refusal) in [
+            // The tokens inside become words of the outer command.
+            ("cat <<EOF; echo \"$(printf hidden)\"\nbody\nEOF\n", inside),
+            ("cat <<'EOF' && echo $(printf hidden)\nbody\nEOF\n", inside),
+            // The first runs it into a file name. In the second Brush passes
+            // `1` and `$(())` where POSIX shells pass `1`: a wrong argv.
+            ("cat <<EOF >\"$(printf hidden)\"\nbody\nEOF\n", inside),
+            ("cat <<EOF $((1))\nbody\nEOF\n", inside),
+            // The body starts inside the substitution.
+            ("cat <<EOF $(true\nprintf hidden\nEOF\n)\n", outside),
+            // The same inside an outer substitution: the first at depth 0, the
+            // others only as written, where the inspector's rendering of the
+            // body hides the move.
+            (
+                "echo $(cat <<EOF; echo \"$(printf hidden)\"\nbody\nEOF\n)\n",
+                outside,
+            ),
+            (
+                "x=$(cat <<EOF $(true\nprintf hidden\nEOF\n)\nbody\nEOF\n)\n",
+                outside,
+            ),
+            (
+                "echo \"$(cat <<EOF $(true\nprintf hidden\nEOF\n)\nbody\nEOF\n)\"\n",
+                outside,
+            ),
+            // In a backquote body and in an expanding body, at depth 1.
+            ("echo `cat <<EOF $(printf hidden)\nbody\nEOF\n`\n", inside),
+            (
+                "cat <<X\n$(cat <<EOF $(printf hidden)\nbody\nEOF\n)\nX\n",
+                inside,
+            ),
+            // Brush's tokenizer cannot find this substitution's end, so its
+            // word parser reads the `$(` as text.
+            (
+                "cat <<X\n$(printf hidden <<EOF $(\ntrue\n)\nbody\nEOF\n)\nX\n",
+                "Brush reads a `$(` as text",
+            ),
+        ] {
+            let error = inspect_shell(source).expect_err(source).to_string();
+            assert!(error.contains(refusal), "{source:?}: {error}");
+        }
+        for source in [
+            // A substitution before the operator or on a later line.
+            "echo $(printf a) && cat <<EOF\nbody\nEOF\n",
+            "cat <<EOF\nbody\nEOF\necho $(printf a)\n",
+            "git commit -m \"$(cat <<'EOF'\nsubject\n\nbody\nEOF\n)\"\n",
+            // A body is data, not a word: this one does not parse as a word.
+            "cat <<'EOF'\ndon't run $(this)\nEOF\n",
+            // Text outside every token: a comment, and a line continuation
+            // whose newline starts the next token.
+            "x=$(\n  echo a # c\n  echo b\n)\n",
+            "echo a # c",
+            "echo a \\\n b\n",
+        ] {
+            inspect_shell(source).expect(source);
         }
     }
 

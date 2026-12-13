@@ -19,6 +19,8 @@
 # and lib git_exec_path_tests and
 # private_build_keeps_declared_resources_and_their_executable_visible.
 # The CI lane requires the namespace controls to succeed.
+# brush_real's `private_build_worker_runs_as_its_namespaces_payload` is one of
+# them; Userns Proofs runs it with both REQUIRE flags.
 #
 # Do NOT bypass with --no-verify. If this fails, fix the issue.
 

@@ -41,11 +41,15 @@ use crate::{
     ConfinementMechanism, EnforcementFloor, RuntimeClosure, SandboxKind, SandboxPolicy,
     ToolContext, ToolError, ToolResult,
 };
+#[cfg(target_os = "linux")]
+mod build_namespace;
 mod launch;
 #[cfg(test)]
 mod resource_test_dir;
 mod worker_authority;
 mod worker_image;
+#[cfg(target_os = "linux")]
+pub use build_namespace::{BuildNamespace, BUILD_TEARDOWN_BOUND};
 pub use launch::{AppliedFence, ConfinedLaunch, FencedCommand, LaunchPlan, LaunchRefusal};
 pub use worker_authority::WorkerAuthority;
 use worker_image::WorkerImage;
@@ -113,6 +117,12 @@ pub struct ConfinedChild {
     /// The effective build isolation; `None` unless the child was spawned
     /// under `ChildNetworkPolicy::PrivateBuild` on Linux.
     pub build_isolation: Option<BuildIsolation>,
+    /// The private build's PID namespace, `Some` exactly when
+    /// `build_isolation` is `Private`. `child` is then the relay, outside the
+    /// namespace. Dropping this kills every process in the namespace, so keep
+    /// it as long as the child.
+    #[cfg(target_os = "linux")]
+    pub build_namespace: Option<BuildNamespace>,
 }
 
 /// A confined child together with **every** fence whose lifetime brackets it.
@@ -138,6 +148,10 @@ pub struct ManagedSpawn {
     /// engaged one. The receiver owns it and **must** finalize it with
     /// [`crate::ProxyHandle::shutdown_and_join`] before publishing a terminal.
     pub proxy: Option<crate::net_proxy::ProxyHandle>,
+    /// The private build's PID namespace, as on [`ConfinedChild`]. The
+    /// receiver keeps it until the execution is quiescent.
+    #[cfg(target_os = "linux")]
+    pub build_namespace: Option<BuildNamespace>,
 }
 
 /// A fixed internal worker together with its take-once parent control channel.
@@ -158,6 +172,10 @@ pub struct SandboxedWorkerChild {
     pub mechanism: ConfinementMechanism,
     /// The worker's effective build isolation, as on [`ConfinedChild`].
     pub build_isolation: Option<BuildIsolation>,
+    /// The worker's PID namespace, as on [`ConfinedChild`]. In a private build
+    /// the worker is the namespace's payload, which authentication checks.
+    #[cfg(target_os = "linux")]
+    pub build_namespace: Option<BuildNamespace>,
     /// The take-once control, or why it is gone.
     control: Result<TrustedWorkerControl, &'static str>,
 }
@@ -171,7 +189,12 @@ impl SandboxedWorkerChild {
             .control
             .as_mut()
             .map_err(|gone| ToolError::denied(*gone))?;
-        let result = control.authenticate(self.child.id(), timeout);
+        let result = control.authenticate(
+            self.child.id(),
+            timeout,
+            #[cfg(target_os = "linux")]
+            self.build_namespace.as_ref(),
+        );
         if result.is_err() {
             self.control = Err("trusted worker failed authentication");
         }
@@ -258,8 +281,15 @@ struct TrustedWorkerControl {
 }
 
 impl TrustedWorkerControl {
+    /// `namespace` is the spawned child's private PID namespace, if it has one:
+    /// the worker is then its payload, not the child.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn authenticate(&mut self, child_pid: u32, timeout: Duration) -> ToolResult<u32> {
+    fn authenticate(
+        &mut self,
+        child_pid: u32,
+        timeout: Duration,
+        #[cfg(target_os = "linux")] namespace: Option<&BuildNamespace>,
+    ) -> ToolResult<u32> {
         if let Some((pid, _)) = self.hello {
             return Ok(pid);
         }
@@ -276,18 +306,13 @@ impl TrustedWorkerControl {
         let (reported_pid, challenge) = decode_trusted_worker_hello(&hello)
             .map_err(|error| ToolError::denied(format!("invalid worker hello: {error}")))?;
         #[cfg(target_os = "linux")]
-        let pid = verify_worker_hello(
-            child_pid,
-            reported_pid,
-            credentials,
-            rustix::process::getuid().as_raw(),
-            |pid| {
+        let pid =
+            verify_live_worker_hello(child_pid, namespace, reported_pid, credentials, |pid| {
                 use std::os::unix::fs::MetadataExt;
                 let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
                 let image = std::fs::metadata(format!("/proc/{pid}/exe"))?;
                 Ok((status, (image.dev(), image.ino()) == self.image))
-            },
-        )?;
+            })?;
         #[cfg(target_os = "macos")]
         let pid = {
             if reported_pid != child_pid {
@@ -326,7 +351,14 @@ impl TrustedWorkerControl {
             .set_write_timeout(Some(timeout))
             .map_err(ToolError::from)?;
 
-        self.authenticate(child_pid, timeout)?;
+        // Callers authenticate first, so this reads the cached hello. Without
+        // one, no namespace is passed and a private build's worker is refused.
+        self.authenticate(
+            child_pid,
+            timeout,
+            #[cfg(target_os = "linux")]
+            None,
+        )?;
         let (_, challenge) = self.hello.expect("authenticated worker hello");
 
         let request = TrustedWorkerRequest {
@@ -464,28 +496,98 @@ fn pid_namespace_ids(status: &str) -> ToolResult<Vec<u32>> {
     Ok(ids)
 }
 
+/// A live process handle's pid in this process's namespace, from its
+/// `/proc/self/fdinfo`. A descriptor that is not a pidfd, a process this
+/// namespace cannot see and a reaped one are refused. A pid read here stays
+/// that process's only while the handle is live: check again after using it.
+#[cfg(target_os = "linux")]
+pub fn process_handle_pid(handle: std::os::fd::BorrowedFd<'_>) -> ToolResult<u32> {
+    use std::os::fd::AsRawFd;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", handle.as_raw_fd()))?;
+    live_pid_from_info(&info)
+}
+
+#[cfg(target_os = "linux")]
+fn live_pid_from_info(info: &str) -> ToolResult<u32> {
+    // A reaped process reads -1, which no u32 parses.
+    let pid = process_field(info, "Pid:")?
+        .parse::<u32>()
+        .map_err(|_| ToolError::denied("process handle is no longer live"))?;
+    if pid == 0 {
+        return Err(ToolError::denied("process handle is not visible"));
+    }
+    Ok(pid)
+}
+
+/// The private build's worker: its payload, live, under the reported pid.
+#[cfg(target_os = "linux")]
+fn live_worker_payload(namespace: &BuildNamespace) -> ToolResult<u32> {
+    let pid = process_handle_pid(namespace.payload_handle())?;
+    if pid != namespace.payload_pid {
+        return Err(ToolError::denied(
+            "worker payload handle does not match its startup report",
+        ));
+    }
+    Ok(pid)
+}
+
+/// The relay can reap its payload during inspection. Its pidfd must still
+/// identify the reported process on both sides of the numeric procfs lookup.
+#[cfg(target_os = "linux")]
+fn verify_live_worker_hello(
+    child_pid: u32,
+    namespace: Option<&BuildNamespace>,
+    reported_pid: u32,
+    credentials: (u32, u32),
+    inspect: impl FnOnce(u32) -> ToolResult<(String, bool)>,
+) -> ToolResult<u32> {
+    let payload = namespace.map(live_worker_payload).transpose()?;
+    let pid = verify_worker_hello(
+        child_pid,
+        payload,
+        reported_pid,
+        credentials,
+        rustix::process::getuid().as_raw(),
+        inspect,
+    )?;
+    if namespace.map(live_worker_payload).transpose()? != payload {
+        return Err(ToolError::denied(
+            "worker payload changed during authentication",
+        ));
+    }
+    Ok(pid)
+}
+
 /// Check the kernel's record of who wrote the hello, then, for the spawned
-/// child only, the procfs facts `inspect` reads: its `/proc/<pid>/status`, and
-/// whether `/proc/<pid>/exe` is this executable.
+/// worker only, the procfs facts `inspect` reads: its `/proc/<pid>/status`, and
+/// whether `/proc/<pid>/exe` is this executable. In a private build the worker
+/// is `payload_pid`, the payload its relay reported, not the spawned child:
+/// it must be the child's own child, exactly one PID namespace down.
 #[cfg(target_os = "linux")]
 fn verify_worker_hello(
     child_pid: u32,
+    payload_pid: Option<u32>,
     reported_pid: u32,
     credentials: (u32, u32),
     own_uid: u32,
     inspect: impl FnOnce(u32) -> ToolResult<(String, bool)>,
 ) -> ToolResult<u32> {
-    if credentials.0 != child_pid || credentials.1 != own_uid {
+    let worker = payload_pid.unwrap_or(child_pid);
+    if credentials.0 != worker || credentials.1 != own_uid {
         return Err(ToolError::denied(
             "worker hello sender is not the spawned worker",
         ));
     }
-    let (status, image_matches) = inspect(child_pid)?;
+    let (status, image_matches) = inspect(worker)?;
+    let ids = pid_namespace_ids(&status)?;
+    let placed = payload_pid.is_none()
+        || (ids.len() == 2
+            && process_field(&status, "PPid:")?.parse::<u32>().ok() == Some(child_pid));
     // NSpid ends with the worker's pid in its own namespace, which it reports.
-    if !image_matches || pid_namespace_ids(&status)?.last() != Some(&reported_pid) {
+    if !image_matches || !placed || ids.last() != Some(&reported_pid) {
         return Err(ToolError::denied("worker hello kernel identity mismatch"));
     }
-    Ok(child_pid)
+    Ok(worker)
 }
 
 /// Version of the private trusted-worker authority envelope.
@@ -1240,7 +1342,7 @@ impl ConfinedCommand {
         build_inputs.extend(worker_resource_lookups);
 
         let apply_admitted = admitted.clone();
-        let spawned = std::thread::spawn(move || -> ToolResult<(Child, Option<BuildIsolation>)> {
+        let spawned = std::thread::spawn(move || -> ToolResult<ConfinedChild> {
             // Prepare the exact Command operand first. NamedRoot currently
             // supports only Landlock (no wrapper), so the actual program operand
             // is the root; unsupported wrappers refuse rather than guessing at
@@ -1336,39 +1438,48 @@ impl ConfinedCommand {
             after_apply();
             let spawned = cmd.spawn();
             #[cfg(target_os = "linux")]
-            if let Some(prepared) = preparation {
-                use std::sync::atomic::Ordering::Relaxed;
-                // The first child failed in namespace setup BEFORE exec.
-                // Retry only that failure, once, with both deny-all floors.
-                let retry = matches!(&spawned, Err(error) if error.raw_os_error()
-                    == Some(agent_bridle_fdguard::build_isolation::RETRY_DENY_ALL));
-                let child = if retry {
-                    prepared.fallback.store(true, Relaxed);
-                    cmd.spawn()
-                } else {
-                    spawned
-                }?;
-                let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
-                return Ok((child, Some(isolation)));
-            }
+            let (child, build_isolation, build_namespace) = match preparation {
+                Some(prepared) => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    // The first child failed in namespace setup BEFORE exec.
+                    // Retry only that failure, once, with both deny-all floors.
+                    let retry = matches!(&spawned, Err(error) if error.raw_os_error()
+                        == Some(agent_bridle_fdguard::build_isolation::RETRY_DENY_ALL));
+                    let mut child = if retry {
+                        prepared.fallback.store(true, Relaxed);
+                        cmd.spawn()
+                    } else {
+                        spawned
+                    }?;
+                    // The hook holds this process's copy of the report sender.
+                    drop(cmd);
+                    let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
+                    let namespace = BuildNamespace::from_spawn(&mut child, isolation, prepared.report)?;
+                    (child, Some(isolation), namespace)
+                }
+                None => (spawned?, None, None),
+            };
             #[cfg(not(target_os = "linux"))]
-            let _ = preparation;
-            Ok((spawned?, None))
+            let (child, build_isolation) = {
+                let _ = preparation;
+                (spawned?, None)
+            };
+            Ok(ConfinedChild {
+                child,
+                sandbox_kind: reported_kind,
+                // The identity of the object admission produced and `verify_applied`
+                // confirmed above — copied out, never recomputed downstream.
+                fence_id: apply_admitted.fence_id().clone(),
+                admitted: apply_admitted.admitted_body().cloned(),
+                mechanism: apply_admitted.mechanism(),
+                build_isolation,
+                #[cfg(target_os = "linux")]
+                build_namespace,
+            })
         })
         .join()
         .map_err(|_| ToolError::denied("confined-spawn thread panicked before exec"))?;
-        let (child, build_isolation) = spawned?;
-
-        Ok(ConfinedChild {
-            child,
-            sandbox_kind: reported_kind,
-            // The identity of the object admission produced and `verify_applied`
-            // confirmed above — copied out, never recomputed downstream.
-            fence_id: admitted.fence_id().clone(),
-            admitted: admitted.admitted_body().cloned(),
-            mechanism: admitted.mechanism(),
-            build_isolation,
-        })
+        spawned
     }
 
     /// Admission-check, confine, spawn, **and hand back every fence that
@@ -1429,6 +1540,8 @@ impl ConfinedCommand {
             sandbox_kind,
             fence_id,
             admitted,
+            #[cfg(target_os = "linux")]
+            build_namespace,
             ..
         } = self.spawn_authorized(cx, effective, authority)?;
 
@@ -1438,6 +1551,8 @@ impl ConfinedCommand {
             fence_id,
             admitted,
             proxy,
+            #[cfg(target_os = "linux")]
+            build_namespace,
         })
     }
 }
@@ -1706,6 +1821,8 @@ impl SandboxedWorker {
             sandbox_kind: confined.sandbox_kind,
             mechanism: confined.mechanism,
             build_isolation: confined.build_isolation,
+            #[cfg(target_os = "linux")]
+            build_namespace: confined.build_namespace,
             control: Ok(TrustedWorkerControl {
                 hello: None,
                 #[cfg(target_os = "linux")]
@@ -2517,6 +2634,9 @@ mod tokio_spawn {
         /// fence engaged. Owned here so the proxy's lifetime brackets the
         /// child's: it is torn down after the child is killed on drop.
         proxy: Option<ProxyHandle>,
+        /// The private build's PID namespace, owned like the child.
+        #[cfg(target_os = "linux")]
+        build_namespace: Option<super::BuildNamespace>,
     }
 
     impl ConfinedTokioChild {
@@ -2571,10 +2691,16 @@ mod tokio_spawn {
             // tokio's runtime reaper does NOT track — so kill it and `wait` on a
             // detached thread to avoid a zombie without blocking this (possibly
             // async) drop.
+            // Killing the relay ends a private build's namespace; dropping the
+            // namespace there waits, bounded, for its teardown.
+            #[cfg(target_os = "linux")]
+            let namespace = self.build_namespace.take();
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill();
                 std::thread::spawn(move || {
                     let _ = child.wait();
+                    #[cfg(target_os = "linux")]
+                    drop(namespace);
                 });
             }
             // #372: `ProxyHandle`'s own `Drop` now force-closes and BLOCKS
@@ -2660,6 +2786,8 @@ mod tokio_spawn {
             let ConfinedChild {
                 mut child,
                 sandbox_kind,
+                #[cfg(target_os = "linux")]
+                build_namespace,
                 ..
             } = self.spawn_with_effective(cx, effective)?;
 
@@ -2692,6 +2820,8 @@ mod tokio_spawn {
                 stderr,
                 child: Some(child),
                 proxy,
+                #[cfg(target_os = "linux")]
+                build_namespace,
             })
         }
     }
@@ -3132,7 +3262,7 @@ mod tests {
             (40, (40, 1000), "PPid: 20\nNSpid: 39\n", true),
         ] {
             let read = std::cell::Cell::new(false);
-            let result = verify_worker_hello(40, reported, credentials, 1000, |_| {
+            let result = verify_worker_hello(40, None, reported, credentials, 1000, |_| {
                 read.set(true);
                 Ok((status.to_string(), image))
             });
@@ -3150,11 +3280,86 @@ mod tests {
     fn worker_hello_flat_coordinate_keeps_the_wire_identity() {
         let facts = |_| Ok(("PPid: 20\nNSpid: 40\n".to_string(), true));
         assert_eq!(
-            verify_worker_hello(40, 40, (40, 1000), 1000, facts).unwrap(),
+            verify_worker_hello(40, None, 40, (40, 1000), 1000, facts).unwrap(),
             40
         );
         let hello = encode_trusted_worker_hello(40, [7; 32]);
         assert_eq!(decode_trusted_worker_hello(&hello).unwrap(), (40, [7; 32]));
+    }
+
+    /// In a private build the worker is the payload its relay reported (42),
+    /// not the spawned relay (40): the relay's own child, exactly one PID
+    /// namespace down, reporting its pid there (2). Procfs is read for the
+    /// payload only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_hello_uses_the_kernel_payload_coordinate() {
+        let payload = "PPid:\t40\nNSpid:\t42\t2\n";
+        let facts = |pid| {
+            assert_eq!(pid, 42, "procfs is read for the payload only");
+            Ok((payload.to_string(), true))
+        };
+        assert_eq!(
+            verify_worker_hello(40, Some(42), 2, (42, 1000), 1000, facts).unwrap(),
+            42
+        );
+        for (payload_pid, reported, credentials, status, image) in [
+            // Another parent; one level or three; no parent at all.
+            (42, 2, (42, 1000), "PPid:\t41\nNSpid:\t42\t2\n", true),
+            (42, 42, (42, 1000), "PPid:\t40\nNSpid:\t42\n", true),
+            (42, 2, (42, 1000), "PPid:\t40\nNSpid:\t42\t3\t2\n", true),
+            (42, 2, (42, 1000), "NSpid:\t42\t2\n", true),
+            // The relay itself as sender, or a payload other than the sender.
+            (42, 2, (40, 1000), payload, true),
+            (43, 2, (42, 1000), payload, true),
+            // Another reported pid, uid or image.
+            (42, 3, (42, 1000), payload, true),
+            (42, 2, (42, 1001), payload, true),
+            (42, 2, (42, 1000), payload, false),
+        ] {
+            let result =
+                verify_worker_hello(40, Some(payload_pid), reported, credentials, 1000, |_| {
+                    Ok((status.to_string(), image))
+                });
+            assert!(
+                result.is_err(),
+                "payload={payload_pid}, reported={reported}, credentials={credentials:?}, status={status:?}, image={image}"
+            );
+        }
+    }
+
+    /// A process handle's pid comes from the kernel's fdinfo, and only while
+    /// its process is live and visible: a reaped one reads -1, an invisible
+    /// one 0, and a descriptor that is not a pidfd has no `Pid:` line.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidns_process_handle_requires_live_kernel_pid_metadata() {
+        let live = "pos:\t0\nflags:\t02000002\nPid:\t43\nNSpid:\t43\t3\n";
+        assert_eq!(live_pid_from_info(live).unwrap(), 43);
+        for info in [
+            "pos:\t0\nflags:\t02000002\n",
+            "Pid:\t-1\nNSpid:\t-1\n",
+            "Pid:\t0\nNSpid:\t0\n",
+            "Pid:\tnope\n",
+            "Pid:\t43\nPid:\t44\n",
+        ] {
+            assert!(live_pid_from_info(info).is_err(), "{info:?}");
+        }
+        // The same on a real kernel: a live child, then reaped, then a file.
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let pid = rustix::process::Pid::from_child(&child);
+        let handle = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty());
+        let handle = handle.unwrap();
+        let live = process_handle_pid(std::os::fd::AsFd::as_fd(&handle));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(live.unwrap(), child.id());
+        assert!(process_handle_pid(std::os::fd::AsFd::as_fd(&handle)).is_err());
+        let file = std::fs::File::open("/proc/self/status").unwrap();
+        assert!(process_handle_pid(std::os::fd::AsFd::as_fd(&file)).is_err());
     }
 
     /// A control on `host` that expects this executable, as
@@ -3244,7 +3449,7 @@ mod tests {
         (&worker)
             .write_all(&encode_trusted_worker_hello(own, [1; 32]))
             .unwrap();
-        assert_eq!(control.authenticate(own, timeout).unwrap(), own);
+        assert_eq!(control.authenticate(own, timeout, None).unwrap(), own);
 
         let mut idle = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -3267,7 +3472,7 @@ mod tests {
             (&worker)
                 .write_all(&encode_trusted_worker_hello(reported, [1; 32]))
                 .unwrap();
-            let error = control.authenticate(idle.id(), timeout).unwrap_err();
+            let error = control.authenticate(idle.id(), timeout, None).unwrap_err();
             assert!(
                 error.to_string().contains("not the spawned worker"),
                 "reported {reported}: {error}"
@@ -3303,7 +3508,7 @@ mod tests {
         }
         drop(writer);
         let error = control
-            .authenticate(own, Duration::from_secs(5))
+            .authenticate(own, Duration::from_secs(5), None)
             .unwrap_err();
         assert!(error.to_string().contains("carried descriptors"), "{error}");
         assert_eq!(pipe_holders(&reader), [reader.as_raw_fd()]);
@@ -3330,7 +3535,7 @@ mod tests {
                 (&worker).write_all(tail).unwrap();
             }
             let error = control
-                .authenticate(own, Duration::from_secs(5))
+                .authenticate(own, Duration::from_secs(5), None)
                 .unwrap_err();
             assert!(
                 error.to_string().contains("more than one process"),
@@ -3348,7 +3553,7 @@ mod tests {
         let mut shell = shell_writer(&worker);
         let pid = shell.id();
         shell_print(&mut shell, &encode_trusted_worker_hello(pid, [4; 32]));
-        let result = control.authenticate(pid, Duration::from_secs(5));
+        let result = control.authenticate(pid, Duration::from_secs(5), None);
         drop(shell.stdin.take());
         shell.wait().unwrap();
         let error = result.unwrap_err();
@@ -3381,6 +3586,8 @@ mod tests {
                     crate::ChildNetworkPolicy::LandlockOnly,
                 ),
                 build_isolation: None,
+                #[cfg(target_os = "linux")]
+                build_namespace: None,
                 control: Ok(hello_control(host)),
             };
             if endpoint_first {
@@ -3444,6 +3651,8 @@ mod tests {
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
             build_isolation: None,
+            #[cfg(target_os = "linux")]
+            build_namespace: None,
             control: Ok(control),
         };
         let (endpoint, mut supervisor) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -3724,6 +3933,8 @@ mod tests {
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
             build_isolation: None,
+            #[cfg(target_os = "linux")]
+            build_namespace: None,
             control: Ok(control),
         };
         let forged_payload = serde_json::json!({

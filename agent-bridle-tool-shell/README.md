@@ -151,6 +151,15 @@ and drops a leading carriage return or form feed from the tag. A here-document
 whose tag lies inside any other token Brush reads, as in a one-line
 `$(cat <<'EOF')`, fails closed too, wherever the parse puts that token.
 
+While a here-document is pending, Brush reads a later `$(…)` or `${…}` on the
+operator's line apart: it moves the tokens inside out to the outer command, and
+at a newline inside a `$(…)` it starts the body there. POSIX shells read each
+construct whole, so source that Brush's tokens do not tile fails closed: a
+token inside another, or anything but blanks, a comment or a line continuation
+outside every token. Each `$(…)` body is checked again as written. A `$(` that
+Brush's word parser reads as text, because its tokenizer cannot find the end,
+fails closed too.
+
 Static executable and literal-argument classification models Brush's runtime.
 Unquoted extended-glob patterns, later expanding brace groups, and
 array-assignment words are dynamic. Quoted or escaped parentheses remain literal.
