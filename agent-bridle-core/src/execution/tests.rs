@@ -351,6 +351,93 @@ mod real_process {
         LocalExecutionBackend::new()
     }
 
+    /// An exited relay cannot certify quiescence. Keep a real private build
+    /// reading stdin while the reaper observes an independent relay exit.
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    #[test]
+    fn reaper_refuses_completion_while_private_namespace_is_live() {
+        use crate::{ChildNetworkPolicy, ConfinedCommand, ConfinedStdio, SandboxPolicy};
+        if !crate::landlock_is_supported() {
+            assert!(std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none());
+            return;
+        }
+        let grant = ctx(Caveats {
+            net: Scope::none(),
+            ..Caveats::top()
+        });
+        use rustix::event::{poll, PollFd, PollFlags};
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+
+        let ready = |fd: &std::os::fd::OwnedFd, bound: Duration| {
+            let mut fds = [PollFd::new(fd, PollFlags::IN)];
+            poll(&mut fds, Some(&bound.try_into().unwrap())).unwrap();
+            fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP)
+        };
+        for hold_open in [false, true] {
+            let mut spawned = ConfinedCommand::new("/bin/cat")
+                .stdin(ConfinedStdio::Piped)
+                .new_process_group()
+                .sandbox_policy(Arc::new(SandboxPolicy {
+                    child_network: ChildNetworkPolicy::PrivateBuild,
+                    ..SandboxPolicy::default()
+                }))
+                .spawn_managed(&grant)
+                .unwrap();
+            let relay_fd =
+                pidfd_open(Pid::from_child(&spawned.child), PidfdFlags::empty()).unwrap();
+            let Some(ns) = &spawned.build_namespace else {
+                drop(spawned.child.stdin.take());
+                assert!(ready(&relay_fd, Duration::from_secs(5)));
+                spawned.child.try_wait().unwrap().unwrap();
+                assert!(std::env::var_os("BRIDLE_REQUIRE_USERNS").is_none());
+                return;
+            };
+            let payload = ns.payload_handle().try_clone_to_owned().unwrap();
+            // The real relay exits on stdin EOF. For the timeout leg only,
+            // keep stdin open and give the reaper an independent exited child.
+            let mut relay = hold_open.then(|| {
+                let substitute = std::process::Command::new("/bin/true").spawn().unwrap();
+                std::mem::replace(&mut spawned.child, substitute)
+            });
+
+            let limits = ExecutionLimits::new(8, 32, 4, Duration::ZERO, Duration::ZERO).unwrap();
+            let control = Arc::new(super::local::LocalControl::for_test());
+            let (sink, handle) =
+                execution_stream(ExecutionId::next(), limits, Arc::clone(&control) as Arc<_>);
+            sink.accepted().unwrap();
+            let mut request = ExecutionRequest::new("/bin/cat");
+            request.limits = limits;
+            backend().attach(spawned, request, sink, &control).unwrap();
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(handle.wait());
+            });
+            let terminal = result.recv_timeout(Duration::from_secs(5));
+            if let Some(ref mut relay) = relay {
+                drop(relay.stdin.take());
+                assert!(ready(&relay_fd, Duration::from_secs(5)));
+                relay.try_wait().unwrap().unwrap();
+            }
+            let terminal = terminal.unwrap().unwrap();
+            if hold_open {
+                assert!(
+                    matches!(&terminal, ExecutionTerminal::Failed { message } if
+                    message.contains("private PID namespace teardown")),
+                    "{terminal:?}"
+                );
+            } else {
+                assert!(
+                    matches!(terminal, ExecutionTerminal::Exited(_)),
+                    "{terminal:?}"
+                );
+                assert!(
+                    ready(&payload, Duration::ZERO),
+                    "payload outlived completion"
+                );
+            }
+        }
+    }
+
     // ── live streaming: output is observable BEFORE completion ──────────────────
 
     /// #370: "a real process writes `line 1`, waits, writes `line 2`, and exits;
