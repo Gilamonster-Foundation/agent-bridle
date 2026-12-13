@@ -74,6 +74,16 @@ jobs:
         run: >-
           cargo test -p agent-bridle-tool-shell --all-features --test brush_real --
           fs_restricted_command_runs_under_landlock
+      # A private-build worker runs as its namespace's payload; with both flags
+      # the test fails, not skips, when Landlock or user namespaces are missing.
+      - name: A private-build Brush worker runs in its own PID namespace (user namespaces on)
+        if: always()
+        env:
+          BRIDLE_REQUIRE_LANDLOCK: "1"
+          BRIDLE_REQUIRE_USERNS: "1"
+        run: >-
+          cargo test -p agent-bridle-tool-shell --all-features --test brush_real --
+          private_build_worker_runs_as_its_namespaces_payload --nocapture
       - name: A worker hello from outside the PID namespace is refused
         if: always()
         env:
