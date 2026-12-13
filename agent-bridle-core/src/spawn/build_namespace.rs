@@ -360,6 +360,86 @@ mod tests {
         status.and_then(|status| status.signal()) == Some(rustix::process::Signal::KILL.as_raw())
     }
 
+    /// Reaping before inspection must refuse the hello without looking up a PID.
+    #[test]
+    fn reaped_payload_is_refused_before_procfs_inspection() {
+        let (mut child, ns) = sleeping();
+        ns.terminate(BUILD_TEARDOWN_BOUND).unwrap();
+        assert!(killed(&mut child));
+        let result = super::super::verify_live_worker_hello(
+            std::process::id(),
+            Some(&ns),
+            2,
+            (ns.payload_pid, rustix::process::getuid().as_raw()),
+            |_| panic!("procfs inspection ran after the payload was reaped"),
+        );
+        assert!(matches!(result, Err(crate::ToolError::Denied { .. })));
+    }
+
+    /// Reap at the inspection boundary. The saved metadata still describes
+    /// the original worker, but its pidfd no longer vouches for that PID.
+    #[test]
+    fn payload_reaped_during_procfs_inspection_is_refused() {
+        let (mut child, ns) = sleeping();
+        let parent = std::process::id();
+        let result = super::super::verify_live_worker_hello(
+            parent,
+            Some(&ns),
+            2,
+            (ns.payload_pid, rustix::process::getuid().as_raw()),
+            |pid| {
+                let status = format!("PPid: {parent}\nNSpid: {pid} 2\n");
+                ns.terminate(BUILD_TEARDOWN_BOUND).unwrap();
+                assert!(killed(&mut child));
+                Ok((status, true))
+            },
+        );
+        assert!(
+            matches!(result, Err(crate::ToolError::Denied { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// Private startup must refuse a missing or invalid record and reap its
+    /// relay before returning. An open stdin keeps this stand-in relay live.
+    fn assert_report_refusal(report: Option<OwnedFd>, kind: io::ErrorKind) {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+        let mut relay = Owned(
+            std::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let _input = relay.0.stdin.take().unwrap();
+        let pid = Pid::from_child(&relay.0);
+        let result =
+            BuildNamespace::from_spawn(&mut relay.0, super::super::BuildIsolation::Private, report);
+        assert_eq!(result.unwrap_err().kind(), kind);
+        // Using the kernel here distinguishes a reaped relay from a zombie.
+        assert!(
+            matches!(
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT
+                ),
+                Err(rustix::io::Errno::CHILD)
+            ),
+            "the refused relay was not reaped"
+        );
+    }
+
+    #[test]
+    fn private_spawn_without_report_reaps_relay() {
+        assert_report_refusal(None, io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn private_spawn_with_malformed_report_reaps_relay() {
+        let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        sender.send(b"invalid").unwrap();
+        assert_report_refusal(Some(receiver.into()), io::ErrorKind::InvalidData);
+    }
+
     /// The wait reports a live init as an expired bound, never as gone, and
     /// terminating kills init and waits until it is.
     #[test]
