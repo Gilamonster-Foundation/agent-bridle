@@ -7,7 +7,9 @@
 # BRIDLE_REQUIRE_USERNS, so the positive control must mount: a run where the
 # control cannot mount fails, it does not skip. The same holds for the proof
 # that a worker hello written from outside the receiver's PID namespace (its
-# sender reads as pid 0) is refused: its receiver needs `unshare -Urp`.
+# sender reads as pid 0) is refused: its receiver needs `unshare -Urp`. Core's
+# Git exec-path alias rules are checked here on real files seen from a user
+# namespace, through `unshare -Urm` and a chroot.
 #
 # HOOK PARITY: intentionally NONE. `.githooks/pre-push` cannot change a sysctl,
 # and `just check` runs the same tests in skip mode on a host that restricts
@@ -27,7 +29,10 @@ on:
       - "agent-bridle-core/src/spawn/launch.rs"
       - "agent-bridle-core/src/sandbox.rs"
       - "agent-bridle-core/tests/private_build.rs"
+      - "agent-bridle-core/tests/worker_resource_visibility.rs"
+      - "agent-bridle-core/src/spawn/resource_test_dir.rs"
       - "agent-bridle-fdguard/src/lib.rs"
+      - "agent-bridle-fdguard/src/beneath.rs"
       - "agent-bridle-tool-shell/tests/brush_real.rs"
       - "agent-bridle-fdguard/src/build_isolation.rs"
       - "agent-bridle-fdguard/tests/build_isolation.rs"
@@ -71,6 +76,16 @@ jobs:
         run: >-
           cargo test -p agent-bridle-tool-shell --all-features --test brush_real --
           fs_restricted_command_runs_under_landlock
+      # A private-build worker runs as its namespace's payload; with both flags
+      # the test fails, not skips, when Landlock or user namespaces are missing.
+      - name: A private-build Brush worker runs in its own PID namespace (user namespaces on)
+        if: always()
+        env:
+          BRIDLE_REQUIRE_LANDLOCK: "1"
+          BRIDLE_REQUIRE_USERNS: "1"
+        run: >-
+          cargo test -p agent-bridle-tool-shell --all-features --test brush_real --
+          private_build_worker_runs_as_its_namespaces_payload --nocapture
       - name: A worker hello from outside the PID namespace is refused
         if: always()
         env:
@@ -78,6 +93,25 @@ jobs:
         run: >-
           cargo test -p agent-bridle-core --all-features --lib -- --exact
           spawn::tests::worker_hello_from_outside_the_pid_namespace_is_refused --nocapture
+      # The tree test chroots into binds of the system Git; it skips without
+      # `unshare -Urm` unless BRIDLE_REQUIRE_USERNS is set.
+      - name: Git exec-path alias rules on real files (user namespaces on)
+        if: always()
+        env:
+          BRIDLE_REQUIRE_USERNS: "1"
+        run: >-
+          cargo test -p agent-bridle-core --all-features --lib --
+          git_exec_path_tests --nocapture
+      # Declared worker resources steer PrivateBuild's mode. With both flags the
+      # test fails, not skips, when Landlock or user namespaces are missing.
+      - name: Declared worker resources pick PrivateBuild's mode (user namespaces on)
+        if: always()
+        env:
+          BRIDLE_REQUIRE_LANDLOCK: "1"
+          BRIDLE_REQUIRE_USERNS: "1"
+        run: |
+          cargo test -p agent-bridle-core --all-features --lib -- private_build_keeps_declared_resources_and_their_executable_visible --nocapture
+          cargo test -p agent-bridle-core --all-features --test worker_resource_visibility
       # The private leg must run: a failed namespace setup fails, not skips.
       - name: Build isolation private mode and deny-all fallback (user namespaces on)
         if: always()

@@ -189,7 +189,7 @@ impl LocalExecutionBackend {
     }
 
     /// Wire a freshly spawned tree to its drainers, stdin writer, and reaper.
-    fn attach(
+    pub(super) fn attach(
         &self,
         spawned: ManagedSpawn,
         request: ExecutionRequest,
@@ -202,6 +202,8 @@ impl LocalExecutionBackend {
             fence_id,
             admitted,
             proxy,
+            #[cfg(target_os = "linux")]
+            build_namespace,
         } = spawned;
         let pid = child.id();
         let fence = FenceEvidence {
@@ -271,6 +273,8 @@ impl LocalExecutionBackend {
             reap(
                 &mut child,
                 Reaping {
+                    #[cfg(target_os = "linux")]
+                    build_namespace,
                     sink,
                     control: reaper_control,
                     proxy,
@@ -290,6 +294,9 @@ impl LocalExecutionBackend {
 
 /// Everything the reaper thread needs to reach a quiescent terminal.
 struct Reaping {
+    /// A private build's PID namespace; `child` is then its relay.
+    #[cfg(target_os = "linux")]
+    build_namespace: Option<crate::BuildNamespace>,
     sink: ExecutionEventSink,
     control: Arc<LocalControl>,
     proxy: Option<crate::net_proxy::ProxyHandle>,
@@ -371,8 +378,31 @@ fn reap(child: &mut Child, mut ctx: Reaping) {
         control: Arc::clone(&ctx.control),
     };
     let status = child.wait();
+    #[cfg(target_os = "linux")]
+    let private_namespace = ctx.build_namespace.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let private_namespace = false;
     // The leader is reaped: no later signal may target this pid as a group id.
-    ctx.control.leader_reaped();
+    // A private build's members may outlive its relay for a moment; they are
+    // gone only once init is.
+    let quiescence = ctx.control.leader_reaped(private_namespace, || {
+        #[cfg(target_os = "linux")]
+        if let Some(namespace) = &ctx.build_namespace {
+            return namespace.wait_gone(ctx.limits.reap_grace());
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    if let Err(error) = quiescence {
+        let _ = ctx.control.publish(
+            &ctx.sink,
+            ExecutionTerminal::Failed {
+                message: error.to_string(),
+            },
+        );
+        // Incomplete teardown is the terminal. Never turn its bounded wait
+        // into an unbounded drainer join. A private build has no proxy.
+        return;
+    }
 
     // Bounded wait for both pipes to reach EOF. A descendant that inherited
     // stdout/stderr keeps them open after the leader exits — the case where a
@@ -556,9 +586,18 @@ impl LocalControl {
     }
 
     /// Mark the direct child reaped, under the same lock a signal takes — so a
-    /// concurrent `kill` can never deliver to a pid that has just been recycled.
-    fn leader_reaped(&self) {
-        self.lock_tree().leader_alive = false;
+    /// concurrent `kill` can never deliver to a pid that has just been recycled
+    /// — then run `teardown`. A private build's group number is retired too:
+    /// its namespace is ended through pidfds, never a number that may be reused.
+    fn leader_reaped<T>(&self, private_namespace: bool, teardown: impl FnOnce() -> T) -> T {
+        {
+            let mut tree = self.lock_tree();
+            tree.leader_alive = false;
+            if private_namespace {
+                tree.pid = None;
+            }
+        }
+        teardown()
     }
 
     /// Force-terminate the tree from inside the reaper, where the group is
@@ -738,6 +777,42 @@ pub enum LocalTreeContainment {
     PlatformTreeKill,
     /// No tree primitive; only the direct child can be signalled.
     DirectChildOnly,
+}
+
+#[cfg(test)]
+mod reaping_tests {
+    use super::*;
+
+    #[test]
+    fn namespace_wait_retires_group_number_only_for_private_builds() {
+        for private in [false, true] {
+            let control = LocalControl::for_test();
+            // `arm` only records the number; no signal is sent to it.
+            control.arm(42);
+            control.leader_reaped(private, || {
+                assert_eq!(
+                    control.lock_tree().pid,
+                    if private { None } else { Some(42) },
+                    "a private build's forced cleanup must not signal a number"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn namespace_wait_does_not_retain_numeric_signal_authority() {
+        let control = LocalControl::for_test();
+        // A live leader with no number: a kill records its disposition but
+        // cannot reach a real process.
+        control.lock_tree().leader_alive = true;
+        control.leader_reaped(false, || {
+            control.kill().unwrap();
+            assert!(
+                control.lock_tree().requested.is_none(),
+                "the reaped leader must be retired before the teardown wait"
+            );
+        });
+    }
 }
 
 // Model: gpt-6-astra | Harness: Codex 0.153.4 | Operator: Shawn Hartsock | Time: 22:29 UTC | Date: 2026-09-12

@@ -15,8 +15,12 @@
 # CI-only: the `cargo-audit` job in security-audit.yml (whole-lockfile audit).
 # CI-only: .github/workflows/userns-proofs.yml, which switches user namespaces on
 # (a hook cannot change a sysctl) and sets BRIDLE_REQUIRE_USERNS. `just check`
-# runs the same tests, core's `--test private_build` included, but without that
-# flag whatever needs user namespaces skips where they are restricted.
+# also runs core's private_build and worker_resource_visibility integrations,
+# and lib git_exec_path_tests and
+# private_build_keeps_declared_resources_and_their_executable_visible.
+# The CI lane requires the namespace controls to succeed.
+# brush_real's `private_build_worker_runs_as_its_namespaces_payload` is one of
+# them; Userns Proofs runs it with both REQUIRE flags.
 #
 # Do NOT bypass with --no-verify. If this fails, fix the issue.
 

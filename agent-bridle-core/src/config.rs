@@ -173,9 +173,13 @@ pub enum ChildNetworkPolicy {
     /// caller that *requires* it must fail closed via `backends.require_landlock`.
     DenyDirect,
     /// Build-only isolation: private user/network/mount namespaces, loopback,
-    /// bounded private temporary filesystems, a private PTY instance and
-    /// private account files. There is no private PID namespace: host process
-    /// IDs remain visible and signalable. Any setup failure retains the
+    /// bounded private temporary filesystems, a private PTY instance, private
+    /// account files, and a private PID namespace with a read-only `/proc` that
+    /// shows only the build's processes. Where the system Git keeps a distinct,
+    /// root-owned, byte-identical copy of itself as its exec-path alias,
+    /// private mode also binds Git's own object over that alias, read-only, so
+    /// Git can re-execute itself there; the bind is a grant.
+    /// Any setup failure retains the
     /// existing DenyDirect floor without adding host temporary write or
     /// terminal authority. Host terminals and non-AF_UNIX sockets on stdio
     /// refuse exec in both private and fallback modes. As with `DenyDirect`, it

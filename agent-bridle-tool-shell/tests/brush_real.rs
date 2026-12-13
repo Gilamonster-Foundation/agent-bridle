@@ -252,6 +252,12 @@ fn run_platform() {
     #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
     run_async_case(
         &runtime,
+        "private_build_worker_runs_as_its_namespaces_payload",
+        private_build_worker_runs_as_its_namespaces_payload,
+    );
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    run_async_case(
+        &runtime,
         "fs_restricted_command_runs_under_landlock",
         fs_restricted_command_runs_under_landlock,
     );
@@ -1245,6 +1251,46 @@ async fn brush_deny_direct_denies_a_childs_socket() {
         out["exit_code"], 0,
         "DenyDirect must deny the brush child's AF_INET socket creation: {out}"
     );
+}
+
+/// A private build runs the Brush worker as PID 2 of its own PID namespace,
+/// the payload of the relay this process spawned. Both sides authenticate
+/// across that boundary before the command runs: the worker accepts a launcher
+/// it sees as pid 0, and this process checks the payload the relay reported.
+#[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+async fn private_build_worker_runs_as_its_namespaces_payload() {
+    use agent_bridle_core::{landlock_is_supported, ChildNetworkPolicy, SandboxPolicy};
+    use agent_bridle_fdguard::build_isolation::PRIVATE;
+    let skip = |required: &str, what: &str| {
+        assert!(
+            std::env::var_os(required).is_none(),
+            "{required} is set: {what}"
+        );
+        eprintln!("skipping: {what}");
+    };
+    if !landlock_is_supported() {
+        skip("BRIDLE_REQUIRE_LANDLOCK", "the kernel lacks Landlock");
+        return;
+    }
+    let t = BrushShellTool::new().with_sandbox_policy(Arc::new(SandboxPolicy {
+        child_network: ChildNetworkPolicy::PrivateBuild,
+        ..SandboxPolicy::default()
+    }));
+    let caveats = Caveats {
+        net: Scope::none(),
+        ..Caveats::top()
+    };
+    let cx = Gate::new(0).authorize(&t, &caveats).expect("authorize");
+    let out = t
+        .invoke(serde_json::json!({ "cmd": "echo $$" }), &cx)
+        .await
+        .expect("the private worker authenticates and runs");
+    if !out["stderr"].as_str().unwrap_or("").contains(PRIVATE) {
+        let what = "private mode is unavailable: no user namespaces, or a path under /tmp";
+        skip("BRIDLE_REQUIRE_USERNS", what);
+        return;
+    }
+    assert_eq!(out["stdout"].as_str().unwrap_or("").trim(), "2", "{out}");
 }
 
 /// agent-bridle#416 round-3 / newt#2673 — the exact field-reported refusal
