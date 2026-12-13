@@ -42,6 +42,8 @@ use crate::{
     ToolContext, ToolError, ToolResult,
 };
 mod launch;
+#[cfg(test)]
+mod resource_test_dir;
 mod worker_authority;
 mod worker_image;
 pub use launch::{AppliedFence, ConfinedLaunch, FencedCommand, LaunchPlan, LaunchRefusal};
@@ -812,6 +814,8 @@ pub struct ConfinedCommand {
     new_process_group: bool,
     /// Validated fixed-worker alias roots; only SandboxedWorker can set these.
     worker_read_resources: BTreeSet<String>,
+    /// Additional path spellings PrivateBuild must preserve. Never read grants.
+    worker_resource_lookups: Vec<PathBuf>,
     /// Read roots the caller holds as descriptors; the Landlock ruleset
     /// anchors on them instead of re-opening the root by path (#494).
     held_read_roots: Vec<crate::HeldReadRoot>,
@@ -842,6 +846,7 @@ impl ConfinedCommand {
             stderr: None,
             new_process_group: false,
             worker_read_resources: BTreeSet::new(),
+            worker_resource_lookups: Vec::new(),
             held_read_roots: Vec::new(),
             private_build_scratch: Vec::new(),
             sandbox_policy: Arc::new(SandboxPolicy::default()),
@@ -1214,6 +1219,7 @@ impl ConfinedCommand {
             // Already consumed above into `sandbox` via `best_available_sandbox`.
             sandbox_policy: _,
             worker_read_resources,
+            worker_resource_lookups,
             // Consulted only on the `spawn_tokio` path, not this sync `spawn`.
             #[cfg(all(unix, feature = "spawn-tokio"))]
                 private_hosts: _,
@@ -1221,7 +1227,7 @@ impl ConfinedCommand {
         // PrivateBuild must see the declared roots, and the executable their
         // aliases name, whatever the caveats say: one under a temporary
         // directory selects the fallback, which keeps the host's view of it.
-        let build_inputs: Vec<PathBuf> = if worker_read_resources.is_empty() {
+        let mut build_inputs: Vec<PathBuf> = if worker_read_resources.is_empty() {
             Vec::new()
         } else {
             worker_read_resources
@@ -1230,6 +1236,8 @@ impl ConfinedCommand {
                 .map(PathBuf::from)
                 .collect()
         };
+
+        build_inputs.extend(worker_resource_lookups);
 
         let apply_admitted = admitted.clone();
         let spawned = std::thread::spawn(move || -> ToolResult<(Child, Option<BuildIsolation>)> {
@@ -1544,14 +1552,15 @@ impl SandboxedWorker {
     /// canonical paths, so they cannot see a bind mount or firmlink that names
     /// a write root another way. An unrestricted or unresolved write grant
     /// refuses these resources. Validation occurs at spawn; the caller must
-    /// retain the directories unchanged for the worker's lifetime.
+    /// retain their names, link targets and directory contents for the worker's
+    /// lifetime, and keep the image bytes stable, including through hard links.
     ///
-    /// When the request restricts `fs_read`, the roots reach the mechanism
-    /// caveats and the fence id. With `fs_read: All` they change neither,
-    /// because the applied fence is the same, but PrivateBuild still sees them:
-    /// a root or the executable under a temporary directory selects its
-    /// deny-all fallback. No execution authority or model-facing ToolContext
-    /// grant is added by this declaration.
+    /// A new entry in a restricted fs_read set changes the admitted fence ID.
+    /// A duplicate or an unrestricted read scope leaves that ID unchanged.
+    /// PrivateBuild separately reports the realized isolation: an input under a
+    /// private temporary mount, including a hop in a supplied directory name,
+    /// selects the deny-all fallback so the child can use that name.
+    /// Resource declarations add no execution authority or ToolContext grant.
     #[must_use]
     pub fn read_only_resources(mut self, roots: Vec<PathBuf>) -> Self {
         self.read_only_resources = roots;
@@ -1623,7 +1632,10 @@ impl SandboxedWorker {
             &executable,
             &self.sandbox_policy,
         )?;
-        let executable = executable.to_string_lossy().into_owned();
+        let executable = executable
+            .into_os_string()
+            .into_string()
+            .map_err(|_| ToolError::denied("worker executable is not representable exactly"))?;
         let [flag, kind] = self.kind.args();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (control, child_control) = std::os::unix::net::UnixStream::pair().map_err(|error| {
@@ -1662,6 +1674,10 @@ impl SandboxedWorker {
             .new_process_group()
             .sandbox_policy(self.sandbox_policy);
         if private_build {
+            command.worker_resource_lookups =
+                worker_resource_lookup_paths(self.read_only_resources).map_err(|error| {
+                    ToolError::denied(format!("cannot inspect worker resource spelling: {error}"))
+                })?;
             for (name, value) in self.temporary_env {
                 command = command.env(name, value);
             }
@@ -1708,6 +1724,38 @@ impl SandboxedWorker {
             }),
         })
     }
+}
+
+/// Keep the paths the kernel traverses when looking up a resource in the child.
+/// A link can cross a private mount and return to the original filesystem, so
+/// comparing just its first and last names loses an intermediate dependency.
+/// These inputs only select build isolation. The fence still uses canonical roots.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn worker_resource_lookup_paths(mut pending: Vec<PathBuf>) -> std::io::Result<Vec<PathBuf>> {
+    let mut names = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if !names.insert(path.clone()) || path == path.canonicalize()? {
+            continue;
+        }
+        // Include symlinks in directory components as well as at the leaf.
+        for prefix in path.ancestors() {
+            if std::fs::symlink_metadata(prefix)?.is_symlink() {
+                let target = std::fs::read_link(prefix)?;
+                let spelling = if target.is_absolute() {
+                    target
+                } else {
+                    // A relative link starts in the physical containing directory.
+                    prefix
+                        .parent()
+                        .expect("a symlink has a parent")
+                        .canonicalize()?
+                        .join(target)
+                };
+                pending.push(spelling);
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
 }
 
 /// Resolve narrowly declared worker aliases without trusting mutable child paths.
@@ -1827,63 +1875,55 @@ fn canonical_worker_read_resources(
                 ));
             }
         }
-        for entry in std::fs::read_dir(&root).map_err(|error| {
-            ToolError::denied(format!("cannot inspect worker resource directory: {error}"))
-        })? {
-            let entry = entry.map_err(|error| {
-                ToolError::denied(format!("cannot inspect worker resource entry: {error}"))
-            })?;
-            let file_type = entry.file_type().map_err(|error| {
-                ToolError::denied(format!(
-                    "cannot inspect worker resource entry type: {error}"
-                ))
-            })?;
-            // One absolute hop to the canonical executable. A chain, a relative
-            // link or /proc/self/exe resolves through paths it does not fix.
-            if !file_type.is_symlink()
-                || !std::fs::read_link(entry.path()).is_ok_and(|target| target == executable)
-            {
-                return Err(ToolError::denied(
-                    "worker resources hold only direct symlinks to the current executable",
-                ));
-            }
-        }
+        validate_worker_aliases(std::fs::read_dir(&root), executable)?;
         roots.insert(root_text.to_owned());
     }
     Ok(roots)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn validate_worker_aliases(
+    entries: std::io::Result<std::fs::ReadDir>,
+    executable: &Path,
+) -> ToolResult<()> {
+    for entry in entries.map_err(|error| {
+        ToolError::denied(format!("cannot inspect worker resource directory: {error}"))
+    })? {
+        let entry = entry.map_err(|error| {
+            ToolError::denied(format!("cannot inspect worker resource entry: {error}"))
+        })?;
+        let file_type = entry.file_type().map_err(|error| {
+            ToolError::denied(format!(
+                "cannot inspect worker resource entry type: {error}"
+            ))
+        })?;
+        // One absolute hop to the canonical executable. A chain, a relative
+        // link or /proc/self/exe resolves through paths it does not fix.
+        if !file_type.is_symlink()
+            || !std::fs::read_link(entry.path())
+                .is_ok_and(|target| target.as_os_str() == executable.as_os_str())
+        {
+            return Err(ToolError::denied(
+                "worker resources hold only direct symlinks to the current executable",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod read_resource_tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use resource_test_dir::ResourceDir;
 
-    struct TestDir(PathBuf);
-    impl TestDir {
+    impl ResourceDir {
         fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            loop {
-                let path = std::env::temp_dir().join(format!(
-                    "bridle-read-resources-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed)
-                ));
-                match std::fs::create_dir(&path) {
-                    Ok(()) => return Self(path.canonicalize().unwrap()),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => panic!("create test directory: {error}"),
-                }
-            }
+            Self::new_in(&std::env::temp_dir())
         }
         fn dir(&self, name: &str) -> PathBuf {
             let path = self.0.join(name);
             std::fs::create_dir_all(&path).unwrap();
             path
-        }
-    }
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
     fn exe() -> PathBuf {
@@ -1917,6 +1957,56 @@ mod read_resource_tests {
         crate::Gate::new(0).authorize(&AnyTool, &caveats).unwrap()
     }
 
+    /// #565: a stale candidate belongs to its creator, even after our fixture drops.
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    #[test]
+    fn private_build_resource_fixture_preserves_a_collision() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let parent = ResourceDir::new();
+        let taken = parent
+            .0
+            .join(format!("agent-bridle-resource-{}", std::process::id()));
+        fs::create_dir(&taken).unwrap();
+        fs::write(taken.join("keep"), b"existing").unwrap();
+        let allocated = ResourceDir::new_in(&parent.0);
+        assert_ne!(allocated.0, taken, "fixture adopted an existing directory");
+        assert_eq!(
+            fs::metadata(&allocated.0).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        let path = allocated.0.clone();
+        drop(allocated);
+        assert!(!path.exists());
+        assert_eq!(fs::read(taken.join("keep")).unwrap(), b"existing");
+    }
+
+    /// #565: opening an existing directory for listing can fail after is_dir succeeds.
+    #[test]
+    fn read_resources_refuse_a_directory_listing_error() {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let refusal = validate_worker_aliases(Err(error), &exe()).unwrap_err();
+        assert!(refusal
+            .to_string()
+            .contains("cannot inspect worker resource directory"));
+    }
+
+    /// #565: a slash after a regular executable makes the direct link unusable.
+    #[cfg(unix)]
+    #[test]
+    fn read_resources_require_the_exact_native_link_target() {
+        let root = ResourceDir::new();
+        let helper = root.0.join("helper");
+        let image = exe();
+        std::os::unix::fs::symlink(&image, &helper).unwrap();
+        assert!(resolve(std::slice::from_ref(&root.0), Scope::none()).is_ok());
+        std::fs::remove_file(&helper).unwrap();
+        let mut spelling = image.into_os_string();
+        spelling.push("/");
+        std::os::unix::fs::symlink(spelling, &helper).unwrap();
+        assert!(std::fs::metadata(&helper).is_err());
+        assert!(resolve(std::slice::from_ref(&root.0), Scope::none()).is_err());
+    }
+
     #[test]
     fn resource_declaration_defaults_empty() {
         assert!(SandboxedWorker::brush().read_only_resources.is_empty());
@@ -1925,7 +2015,7 @@ mod read_resource_tests {
 
     #[test]
     fn read_resources_accept_disjoint_empty_roots_and_deduplicate() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let resource = dir.dir("resource");
         let writable = dir.dir("writable");
         let resolved = resolve(&[resource.clone(), resource.clone()], only(&writable)).unwrap();
@@ -1937,7 +2027,7 @@ mod read_resource_tests {
 
     #[test]
     fn read_resources_reject_write_overlap_relocation_and_unknown_grants() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let resource = dir.dir("resource");
         for writable in [
             Scope::All,
@@ -1959,7 +2049,7 @@ mod read_resource_tests {
 
     #[test]
     fn read_resources_reject_files_nested_trees_and_private_roots() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let resource = dir.dir("home-like");
         std::fs::write(resource.join("secret"), "private").unwrap();
         assert!(resolve(std::slice::from_ref(&resource), Scope::only([])).is_err());
@@ -1969,12 +2059,13 @@ mod read_resource_tests {
         assert!(resolve(&[dir.0.join("missing")], Scope::only([])).is_err());
     }
 
-    /// `.` always resolves, so only the absolute-path checks refuse these.
+    /// Without the absolute check, the relative root fails on its empty ancestor,
+    /// while the relative write grant resolves successfully.
     #[test]
     fn read_resources_reject_relative_directories_and_write_grants() {
         let error = resolve(&[PathBuf::from(".")], Scope::only([])).unwrap_err();
         assert!(error.to_string().contains("must be absolute"), "{error}");
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let resource = dir.dir("resource");
         let error = resolve(&[resource], Scope::only([".".to_owned()])).unwrap_err();
         assert!(error.to_string().contains("not absolute"), "{error}");
@@ -1982,7 +2073,7 @@ mod read_resource_tests {
 
     #[test]
     fn read_resources_reject_configured_protected_inventory_overlap() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let resource = dir.dir("resource");
         for protected in [&dir.0, &resource, &resource.join("future-private")] {
             let policy = SandboxPolicy {
@@ -2006,7 +2097,7 @@ mod read_resource_tests {
     #[cfg(unix)]
     #[test]
     fn read_resources_reject_relocatable_alias_ancestors() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let resource = dir.dir("resource");
         let writable = dir.dir("writable");
         let alias = writable.join("resource-alias");
@@ -2017,7 +2108,7 @@ mod read_resource_tests {
     #[cfg(unix)]
     #[test]
     fn read_resources_accept_only_current_worker_aliases_and_resolve_write_aliases() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let resource = dir.dir("resource");
         let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
         std::os::unix::fs::symlink(&executable, resource.join("helper")).unwrap();
@@ -2038,7 +2129,7 @@ mod read_resource_tests {
     #[cfg(unix)]
     #[test]
     fn read_resources_refuse_any_alias_but_a_direct_link_to_the_executable() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let writable = dir.dir("writable");
         std::os::unix::fs::symlink(exe(), writable.join("hop")).unwrap();
         let relative = dir.dir("relative");
@@ -2077,7 +2168,7 @@ mod read_resource_tests {
     #[cfg(unix)]
     #[test]
     fn read_resources_refuse_an_executable_under_write_authority() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let resource = dir.dir("resource");
         std::os::unix::fs::symlink(exe(), resource.join("helper")).unwrap();
         let error = resolve(&[resource], only(exe().parent().unwrap())).unwrap_err();
@@ -2093,7 +2184,7 @@ mod read_resource_tests {
     /// `fs_write`; the fence lets the worker write there.
     #[test]
     fn read_resources_refuse_a_configured_device_sink() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let sink = dir.dir("sink");
         let mut policy = SandboxPolicy::default();
         policy
@@ -2119,7 +2210,7 @@ mod read_resource_tests {
     /// words, not NamedRoot's.
     #[test]
     fn read_resources_name_an_empty_protected_inventory() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let policy = SandboxPolicy {
             named_root_protected_roots: Some(BTreeSet::new()),
             ..SandboxPolicy::default()
@@ -2145,7 +2236,7 @@ mod read_resource_tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_bridled_worker_refuses_a_resource_under_its_write_grant() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let cx = worker_cx(Caveats {
             fs_write: only(&dir.0),
             ..Caveats::top()
@@ -2166,7 +2257,7 @@ mod read_resource_tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_worker_refuses_its_private_build_scratch_as_a_resource() {
-        let dir = TestDir::new();
+        let dir = ResourceDir::new();
         let scratch = dir.dir("run");
         let cx = worker_cx(Caveats {
             fs_write: Scope::only([]),
@@ -4631,11 +4722,16 @@ mod landlock_child_tests {
             let _ = worker.child.wait();
             id
         };
-        let ids = [fence(vec![]), fence(vec![resource.clone()])];
+        let ids = [
+            fence(vec![]),
+            fence(vec![resource.clone()]),
+            fence(vec![cwd.clone()]),
+        ];
         for dir in [&cwd, &writable, &resource] {
             let _ = fs::remove_dir_all(dir);
         }
         assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids[0], ids[2], "an already granted read changes no caveat");
     }
 
     /// #565 review: PrivateBuild's mode choice sees a worker's declared
@@ -4655,8 +4751,8 @@ mod landlock_child_tests {
             return;
         }
         // Literally /tmp, whatever TMPDIR says: that is what the mount covers.
-        let tmp = PathBuf::from(format!("/tmp/agent-bridle-resource-{}", std::process::id()));
-        fs::create_dir_all(&tmp).unwrap();
+        let owned = resource_test_dir::ResourceDir::new_in(Path::new("/tmp"));
+        let tmp = &owned.0;
         let marker = tmp.join("marker");
         fs::write(&marker, "x").unwrap();
         let host_sh = fs::canonicalize("/bin/sh").unwrap();
@@ -4704,7 +4800,6 @@ mod landlock_child_tests {
                 &tmp_sh,
             ),
         ];
-        let _ = fs::remove_dir_all(&tmp);
         if control.0 != Some(BuildIsolation::Private) {
             let what =
                 "private build mode cannot run here (user namespaces, or a checkout under /tmp)";
