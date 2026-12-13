@@ -29,6 +29,8 @@ on:
       - "agent-bridle-core/src/spawn/launch.rs"
       - "agent-bridle-core/src/sandbox.rs"
       - "agent-bridle-core/tests/private_build.rs"
+      - "agent-bridle-core/tests/worker_resource_visibility.rs"
+      - "agent-bridle-core/src/spawn/resource_test_dir.rs"
       - "agent-bridle-fdguard/src/lib.rs"
       - "agent-bridle-fdguard/src/beneath.rs"
       - "agent-bridle-tool-shell/tests/brush_real.rs"
@@ -97,9 +99,9 @@ jobs:
         env:
           BRIDLE_REQUIRE_LANDLOCK: "1"
           BRIDLE_REQUIRE_USERNS: "1"
-        run: >-
-          cargo test -p agent-bridle-core --all-features --lib --
-          private_build_keeps_declared_resources_and_their_executable_visible --nocapture
+        run: |
+          cargo test -p agent-bridle-core --all-features --lib -- private_build_keeps_declared_resources_and_their_executable_visible --nocapture
+          cargo test -p agent-bridle-core --all-features --test worker_resource_visibility
       # The private leg must run: a failed namespace setup fails, not skips.
       - name: Build isolation private mode and deny-all fallback (user namespaces on)
         if: always()
