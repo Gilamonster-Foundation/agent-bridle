@@ -178,6 +178,24 @@ fn run_platform() {
         "heredoc_projection_matches_real_brush",
         heredoc_projection_matches_real_brush,
     );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "brace_reassembled_substitution_runs_in_real_brush",
+        brace_reassembled_substitution_runs_in_real_brush,
+    );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "brace_reassembly_is_refused_before_brush_runs_it",
+        brace_reassembly_is_refused_before_brush_runs_it,
+    );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "nested_operand_expansion_runs_in_real_brush",
+        nested_operand_expansion_runs_in_real_brush,
+    );
     run_async_case(
         &runtime,
         "literal_shell_words_match_real_brush_argv",
@@ -560,6 +578,78 @@ async fn static_words_match_real_brush_argv() {
         mismatches.len()
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Grounds the parameter-operand refusal in the real worker: Brush runs a
+/// prompt expansion nested in a default value, so the inspection, which
+/// returned no construct for it, must refuse it.
+#[cfg(unix)]
+async fn nested_operand_expansion_runs_in_real_brush() {
+    let source = r#"payload='$(printf ran)'; echo "${unset:-${payload@P}}""#;
+    agent_bridle_tool_shell::inspect_shell(source)
+        .expect_err("a prompt expansion nested in an operand must fail closed");
+    let out = tool()
+        .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
+        .await
+        .expect("invoke the nested operand expansion");
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["stdout"], "ran\n", "{out}");
+}
+
+/// Grounds the brace refusal in the real worker with no variable at all:
+/// Brush brace-expands the default value and parses each result again, so
+/// `{$,}(…)` becomes a command substitution that runs.
+#[cfg(unix)]
+async fn brace_reassembled_substitution_runs_in_real_brush() {
+    let source = r#"echo "${unset:-"{$,}(printf ran)"}""#;
+    agent_bridle_tool_shell::inspect_shell(source)
+        .expect_err("a substitution assembled by brace expansion must fail closed");
+    let out = tool()
+        .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
+        .await
+        .expect("invoke the brace-assembled substitution");
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["stdout"], "ran (printf ran)\n", "{out}");
+}
+
+/// Each source runs in Brush only if the inspector approves it, as a caller
+/// that gates on inspection would run it, and none may leave its marker.
+/// Before this fix the inspector approved all eight and Brush ran the first
+/// six payloads. It brace-expands neither an assignment value nor a
+/// here-string, so the inspector approves the last two.
+#[cfg(unix)]
+async fn brace_reassembly_is_refused_before_brush_runs_it() {
+    let dir = unique_temp("brace-reassembly");
+    std::fs::create_dir(&dir).expect("create brace fixture");
+    let mut ran = Vec::new();
+    for source in [
+        "payload='$(touch M)'; echo ${{payload@P,y}}",
+        r#"echo "${unset:-"${(,x}touch M){}"}""#,
+        "payload='$(touch M)'; echo hi > /dev/null${{payload@P,y}}",
+        "payload='$(touch M)'; for v in {$,}{payload@P}; do :; done",
+        "payload='$(touch M)'; a=(${{payload@P,y}})",
+        "payload='$(touch M)'; a[{$,}{payload@P}]=1",
+        "payload='$(touch M)'; x=${{payload@P,y}}; echo \"$x\"",
+        "payload='$(touch M)'; read -r v <<< {$,}{payload@P}",
+    ] {
+        if agent_bridle_tool_shell::inspect_shell(source).is_ok() {
+            tool()
+                .invoke(
+                    serde_json::json!({ "cmd": source, "cwd": dir }),
+                    &ctx(Caveats::top()),
+                )
+                .await
+                .expect("invoke an approved source");
+        }
+        if std::fs::remove_file(dir.join("M")).is_ok() {
+            ran.push(source);
+        }
+    }
+    std::fs::remove_dir_all(&dir).expect("remove brace fixture");
+    assert!(
+        ran.is_empty(),
+        "approved, and Brush ran the payload: {ran:#?}"
+    );
 }
 
 /// Grounds the here-document projection in the real worker: a literal body

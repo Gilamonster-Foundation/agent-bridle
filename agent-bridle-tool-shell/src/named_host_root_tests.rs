@@ -93,6 +93,35 @@ fn malformed_syntax_can_return_the_normal_parse_error() {
     assert!(lower_named_host_root_command(&format!("'{ROOT}' 'unterminated")).is_err());
 }
 
+/// The parent lowers agent source before any worker runs, so a brush-parser
+/// panic must be an error here, not a crash. Both panicked before this fix.
+#[test]
+fn a_source_that_panics_the_parser_is_an_error() {
+    for argument in [
+        "{1..2..99999999999999999999}",
+        "{a..c..99999999999999999999}",
+    ] {
+        let error = lower_named_host_root_command(&format!("'{ROOT}' {argument}"))
+            .expect_err("a parser panic must fail closed");
+        assert!(error.message().contains("panicked"), "{argument}: {error}");
+    }
+}
+
+/// brush-parser's parse time grows exponentially with nesting, and the
+/// parent parses before any worker. Before this fix, one level shallower
+/// than these, the first took 0.35 s and the second 1.0 s in a debug build.
+#[test]
+fn deep_nesting_is_refused_or_left_to_the_worker() {
+    let index = format!("{}0{}", "${a[".repeat(5), "]}".repeat(5));
+    let error = lower_named_host_root_command(&format!("a[{index}]=1 '{ROOT}'"))
+        .expect_err("a deeply nested array index must fail closed");
+    assert!(error.message().contains("nests too deeply"), "{error}");
+    let braces = format!("{}}}", "{a,".repeat(13));
+    assert!(lower_named_host_root_command(&format!("'{ROOT}' {braces}"))
+        .unwrap()
+        .is_none());
+}
+
 #[test]
 fn quoted_literals_preserve_empty_words_unicode_and_metacharacters() {
     let command = format!(r#"'{ROOT}' '' 'résumé' "literal * ${{not_expanded}}" '# ignored?'"#);
