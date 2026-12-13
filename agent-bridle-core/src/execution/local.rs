@@ -189,7 +189,7 @@ impl LocalExecutionBackend {
     }
 
     /// Wire a freshly spawned tree to its drainers, stdin writer, and reaper.
-    fn attach(
+    pub(super) fn attach(
         &self,
         spawned: ManagedSpawn,
         request: ExecutionRequest,
