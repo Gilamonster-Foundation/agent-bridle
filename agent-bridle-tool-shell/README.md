@@ -126,7 +126,8 @@ AST proves it is state-free: integer literals and operators are accepted, while
 variables, array references, assignments, and nested shell expansions fail
 closed. This matters because bash-like arithmetic recursively interprets shell
 state and array indices. The same state-free check covers parameter array
-subscripts and substring offsets/lengths. Indirect parameter expansion and the
+subscripts, substring offsets/lengths, and the index of an assigned array
+element, which Brush expands twice. Indirect parameter expansion and the
 prompt-expanding `@P` transformation also fail closed because they can
 reinterpret a runtime value as expansion syntax. It cannot show a
 substitution's value: that value exists only after the inner command runs.

@@ -196,6 +196,12 @@ fn run_platform() {
         "nested_operand_expansion_runs_in_real_brush",
         nested_operand_expansion_runs_in_real_brush,
     );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "assignment_index_runs_twice_in_real_brush",
+        assignment_index_runs_twice_in_real_brush,
+    );
     run_async_case(
         &runtime,
         "literal_shell_words_match_real_brush_argv",
@@ -649,6 +655,43 @@ async fn brace_reassembly_is_refused_before_brush_runs_it() {
     assert!(
         ran.is_empty(),
         "approved, and Brush ran the payload: {ran:#?}"
+    );
+}
+
+/// Grounds the assignment-index refusal in the real worker. Brush expands an
+/// assigned element's index as a word, then expands the result again as
+/// arithmetic, braces included, so syntax that quotes or a variable carry
+/// past the first expansion runs. The inspector approved each before.
+#[cfg(unix)]
+async fn assignment_index_runs_twice_in_real_brush() {
+    let dir = unique_temp("assignment-index");
+    std::fs::create_dir(&dir).expect("create index fixture");
+    let (mut approved, mut inert) = (Vec::new(), Vec::new());
+    for source in [
+        "payload='$(touch M)'; a['{$,}{payload@P}']=1",
+        "x='{$,}(touch M)'; a[$x]=1",
+        "a['$(touch M)']=1",
+        "x='$(touch M)'; a[$x]=1",
+    ] {
+        if agent_bridle_tool_shell::inspect_shell(source).is_ok() {
+            approved.push(source);
+        }
+        tool()
+            .invoke(
+                serde_json::json!({ "cmd": source, "cwd": dir }),
+                &ctx(Caveats::top()),
+            )
+            .await
+            .expect("invoke the index assignment");
+        if std::fs::remove_file(dir.join("M")).is_err() {
+            inert.push(source);
+        }
+    }
+    std::fs::remove_dir_all(&dir).expect("remove index fixture");
+    assert!(inert.is_empty(), "Brush did not run: {inert:#?}");
+    assert!(
+        approved.is_empty(),
+        "approved, though Brush runs the payload: {approved:#?}"
     );
 }
 
