@@ -133,16 +133,18 @@ mod linux {
                 Some(11),
                 "the private mount must hide the control"
             );
-            let actual =
-                [&direct, &visible, &hop, &nested].map(|name| probe(name, vec![name.clone()]));
+            // #565: the child must see the same intermediate mount when the
+            // supplied directory name ends in a separator or a dot component.
+            let actual = [direct, visible, hop.join(""), hop.join("."), hop, nested]
+                .map(|name| probe(&name, vec![name.clone()]));
             let private = (Some(BuildIsolation::Private), Some(0));
             let fallback = (Some(BuildIsolation::DenyAllFallback), Some(0));
             assert_eq!(
                 actual,
-                [private, fallback, fallback, fallback],
-                "direct, temporary, intermediate temporary names"
+                [private, fallback, fallback, fallback, fallback, fallback],
+                "direct, temporary, hop/, hop/., hop, linked parent"
             );
-            eprintln!("public worker opened all four declared spellings in the expected modes");
+            eprintln!("public worker opened all six declared spellings in the expected modes");
         }
         assert!(
             exact.success(),
