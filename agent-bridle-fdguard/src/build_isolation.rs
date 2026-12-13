@@ -1,7 +1,13 @@
 //! Child-side private loopback, scratch, PTYs and identity, with the existing floor on error.
 //! Allocation happens before fork. Private-mount rules bind descriptors opened
 //! after mounting, before either fence. No host or parent namespace is changed.
-//! Unstable: `confine` changes as the private PID namespace lands.
+//!
+//! Private PID namespace: the hook's process stays in the host PID namespace
+//! as a relay that never execs. It forks an init (PID 1, also never exec'd)
+//! and then the payload (PID 2), which finishes the hook and is the process
+//! std execs. The relay mirrors the payload's wait status; the relay's death
+//! by any means ends init, and the kernel then kills every member of the
+//! namespace.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
@@ -14,6 +20,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+
+mod pid_namespace;
+pub use pid_namespace::STARTUP_REPORT_TAG;
 
 /// Private pre-exec signal: namespace setup failed before any program ran.
 pub const RETRY_DENY_ALL: i32 = libc::ENONET;
@@ -109,7 +118,7 @@ fn needs_fallback<'a, 'b>(
 /// Private mode's banner, written last before exec. Each bind the child
 /// attached adds a line after it:
 /// `Build isolation: <source> bound read-only over <target>.`
-pub const PRIVATE: &str = "Build isolation: private loopback only; private tmpfs /tmp (2 GiB) and /dev/shm (256 MiB); private devpts (64 PTYs); private account files; host process IDs remain visible and signalable; external networking unavailable.\n";
+pub const PRIVATE: &str = "Build isolation: private loopback only; private tmpfs /tmp (2 GiB) and /dev/shm (256 MiB); private devpts (64 PTYs); private account files; private process IDs and /proc (this build's processes only); external networking unavailable.\n";
 pub const FALLBACK: &str = "Build isolation: deny-all fallback; loopback, private scratch and private PTYs unavailable; host process IDs remain visible and signalable. Local tests may fail because of this fence.\n";
 
 /// One mode's fences: the Landlock ruleset the child restricts itself to
@@ -171,7 +180,8 @@ impl SameObjectBind {
 }
 
 /// Install the prepared filesystem fence after new user, network and mount
-/// namespaces, with private tmpfs/devpts grants bound after mounting. Setup errors
+/// namespaces, with private tmpfs/devpts grants bound after mounting, in a
+/// private PID namespace with its own read-only `/proc`. Setup errors
 /// return RETRY_DENY_ALL before exec; the caller sets the returned flag and
 /// spawns a fresh child under the `fallback` fences. Fence installation
 /// errors refuse exec entirely. Host terminals and non-AF_UNIX sockets on stdio
@@ -180,6 +190,14 @@ impl SameObjectBind {
 /// mode never runs with a partial or substituted view.
 /// `deny_inherited_fds` must also be installed by the confined spawn funnel.
 ///
+/// In private mode the spawned process is a relay: it stays in the caller's
+/// PID namespace under both `fallback` fences, never execs, and exits as the
+/// payload (PID 2, the process that execs the program) did. Before the spawn
+/// returns, the relay sends one record on the returned receiver, which carries
+/// the relay's kernel credentials: [`STARTUP_REPORT_TAG`], init's and the
+/// payload's pids as native-endian `u32`s, and a pidfd for each. The receiver
+/// is `None` when the fallback is chosen here, before fork.
+///
 /// Preconditions:
 /// - the command's environment is cleared and set explicitly, because the
 ///   fallback choice judges only variables set on the command;
@@ -187,7 +205,9 @@ impl SameObjectBind {
 ///   both are read then. The working directory is checked again in the child;
 ///   a variable set later is not judged;
 /// - `private.filesystem` serves one command only: each private child adds its
-///   private mounts' rules to it, so a reused ruleset carries them along.
+///   private mounts' rules to it, so a reused ruleset carries them along;
+/// - the receiver stays open until the spawn returns: a relay that cannot send
+///   its record stops the build.
 ///
 /// The fallback choice is a heuristic over the working directory, the roots and
 /// the directory variables [`is_path_env`] names. A /tmp input named anywhere
@@ -198,7 +218,7 @@ pub fn confine<'a>(
     fences: BuildFences,
     (scratch_access, private_scratch): (u64, &[PathBuf]),
     roots: impl Iterator<Item = &'a Path>,
-) -> io::Result<Arc<AtomicBool>> {
+) -> io::Result<(Arc<AtomicBool>, Option<OwnedFd>)> {
     // Map to the same numeric identity so build tools do not suddenly run as
     // uid 0. Kernel credentials continue to name the original host identity.
     let uid = unsafe { libc::geteuid() };
@@ -206,6 +226,11 @@ pub fn confine<'a>(
     // NSS may allocate, load modules or contact a service: resolve only here,
     // before fork. A failed lookup selects the same fresh-child fallback.
     let identity = account_files(uid, gid);
+    // The kernel's addresses of this process's argv, for init to clear in its
+    // copy. A denied or malformed stat selects the fallback, never a guess.
+    let argv = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|stat| pid_namespace::argv_range(&stat));
     // Restore only the caller-owned run directories, never values discovered
     // in the child environment. All allocation and validation precede fork.
     let empty_dirs = empty_scratch_dirs(private_scratch);
@@ -213,7 +238,7 @@ pub fn confine<'a>(
     // including the worker's eventual directory controls. Decide before fork:
     // a covered input must retain its host view and its original grant rules.
     let use_fallback = Arc::new(AtomicBool::new(needs_fallback(
-        identity.is_ok() && empty_dirs.is_ok(),
+        identity.is_ok() && empty_dirs.is_ok() && argv.is_some(),
         command.get_current_dir().unwrap_or(Path::new(".")),
         roots,
         command
@@ -223,6 +248,14 @@ pub fn confine<'a>(
         |path| path.canonicalize(),
     )));
     let empty_dirs = empty_dirs.unwrap_or_default();
+    // Only a child that may run private reports. The harness's copy of the
+    // sender lives in the hook and closes with the command.
+    let (report, sender) = if use_fallback.load(Ordering::Relaxed) {
+        (None, None)
+    } else {
+        let (receiver, sender) = pid_namespace::report_channel()?;
+        (Some(receiver), Some(sender))
+    };
     let child_fallback = Arc::clone(&use_fallback);
     let uid_map = format!("{uid} {uid} 1\n").into_bytes();
     let gid_map = format!("{gid} {gid} 1\n").into_bytes();
@@ -291,6 +324,15 @@ pub fn confine<'a>(
                         private_identity(ruleset, scratch_access, files)
                     })
                     .and_then(|()| fences.private_binds.iter().try_for_each(bind_same_object))
+                    .and_then(|()| {
+                        // `Ok` only in the payload. An error before the payload
+                        // exists leaves no namespace; a payload error ends it.
+                        let missing = || io::Error::from_raw_os_error(libc::EINVAL);
+                        let sender = sender.as_ref().ok_or_else(missing)?;
+                        let argv = argv.as_ref().ok_or_else(missing)?;
+                        pid_namespace::private_pids(&fences.fallback, sender.as_raw_fd(), argv)?;
+                        pid_namespace::private_proc(ruleset, scratch_access)
+                    })
                     .is_err()
             {
                 // A partial user namespace cannot be undone. Exit before exec;
@@ -314,7 +356,7 @@ pub fn confine<'a>(
             Ok(())
         });
     }
-    Ok(use_fallback)
+    Ok((use_fallback, report))
 }
 
 fn temporary_root(path: &std::path::Path) -> Option<&'static std::path::Path> {
