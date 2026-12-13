@@ -150,3 +150,9 @@ libc = { version = "0.2", optional = true }
 # stays tokio-free unless `spawn-tokio` is also enabled (core's production code
 # remains std-only regardless).
 tokio = { workspace = true }
+
+# The public worker builder re-execs the current binary with fixed arguments.
+[[test]]
+name = "worker_resource_visibility"
+harness = false
+required-features = ["linux-landlock"]

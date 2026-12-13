@@ -9,10 +9,10 @@
 //! This module closes the shape generically, not site-by-site:
 //!
 //! * [`RuntimeClosure`] — the **explicit, minimal, harness-disjoint** ledger of
-//!   authority the harness legitimately adds beyond the delegated grant
-//!   (today: the trusted-worker executable). Anything the mechanism will be
-//!   asked to permit that is not in the delegated caveats MUST be declared
-//!   here; there is no other door.
+//!   authority the harness legitimately adds beyond the delegated grant (the
+//!   trusted-worker executable, and read-only directories of its aliases).
+//!   Anything the mechanism will be asked to permit that is not in the
+//!   delegated caveats MUST be declared here; there is no other door.
 //! * [`AdmittedFence`] — the one admission object. [`AdmittedFence::admit`]
 //!   derives the mechanism caveats (delegated ∪ declared closure) **once**,
 //!   checks the per-axis strength floor ([`unenforceable_axis`], L4) and the
@@ -270,12 +270,14 @@ impl AdmittedFence {
     /// to `project` what it will actually install for those caveats, then
     /// refuses unless ALL hold:
     ///
-    /// 1. **L3 harness-disjoint:** the backend-declared runtime closure touches
-    ///    no harness-private store and no undecidable axis
+    /// 1. **L3 harness-disjoint:** the runtime closure — the backend-declared
+    ///    closure plus the declared `closure`'s `fs_read` entries — touches no
+    ///    harness-private store and no undecidable axis
     ///    ([`closure_is_harness_disjoint`]).
     /// 2. **L3 scope (ruleset grain):** the backend's *resolved* authority — the
     ///    conservative upper bound on what the installed fence permits a hostile
-    ///    child — is `⊆ delegated ∪ runtime_closure` over the resolved lattice
+    ///    child — is `⊆ delegated ∪ runtime_closure`, with the closure of item 1
+    ///    (ADR 0002 INV-BOUND), over the resolved lattice
     ///    ([`admit`]). This is the #317 fix: the operand is the backend's real
     ///    projection ([`BackendProjection`]), not `from_delegated(mechanism_caveats)`,
     ///    so authority the ruleset installs beyond the grant (Landlock's
@@ -324,7 +326,13 @@ impl AdmittedFence {
         // drift from the fence. (This is NOT native semantic fidelity: OS access
         // masks, path/symlink interpretation, aliases and deputies still need the
         // CompiledFence + AppliedFenceEvidence / native-hostile-test layer.)
-        let projection = project(&mechanism_caveats);
+        let mut projection = project(&mechanism_caveats);
+        // These explicitly validated read operands are part of the authorized
+        // closure even when the backend itself adds no filesystem substrate.
+        projection.runtime_closure.fs_read = projection
+            .runtime_closure
+            .fs_read
+            .union(&ResolvedScope::concrete(closure.fs_read.iter().cloned()));
 
         // L3 (a): the declared runtime closure must be harness-disjoint — it may
         // rest on system loader/base-read substrate but never the harness's own
@@ -651,6 +659,43 @@ mod tests {
         // No other axis moved.
         assert_eq!(admitted.mechanism_caveats().fs_read, delegated.fs_read);
         assert_eq!(admitted.mechanism_caveats().net, delegated.net);
+    }
+
+    #[test]
+    fn declared_read_resource_is_bound_and_content_addressed() {
+        let delegated = Caveats {
+            fs_read: Scope::only(["/workspace".to_string()]),
+            fs_write: Scope::only(["/workspace".to_string()]),
+            ..Caveats::top()
+        };
+        let mechanism =
+            ConfinementMechanism::new(SandboxKind::Seatbelt, ChildNetworkPolicy::LandlockOnly);
+        let ordinary = AdmittedFence::admit(
+            &delegated,
+            RuntimeClosure::empty(),
+            mechanism,
+            advisory_floor(),
+            identity_projection,
+        )
+        .unwrap();
+        let closure = RuntimeClosure::empty()
+            .with_fs_read("/resources/helper".to_string())
+            .unwrap();
+        assert!(!closure.is_empty());
+        let resource = AdmittedFence::admit(
+            &delegated,
+            closure,
+            mechanism,
+            advisory_floor(),
+            identity_projection,
+        )
+        .unwrap();
+        let mut expected = delegated.clone();
+        expected.fs_read = Scope::only(["/workspace".to_string(), "/resources/helper".to_string()]);
+        assert_eq!(resource.mechanism_caveats(), &expected);
+        assert_ne!(ordinary.fence_id(), resource.fence_id());
+        assert!(resource.verify_applied(&expected).is_ok());
+        assert!(resource.verify_applied(&delegated).is_err());
     }
 
     #[test]

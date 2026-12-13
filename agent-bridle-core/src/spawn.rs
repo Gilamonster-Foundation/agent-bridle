@@ -25,6 +25,7 @@
 //! floor because their kernel coverage differs by backend and scope. The
 //! per-axis enforcement report is the authoritative statement of what held.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::{Read, Write};
@@ -43,6 +44,8 @@ use crate::{
 #[cfg(target_os = "linux")]
 mod build_namespace;
 mod launch;
+#[cfg(test)]
+mod resource_test_dir;
 mod worker_authority;
 mod worker_image;
 #[cfg(target_os = "linux")]
@@ -911,6 +914,10 @@ pub struct ConfinedCommand {
     /// Put the child in a fresh process group so a supervising caller can
     /// terminate the complete descendant tree at a timeout boundary.
     new_process_group: bool,
+    /// Validated fixed-worker alias roots; only SandboxedWorker can set these.
+    worker_read_resources: BTreeSet<String>,
+    /// Additional path spellings PrivateBuild must preserve. Never read grants.
+    worker_resource_lookups: Vec<PathBuf>,
     /// Read roots the caller holds as descriptors; the Landlock ruleset
     /// anchors on them instead of re-opening the root by path (#494).
     held_read_roots: Vec<crate::HeldReadRoot>,
@@ -940,6 +947,8 @@ impl ConfinedCommand {
             stdout: None,
             stderr: None,
             new_process_group: false,
+            worker_read_resources: BTreeSet::new(),
+            worker_resource_lookups: Vec::new(),
             held_read_roots: Vec::new(),
             private_build_scratch: Vec::new(),
             sandbox_policy: Arc::new(SandboxPolicy::default()),
@@ -1172,8 +1181,11 @@ impl ConfinedCommand {
         let closure_program = worker_image
             .as_ref()
             .map_or(self.program.as_str(), |image| image.program.as_str());
-        let closure =
+        let mut closure =
             trusted_worker_closure(kind, authority, closure_program, &self.sandbox_policy)?;
+        for root in &self.worker_read_resources {
+            closure = closure.with_fs_read(root.clone())?;
+        }
 
         // (3) THE admission (L2+L3+L4, one object). `AdmittedFence::admit`
         // derives the mechanism caveats (delegated ∪ declared closure) exactly
@@ -1308,10 +1320,26 @@ impl ConfinedCommand {
             private_build_scratch,
             // Already consumed above into `sandbox` via `best_available_sandbox`.
             sandbox_policy: _,
+            worker_read_resources,
+            worker_resource_lookups,
             // Consulted only on the `spawn_tokio` path, not this sync `spawn`.
             #[cfg(all(unix, feature = "spawn-tokio"))]
                 private_hosts: _,
         } = self;
+        // PrivateBuild must see the declared roots, and the executable their
+        // aliases name, whatever the caveats say: one under a temporary
+        // directory selects the fallback, which keeps the host's view of it.
+        let mut build_inputs: Vec<PathBuf> = if worker_read_resources.is_empty() {
+            Vec::new()
+        } else {
+            worker_read_resources
+                .iter()
+                .chain([&program])
+                .map(PathBuf::from)
+                .collect()
+        };
+
+        build_inputs.extend(worker_resource_lookups);
 
         let apply_admitted = admitted.clone();
         let spawned = std::thread::spawn(move || -> ToolResult<ConfinedChild> {
@@ -1400,6 +1428,7 @@ impl ConfinedCommand {
                         .map(|image| (image.program.as_str(), &image.file)),
                     &held_read_roots,
                     &private_build_scratch,
+                    &build_inputs,
                     crate::ApplyToken::core(),
                 )?
             } else {
@@ -1562,6 +1591,7 @@ pub struct SandboxedWorker {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     kind: TrustedWorkerKind,
     sandbox_policy: Arc<SandboxPolicy>,
+    read_only_resources: Vec<PathBuf>,
     held_read_roots: Vec<crate::HeldReadRoot>,
     temporary_env: Vec<(String, String)>,
     private_build_scratch: Vec<PathBuf>,
@@ -1579,6 +1609,7 @@ impl SandboxedWorker {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             kind: TrustedWorkerKind::Brush,
             sandbox_policy: Arc::new(SandboxPolicy::default()),
+            read_only_resources: Vec::new(),
             held_read_roots: Vec::new(),
             temporary_env: Vec::new(),
             private_build_scratch: Vec::new(),
@@ -1621,6 +1652,33 @@ impl SandboxedWorker {
     #[must_use]
     pub fn sandbox_policy(mut self, policy: Arc<SandboxPolicy>) -> Self {
         self.sandbox_policy = policy;
+        self
+    }
+
+    /// Declare read-only directories of aliases for this fixed worker executable.
+    ///
+    /// Each must be an absolute path to an existing directory that is empty or
+    /// holds only symlinks whose target is the current executable's canonical
+    /// path: files, subdirectories, chains, relative links and other targets
+    /// are refused. A root may neither contain nor lie under write authority
+    /// (the request's write grants, private-build scratch, configured device
+    /// sinks), nor may any ancestor of it or the executable, and it must be
+    /// outside any configured protected-root inventory. These checks compare
+    /// canonical paths, so they cannot see a bind mount or firmlink that names
+    /// a write root another way. An unrestricted or unresolved write grant
+    /// refuses these resources. Validation occurs at spawn; the caller must
+    /// retain their names, link targets and directory contents for the worker's
+    /// lifetime, and keep the image bytes stable, including through hard links.
+    ///
+    /// A new entry in a restricted fs_read set changes the admitted fence ID.
+    /// A duplicate or an unrestricted read scope leaves that ID unchanged.
+    /// PrivateBuild separately reports the realized isolation: an input under a
+    /// private temporary mount, including a hop in a supplied directory name,
+    /// selects the deny-all fallback so the child can use that name.
+    /// Resource declarations add no execution authority or ToolContext grant.
+    #[must_use]
+    pub fn read_only_resources(mut self, roots: Vec<PathBuf>) -> Self {
+        self.read_only_resources = roots;
         self
     }
 
@@ -1676,7 +1734,23 @@ impl SandboxedWorker {
         let executable = std::env::current_exe()
             .and_then(std::fs::canonicalize)
             .map_err(|error| ToolError::denied(format!("worker executable is invalid: {error}")))?;
-        let executable = executable.to_string_lossy().into_owned();
+        // Read once, so validation and the spawn below cannot disagree.
+        let unbridled = crate::is_unbridled();
+        let worker_read_resources = canonical_worker_read_resources(
+            &self.read_only_resources,
+            if unbridled {
+                &crate::Scope::All
+            } else {
+                &request_caveats.fs_write
+            },
+            &self.private_build_scratch,
+            &executable,
+            &self.sandbox_policy,
+        )?;
+        let executable = executable
+            .into_os_string()
+            .into_string()
+            .map_err(|_| ToolError::denied("worker executable is not representable exactly"))?;
         let [flag, kind] = self.kind.args();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (control, child_control) = std::os::unix::net::UnixStream::pair().map_err(|error| {
@@ -1715,12 +1789,17 @@ impl SandboxedWorker {
             .new_process_group()
             .sandbox_policy(self.sandbox_policy);
         if private_build {
+            command.worker_resource_lookups =
+                worker_resource_lookup_paths(self.read_only_resources).map_err(|error| {
+                    ToolError::denied(format!("cannot inspect worker resource spelling: {error}"))
+                })?;
             for (name, value) in self.temporary_env {
                 command = command.env(name, value);
             }
         }
+        command.worker_read_resources = worker_read_resources;
 
-        let mut confined = if crate::is_unbridled() {
+        let mut confined = if unbridled {
             command.spawn_authorized(cx, Caveats::top(), SpawnAuthority::TrustedWorker)
         } else {
             // No user-namespace precondition: a thread under a Landlock
@@ -1761,6 +1840,555 @@ impl SandboxedWorker {
                 },
             }),
         })
+    }
+}
+
+/// Keep the paths the kernel traverses when looking up a resource in the child.
+/// A link can cross a private mount and return to the original filesystem, so
+/// comparing just its first and last names loses an intermediate dependency.
+/// These inputs only select build isolation. The fence still uses canonical roots.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn worker_resource_lookup_paths(mut pending: Vec<PathBuf>) -> std::io::Result<Vec<PathBuf>> {
+    let mut names = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if !names.insert(path.clone()) || path == path.canonicalize()? {
+            continue;
+        }
+        // Include symlinks in directory components as well as at the leaf.
+        for prefix in path.ancestors() {
+            if std::fs::symlink_metadata(prefix)?.is_symlink() {
+                let target = std::fs::read_link(prefix)?;
+                let spelling = if target.is_absolute() {
+                    target
+                } else {
+                    // A relative link starts in the physical containing directory.
+                    prefix
+                        .parent()
+                        .expect("a symlink has a parent")
+                        .canonicalize()?
+                        .join(target)
+                };
+                pending.push(spelling);
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// Resolve narrowly declared worker aliases without trusting mutable child paths.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn canonical_worker_read_resources(
+    resources: &[PathBuf],
+    writable: &crate::Scope<String>,
+    scratch: &[PathBuf],
+    executable: &Path,
+    policy: &SandboxPolicy,
+) -> ToolResult<BTreeSet<String>> {
+    if resources.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let crate::Scope::Only(write_grants) = writable else {
+        return Err(ToolError::denied(
+            "read-only worker resources require bounded write authority",
+        ));
+    };
+    let mut write_roots = write_grants
+        .iter()
+        .map(|grant| {
+            let path = Path::new(grant);
+            if !path.is_absolute() {
+                return Err(ToolError::denied(
+                    "worker resource write grant is not absolute",
+                ));
+            }
+            path.canonicalize().map_err(|error| {
+                ToolError::denied(format!(
+                    "cannot resolve worker resource write grant: {error}"
+                ))
+            })
+        })
+        .collect::<ToolResult<Vec<_>>>()?;
+    // Write authority beyond the request's grant: private-build scratch, which
+    // private mode recreates empty and writable, and the device sinks. Each
+    // counts only where it exists, as in the fence and the mode choice.
+    write_roots.extend(
+        scratch
+            .iter()
+            .cloned()
+            .chain(
+                policy
+                    .device_sink_paths
+                    .resolve()
+                    .into_iter()
+                    .map(PathBuf::from),
+            )
+            .filter_map(|path| path.canonicalize().ok()),
+    );
+    // Every alias names the executable, so it must be as fixed as they are.
+    if write_roots
+        .iter()
+        .any(|write| executable.starts_with(write))
+    {
+        return Err(ToolError::denied(
+            "the worker executable lies under write authority",
+        ));
+    }
+    let protected_roots = match &policy.named_root_protected_roots {
+        None => BTreeSet::new(),
+        Some(inventory) if inventory.is_empty() => {
+            return Err(ToolError::denied(
+                "worker resources cannot be checked against an empty protected-root inventory",
+            ));
+        }
+        Some(_) => policy.resolve_named_root_protected_roots()?,
+    };
+    let mut roots = BTreeSet::new();
+    for resource in resources {
+        if !resource.is_absolute() {
+            return Err(ToolError::denied(
+                "worker resource directory must be absolute",
+            ));
+        }
+        // A safe canonical target does not make a writable alias leading to it
+        // safe: the child could replace that alias or relocate its parent.
+        for ancestor in resource.ancestors() {
+            let ancestor = ancestor.canonicalize().map_err(|error| {
+                ToolError::denied(format!("cannot resolve worker resource ancestor: {error}"))
+            })?;
+            if write_roots.iter().any(|write| ancestor.starts_with(write)) {
+                return Err(ToolError::denied(
+                    "worker resource has a writable relocation ancestor",
+                ));
+            }
+        }
+        let root = resource.canonicalize().map_err(|error| {
+            ToolError::denied(format!("cannot resolve worker resource directory: {error}"))
+        })?;
+        let root_text = root.to_str().ok_or_else(|| {
+            ToolError::denied("worker resource directory is not representable exactly")
+        })?;
+        if !root.is_dir()
+            || crate::admitted::entry_reaches_harness_private(
+                root_text,
+                &policy.harness_private_markers.resolve(),
+            )
+        {
+            return Err(ToolError::denied(
+                "worker resource must be a harness-disjoint directory",
+            ));
+        }
+        for write_root in &write_roots {
+            if root.starts_with(write_root) || write_root.starts_with(&root) {
+                return Err(ToolError::denied(
+                    "worker resource overlaps write authority or a writable relocation ancestor",
+                ));
+            }
+        }
+        for protected in &protected_roots {
+            let protected = Path::new(protected);
+            if root.starts_with(protected) || protected.starts_with(&root) {
+                return Err(ToolError::denied(
+                    "worker resource overlaps protected inventory",
+                ));
+            }
+        }
+        validate_worker_aliases(std::fs::read_dir(&root), executable)?;
+        roots.insert(root_text.to_owned());
+    }
+    Ok(roots)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn validate_worker_aliases(
+    entries: std::io::Result<std::fs::ReadDir>,
+    executable: &Path,
+) -> ToolResult<()> {
+    for entry in entries.map_err(|error| {
+        ToolError::denied(format!("cannot inspect worker resource directory: {error}"))
+    })? {
+        let entry = entry.map_err(|error| {
+            ToolError::denied(format!("cannot inspect worker resource entry: {error}"))
+        })?;
+        let file_type = entry.file_type().map_err(|error| {
+            ToolError::denied(format!(
+                "cannot inspect worker resource entry type: {error}"
+            ))
+        })?;
+        // One absolute hop to the canonical executable. A chain, a relative
+        // link or /proc/self/exe resolves through paths it does not fix.
+        if !file_type.is_symlink()
+            || !std::fs::read_link(entry.path())
+                .is_ok_and(|target| target.as_os_str() == executable.as_os_str())
+        {
+            return Err(ToolError::denied(
+                "worker resources hold only direct symlinks to the current executable",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod read_resource_tests {
+    use super::*;
+    use resource_test_dir::ResourceDir;
+
+    impl ResourceDir {
+        fn new() -> Self {
+            Self::new_in(&std::env::temp_dir())
+        }
+        fn dir(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        }
+    }
+    fn exe() -> PathBuf {
+        std::env::current_exe().unwrap().canonicalize().unwrap()
+    }
+    fn resolve(roots: &[PathBuf], writable: Scope<String>) -> ToolResult<BTreeSet<String>> {
+        canonical_worker_read_resources(roots, &writable, &[], &exe(), &SandboxPolicy::default())
+    }
+    fn only(path: &Path) -> Scope<String> {
+        Scope::only([path.to_str().unwrap().to_owned()])
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn worker_cx(caveats: Caveats) -> ToolContext {
+        struct AnyTool;
+        #[async_trait::async_trait]
+        impl crate::Tool for AnyTool {
+            fn name(&self) -> &str {
+                "any"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            async fn invoke(
+                &self,
+                _a: serde_json::Value,
+                _c: &ToolContext,
+            ) -> ToolResult<serde_json::Value> {
+                Ok(serde_json::Value::Null)
+            }
+        }
+        crate::Gate::new(0).authorize(&AnyTool, &caveats).unwrap()
+    }
+
+    /// #565: a stale candidate belongs to its creator, even after our fixture drops.
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    #[test]
+    fn private_build_resource_fixture_preserves_a_collision() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let parent = ResourceDir::new();
+        let taken = parent
+            .0
+            .join(format!("agent-bridle-resource-{}", std::process::id()));
+        fs::create_dir(&taken).unwrap();
+        fs::write(taken.join("keep"), b"existing").unwrap();
+        let allocated = ResourceDir::new_in(&parent.0);
+        assert_ne!(allocated.0, taken, "fixture adopted an existing directory");
+        assert_eq!(
+            fs::metadata(&allocated.0).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        let path = allocated.0.clone();
+        drop(allocated);
+        assert!(!path.exists());
+        assert_eq!(fs::read(taken.join("keep")).unwrap(), b"existing");
+    }
+
+    /// #565: opening an existing directory for listing can fail after is_dir succeeds.
+    #[test]
+    fn read_resources_refuse_a_directory_listing_error() {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let refusal = validate_worker_aliases(Err(error), &exe()).unwrap_err();
+        assert!(refusal
+            .to_string()
+            .contains("cannot inspect worker resource directory"));
+    }
+
+    /// #565: a slash after a regular executable makes the direct link unusable.
+    #[cfg(unix)]
+    #[test]
+    fn read_resources_require_the_exact_native_link_target() {
+        let root = ResourceDir::new();
+        let helper = root.0.join("helper");
+        let image = exe();
+        std::os::unix::fs::symlink(&image, &helper).unwrap();
+        assert!(resolve(std::slice::from_ref(&root.0), Scope::none()).is_ok());
+        std::fs::remove_file(&helper).unwrap();
+        let mut spelling = image.into_os_string();
+        spelling.push("/");
+        std::os::unix::fs::symlink(spelling, &helper).unwrap();
+        assert!(std::fs::metadata(&helper).is_err());
+        assert!(resolve(std::slice::from_ref(&root.0), Scope::none()).is_err());
+    }
+
+    #[test]
+    fn resource_declaration_defaults_empty() {
+        assert!(SandboxedWorker::brush().read_only_resources.is_empty());
+        assert!(resolve(&[], Scope::All).unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_resources_accept_disjoint_empty_roots_and_deduplicate() {
+        let dir = ResourceDir::new();
+        let resource = dir.dir("resource");
+        let writable = dir.dir("writable");
+        let resolved = resolve(&[resource.clone(), resource.clone()], only(&writable)).unwrap();
+        assert_eq!(
+            resolved,
+            BTreeSet::from([resource.to_str().unwrap().to_owned()])
+        );
+    }
+
+    #[test]
+    fn read_resources_reject_write_overlap_relocation_and_unknown_grants() {
+        let dir = ResourceDir::new();
+        let resource = dir.dir("resource");
+        for writable in [
+            Scope::All,
+            only(&resource),
+            only(&dir.0),
+            only(&resource.join("missing")),
+            only(&dir.0.join("missing")),
+        ] {
+            assert!(resolve(std::slice::from_ref(&resource), writable).is_err());
+        }
+        // The alias rule refuses this child too, so check which rule fired.
+        let child = dir.dir("resource/child");
+        let error = resolve(&[resource], only(&child)).unwrap_err();
+        assert!(
+            error.to_string().contains("overlaps write authority"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn read_resources_reject_files_nested_trees_and_private_roots() {
+        let dir = ResourceDir::new();
+        let resource = dir.dir("home-like");
+        std::fs::write(resource.join("secret"), "private").unwrap();
+        assert!(resolve(std::slice::from_ref(&resource), Scope::only([])).is_err());
+        assert!(resolve(&[resource.join("secret")], Scope::only([])).is_err());
+        assert!(resolve(&[dir.dir("private/.newt")], Scope::only([])).is_err());
+        assert!(resolve(&[dir.0.join("private")], Scope::only([])).is_err());
+        assert!(resolve(&[dir.0.join("missing")], Scope::only([])).is_err());
+    }
+
+    /// Without the absolute check, the relative root fails on its empty ancestor,
+    /// while the relative write grant resolves successfully.
+    #[test]
+    fn read_resources_reject_relative_directories_and_write_grants() {
+        let error = resolve(&[PathBuf::from(".")], Scope::only([])).unwrap_err();
+        assert!(error.to_string().contains("must be absolute"), "{error}");
+        let dir = ResourceDir::new();
+        let resource = dir.dir("resource");
+        let error = resolve(&[resource], Scope::only([".".to_owned()])).unwrap_err();
+        assert!(error.to_string().contains("not absolute"), "{error}");
+    }
+
+    #[test]
+    fn read_resources_reject_configured_protected_inventory_overlap() {
+        let dir = ResourceDir::new();
+        let resource = dir.dir("resource");
+        for protected in [&dir.0, &resource, &resource.join("future-private")] {
+            let policy = SandboxPolicy {
+                named_root_protected_roots: Some(BTreeSet::from([protected
+                    .to_str()
+                    .unwrap()
+                    .to_owned()])),
+                ..SandboxPolicy::default()
+            };
+            assert!(canonical_worker_read_resources(
+                std::slice::from_ref(&resource),
+                &Scope::only([]),
+                &[],
+                &std::env::current_exe().unwrap(),
+                &policy
+            )
+            .is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_resources_reject_relocatable_alias_ancestors() {
+        let dir = ResourceDir::new();
+        let resource = dir.dir("resource");
+        let writable = dir.dir("writable");
+        let alias = writable.join("resource-alias");
+        std::os::unix::fs::symlink(resource, &alias).unwrap();
+        assert!(resolve(&[alias], only(&writable)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_resources_accept_only_current_worker_aliases_and_resolve_write_aliases() {
+        let dir = ResourceDir::new();
+        let resource = dir.dir("resource");
+        let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+        std::os::unix::fs::symlink(&executable, resource.join("helper")).unwrap();
+        assert!(resolve(std::slice::from_ref(&resource), Scope::only([])).is_ok());
+        let alias = dir.0.join("alias");
+        std::os::unix::fs::symlink(&resource, &alias).unwrap();
+        assert!(resolve(std::slice::from_ref(&resource), only(&alias)).is_err());
+        let other = dir.0.join("other-executable");
+        std::fs::write(&other, "other").unwrap();
+        std::os::unix::fs::symlink(other, resource.join("wrong-helper")).unwrap();
+        assert!(resolve(&[resource], Scope::only([])).is_err());
+    }
+
+    /// #565 review: an alias must name the canonical executable in one
+    /// absolute hop. Each of these resolves to it today, but the worker can
+    /// retarget a hop under its write grant, `/proc/self/exe` names whichever
+    /// process follows it, and a relative link depends on its directory.
+    #[cfg(unix)]
+    #[test]
+    fn read_resources_refuse_any_alias_but_a_direct_link_to_the_executable() {
+        let dir = ResourceDir::new();
+        let writable = dir.dir("writable");
+        std::os::unix::fs::symlink(exe(), writable.join("hop")).unwrap();
+        let relative = dir.dir("relative");
+        let up = "../".repeat(relative.components().count() - 1);
+        let proc_exe =
+            cfg!(target_os = "linux").then(|| (dir.dir("proc"), PathBuf::from("/proc/self/exe")));
+        let outcomes: Vec<String> = [
+            (dir.dir("chain"), writable.join("hop")),
+            (
+                relative,
+                Path::new(&up).join(exe().strip_prefix("/").unwrap()),
+            ),
+        ]
+        .into_iter()
+        .chain(proc_exe)
+        .map(|(resource, target)| {
+            let helper = resource.join("helper");
+            std::os::unix::fs::symlink(&target, &helper).unwrap();
+            assert_eq!(helper.canonicalize().unwrap(), exe(), "{target:?}");
+            match resolve(&[resource], only(&writable)) {
+                Ok(_) => format!("{target:?}: accepted"),
+                Err(error) => format!("{target:?}: {error}"),
+            }
+        })
+        .collect();
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| outcome.contains("direct symlinks")),
+            "{outcomes:#?}"
+        );
+    }
+
+    /// #565 review: an alias is only as fixed as the executable it names. A
+    /// write grant over the executable's directory could replace it.
+    #[cfg(unix)]
+    #[test]
+    fn read_resources_refuse_an_executable_under_write_authority() {
+        let dir = ResourceDir::new();
+        let resource = dir.dir("resource");
+        std::os::unix::fs::symlink(exe(), resource.join("helper")).unwrap();
+        let error = resolve(&[resource], only(exe().parent().unwrap())).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("executable lies under write authority"),
+            "{error}"
+        );
+    }
+
+    /// #565 review: a configured device sink is write authority beyond
+    /// `fs_write`; the fence lets the worker write there.
+    #[test]
+    fn read_resources_refuse_a_configured_device_sink() {
+        let dir = ResourceDir::new();
+        let sink = dir.dir("sink");
+        let mut policy = SandboxPolicy::default();
+        policy
+            .device_sink_paths
+            .extra
+            .push(sink.to_str().unwrap().to_owned());
+        let error = canonical_worker_read_resources(
+            std::slice::from_ref(&sink),
+            &Scope::only([]),
+            &[],
+            &exe(),
+            &policy,
+        )
+        .unwrap_err();
+        // A root equal to a write scope is its own writable ancestor.
+        assert!(
+            error.to_string().contains("writable relocation ancestor"),
+            "{error}"
+        );
+    }
+
+    /// #565 review: an empty inventory is refused in the worker check's own
+    /// words, not NamedRoot's.
+    #[test]
+    fn read_resources_name_an_empty_protected_inventory() {
+        let dir = ResourceDir::new();
+        let policy = SandboxPolicy {
+            named_root_protected_roots: Some(BTreeSet::new()),
+            ..SandboxPolicy::default()
+        };
+        let error = canonical_worker_read_resources(
+            &[dir.dir("resource")],
+            &Scope::only([]),
+            &[],
+            &exe(),
+            &policy,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "worker resources cannot be checked against an empty protected-root inventory"
+            ),
+            "{error}"
+        );
+    }
+
+    /// #565 review: the public builder validates a bridled worker against the
+    /// request's write grant, and refuses before any process starts.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_bridled_worker_refuses_a_resource_under_its_write_grant() {
+        let dir = ResourceDir::new();
+        let cx = worker_cx(Caveats {
+            fs_write: only(&dir.0),
+            ..Caveats::top()
+        });
+        let error = SandboxedWorker::brush()
+            .read_only_resources(vec![dir.dir("resource")])
+            .spawn(&cx, "nonce", &dir.0)
+            .expect_err("a resource under the write grant must refuse the spawn");
+        assert!(
+            error.to_string().contains("writable relocation ancestor"),
+            "{error}"
+        );
+    }
+
+    /// #565 review: private-build scratch is write authority beyond the
+    /// request's grant. Private mode recreates it as an empty writable
+    /// directory, where the worker could place aliases of its own.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_worker_refuses_its_private_build_scratch_as_a_resource() {
+        let dir = ResourceDir::new();
+        let scratch = dir.dir("run");
+        let cx = worker_cx(Caveats {
+            fs_write: Scope::only([]),
+            ..Caveats::top()
+        });
+        let error = SandboxedWorker::brush()
+            .private_build_scratch(vec![scratch.clone()])
+            .read_only_resources(vec![scratch])
+            .spawn(&cx, "nonce", &dir.0)
+            .expect_err("private-build scratch is write authority");
+        assert!(
+            error.to_string().contains("writable relocation ancestor"),
+            "{error}"
+        );
     }
 }
 
@@ -4204,6 +4832,201 @@ mod landlock_child_tests {
 
         let _ = fs::remove_dir_all(worker.parent().unwrap());
         let _ = fs::remove_dir_all(&granted_read);
+    }
+
+    /// A declared worker read resource reaches the trusted worker's Landlock
+    /// fence as a read-only root. The worker can list it, but cannot create a
+    /// file in it or execute a program placed there: execution stays the
+    /// delegated grant plus the worker's own image.
+    #[test]
+    fn trusted_worker_reads_a_declared_resource_but_cannot_write_or_execute_it() {
+        let flag = |name: &str| std::env::var_os(name).is_some();
+        if skip_unless(
+            landlock_is_supported(),
+            flag("BRIDLE_REQUIRE_LANDLOCK"),
+            "kernel lacks Landlock",
+        ) {
+            return;
+        }
+        let system = |names: [&'static str; 2]| {
+            names
+                .into_iter()
+                .find(|path| Path::new(path).exists())
+                .expect("a system program for this test")
+        };
+        let worker = unique_dir("resource-worker").join("worker-sh");
+        crate::sandbox::copy_executable(system(["/bin/sh", "/usr/bin/sh"]), &worker);
+        let resource = unique_dir("read-resource");
+        crate::sandbox::copy_executable(
+            system(["/bin/true", "/usr/bin/true"]),
+            &resource.join("tool"),
+        );
+        let resource = resource
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let granted = unique_dir("resource-granted");
+        let granted_text = granted.to_string_lossy().into_owned();
+        let cx = ctx(Caveats {
+            fs_read: Scope::only([granted_text.clone()]),
+            fs_write: Scope::only([granted_text]),
+            exec: Scope::only([]),
+            ..Caveats::top()
+        });
+        let script = concat!(
+            r#"for entry in "$1"/*; do [ -e "$entry" ] || exit 11; done; "#,
+            r#"if echo > "$1/created"; then exit 12; fi; "#,
+            r#""$1/tool"; [ $? -eq 126 ] || exit 13"#,
+        );
+        let mut command = ConfinedCommand::new(worker.to_string_lossy().into_owned())
+            .args(["-c", script, "worker", resource.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.worker_read_resources = BTreeSet::from([resource.clone()]);
+        let status = command
+            .spawn_authorized(&cx, cx.caveats().clone(), SpawnAuthority::TrustedWorker)
+            .expect("a worker with a declared read resource must spawn")
+            .child
+            .wait()
+            .expect("wait");
+        for dir in [worker.parent().unwrap(), Path::new(&resource), &granted] {
+            let _ = fs::remove_dir_all(dir);
+        }
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "11: the listing failed; 12: the write succeeded; 13: execution was not refused"
+        );
+    }
+
+    /// #565 review: the public builder hands its validated roots to the fence.
+    /// With `fs_read` restricted, the same bridled spawn gets a different fence
+    /// id once it declares one empty root.
+    #[test]
+    fn a_bridled_workers_declared_resource_reaches_its_fence_id() {
+        let flag = |name: &str| std::env::var_os(name).is_some();
+        if skip_unless(
+            landlock_is_supported(),
+            flag("BRIDLE_REQUIRE_LANDLOCK"),
+            "kernel lacks Landlock",
+        ) {
+            return;
+        }
+        let cwd = unique_dir("resource-cwd");
+        let writable = unique_dir("resource-writable");
+        let resource = unique_dir("resource-root");
+        let cx = ctx(Caveats {
+            fs_read: Scope::only([cwd.to_string_lossy().into_owned()]),
+            fs_write: Scope::only([writable.to_string_lossy().into_owned()]),
+            exec: Scope::only([]),
+            ..Caveats::top()
+        });
+        let fence = |roots: Vec<PathBuf>| {
+            let mut worker = SandboxedWorker::brush()
+                .read_only_resources(roots)
+                .spawn(&cx, "nonce", &cwd)
+                .expect("spawn");
+            let id = worker.control.as_ref().unwrap().fence.fence_id.clone();
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
+            id
+        };
+        let ids = [
+            fence(vec![]),
+            fence(vec![resource.clone()]),
+            fence(vec![cwd.clone()]),
+        ];
+        for dir in [&cwd, &writable, &resource] {
+            let _ = fs::remove_dir_all(dir);
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids[0], ids[2], "an already granted read changes no caveat");
+    }
+
+    /// #565 review: PrivateBuild's mode choice sees a worker's declared
+    /// resources and the executable their aliases name, whatever the request's
+    /// `fs_read` and `exec` shapes. Here those are `All`, so neither reaches
+    /// the caveats, and private mode would mount its own /tmp over them. The
+    /// control runs private without a declaration, so the fallback is the
+    /// declaration's doing; a host without user namespaces cannot show it.
+    #[test]
+    fn private_build_keeps_declared_resources_and_their_executable_visible() {
+        let flag = |name: &str| std::env::var_os(name).is_some();
+        if skip_unless(
+            landlock_is_supported(),
+            flag("BRIDLE_REQUIRE_LANDLOCK"),
+            "kernel lacks Landlock",
+        ) {
+            return;
+        }
+        // Literally /tmp, whatever TMPDIR says: that is what the mount covers.
+        let owned = resource_test_dir::ResourceDir::new_in(Path::new("/tmp"));
+        let tmp = &owned.0;
+        let marker = tmp.join("marker");
+        fs::write(&marker, "x").unwrap();
+        let host_sh = fs::canonicalize("/bin/sh").unwrap();
+        let tmp_sh = tmp.join("worker-sh");
+        crate::sandbox::copy_executable(host_sh.to_str().unwrap(), &tmp_sh);
+        // Exit 0 when `probe` is visible to the worker, 11 when it is not.
+        let run = |worker: &Path, exec: Scope<String>, resource: Option<&Path>, probe: &Path| {
+            let cx = ctx(Caveats {
+                fs_read: Scope::All,
+                fs_write: Scope::only([]),
+                exec,
+                net: Scope::none(),
+                ..Caveats::top()
+            });
+            let policy = SandboxPolicy {
+                child_network: crate::ChildNetworkPolicy::PrivateBuild,
+                ..SandboxPolicy::default()
+            };
+            let mut command = ConfinedCommand::new(worker.to_string_lossy().into_owned())
+                .args(["-c", r#"[ -e "$1" ] || exit 11"#, "worker"])
+                .arg(probe)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .sandbox_policy(Arc::new(policy));
+            command.worker_read_resources = resource
+                .map(|path| path.to_string_lossy().into_owned())
+                .into_iter()
+                .collect();
+            let mut confined = command
+                .spawn_authorized(&cx, cx.caveats().clone(), SpawnAuthority::TrustedWorker)
+                .expect("spawn");
+            let status = confined.child.wait().expect("wait");
+            (confined.build_isolation, status.code())
+        };
+        let control = run(&host_sh, Scope::only([]), None, &marker);
+        let results = [
+            run(&host_sh, Scope::only([]), Some(tmp.as_path()), &marker),
+            run(&tmp_sh, Scope::All, None, &tmp_sh),
+            run(
+                &tmp_sh,
+                Scope::All,
+                Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+                &tmp_sh,
+            ),
+        ];
+        if control.0 != Some(BuildIsolation::Private) {
+            let what =
+                "private build mode cannot run here (user namespaces, or a checkout under /tmp)";
+            skip_unless(false, flag("BRIDLE_REQUIRE_USERNS"), what);
+            return;
+        }
+        use BuildIsolation::{DenyAllFallback, Private};
+        assert_eq!(
+            results,
+            [
+                (Some(DenyAllFallback), Some(0)),
+                (Some(Private), Some(11)),
+                (Some(DenyAllFallback), Some(0)),
+            ],
+            "a declared root under /tmp; an executable under /tmp, undeclared; then declared"
+        );
     }
 
     /// Whether a proof test should skip for a missing prerequisite. A required
