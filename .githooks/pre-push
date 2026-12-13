@@ -18,6 +18,8 @@
 # runs the same tests, core's `--test private_build` and lib `git_exec_path_tests`
 # included, but without that flag whatever needs user namespaces skips where
 # they are restricted.
+# brush_real's `private_build_worker_runs_as_its_namespaces_payload` is one of
+# them; Userns Proofs runs it with both REQUIRE flags.
 #
 # Do NOT bypass with --no-verify. If this fails, fix the issue.
 

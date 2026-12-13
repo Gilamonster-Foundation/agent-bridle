@@ -552,6 +552,12 @@ impl OwnedWorker {
         crate::kill_child_tree(&mut self.confined.child);
         self.confined.child.wait().map_err(ToolError::from)?;
         self.reaped = true;
+        // A private build's child is its relay: the workers inside its PID
+        // namespace are gone only once the namespace's init is.
+        #[cfg(target_os = "linux")]
+        if let Some(namespace) = &self.confined.build_namespace {
+            namespace.wait_gone(agent_bridle_core::BUILD_TEARDOWN_BOUND)?;
+        }
         Ok(())
     }
 
@@ -1109,6 +1115,82 @@ mod cancel_tests {
         Gate::new(0)
             .authorize(&AnyTool, &granted)
             .expect("authorize")
+    }
+
+    /// With a live namespace independent of the worker's relay, termination
+    /// must report timeout. On the ordinary path success certifies that the
+    /// same kernel handles are already gone.
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    #[test]
+    fn worker_termination_requires_an_empty_private_namespace() {
+        use agent_bridle_core::{ChildNetworkPolicy, ConfinedCommand, ConfinedStdio};
+        if !agent_bridle_core::landlock_is_supported() {
+            assert!(std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none());
+            return;
+        }
+        let grant = ctx(Caveats {
+            net: Scope::none(),
+            ..Caveats::top()
+        });
+        let policy = Arc::new(SandboxPolicy {
+            child_network: ChildNetworkPolicy::PrivateBuild,
+            ..SandboxPolicy::default()
+        });
+        let mut build = ConfinedCommand::new("/bin/cat")
+            .new_process_group()
+            .stdin(ConfinedStdio::Piped)
+            .sandbox_policy(policy)
+            .spawn(&grant)
+            .unwrap();
+        let Some(namespace) = build.build_namespace.take() else {
+            drop(build.child.stdin.take());
+            use rustix::event::{poll, PollFd, PollFlags};
+            use rustix::process::{pidfd_open, Pid, PidfdFlags};
+            let fd = pidfd_open(Pid::from_child(&build.child), PidfdFlags::empty()).unwrap();
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            poll(&mut fds, Some(&Duration::from_secs(5).try_into().unwrap())).unwrap();
+            build
+                .child
+                .try_wait()
+                .unwrap()
+                .expect("fallback child exited on EOF");
+            assert!(std::env::var_os("BRIDLE_REQUIRE_USERNS").is_none());
+            return;
+        };
+        let mut worker = OwnedWorker {
+            confined: SandboxedWorker::brush()
+                .spawn(
+                    &ctx(Caveats::top()),
+                    "teardown-test",
+                    std::path::Path::new("/"),
+                )
+                .unwrap(),
+            reaped: false,
+        };
+        worker.confined.build_namespace = Some(namespace);
+        let refused = worker.terminate();
+        let still_live = worker
+            .confined
+            .build_namespace
+            .as_ref()
+            .unwrap()
+            .wait_gone(Duration::ZERO);
+        // Put the actual relay back under this owner for the successful leg.
+        worker.confined.child = build.child;
+        worker.reaped = false;
+        worker.terminate().unwrap();
+        worker
+            .confined
+            .build_namespace
+            .as_ref()
+            .unwrap()
+            .wait_gone(Duration::ZERO)
+            .expect("successful teardown returned with namespace members alive");
+        assert_eq!(still_live.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            matches!(&refused, Err(ToolError::Exec(error)) if error.kind() == std::io::ErrorKind::TimedOut),
+            "termination of a live namespace returned {refused:?}"
+        );
     }
 
     /// A pre-tripped flag makes the run abort at the very first external-spawn

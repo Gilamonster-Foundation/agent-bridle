@@ -451,7 +451,7 @@ fn parent_snapshot(stream: &UnixStream) -> Result<ParentSnapshot, String> {
     #[cfg(target_os = "macos")]
     let peer_pid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
         .map_err(|error| format!("read worker-control peer PID: {error}"))?;
-    let image = inspect_image_with_fallback(peer_pid)?;
+    let image = parent_image(ppid, peer_pid, inspect_image_with_fallback)?;
     Ok(ParentSnapshot {
         ppid,
         peer_pid,
@@ -460,6 +460,27 @@ fn parent_snapshot(stream: &UnixStream) -> Result<ParentSnapshot, String> {
         token: nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerToken)
             .map_err(|error| format!("read worker-control peer audit token: {error}"))?,
     })
+}
+
+/// The launcher's image, or `Unknown` for a launcher this worker cannot name.
+/// Linux reads parent and peer pid 0 only for a launcher in an ancestor PID
+/// namespace, as a private build's relay and harness are: there is no
+/// `/proc/0/exe` to inspect. The frame's sender must then read 0 as well, with
+/// this worker's uid; the host checks this worker's image and parentage
+/// before it sends any authority.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn parent_image(
+    ppid: i32,
+    peer_pid: i32,
+    inspect: impl FnOnce(i32) -> Result<ImageIdentityState, String>,
+) -> Result<ImageIdentityState, String> {
+    #[cfg(target_os = "linux")]
+    if ppid == 0 && peer_pid == 0 {
+        return Ok(ImageIdentityState::Unknown);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ppid;
+    inspect(peer_pid)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -499,11 +520,6 @@ fn verify_parent_with(
             "worker-control peer PID {} is not parent PID {}",
             pre.peer_pid, pre.ppid
         ));
-    }
-    // Linux reports parent PID 0 for a launcher outside this PID namespace.
-    // This worker cannot name that process or check its image.
-    if pre.ppid <= 0 {
-        return Err("worker-control parent is outside this PID namespace".to_string());
     }
     if let ImageIdentityState::Known(peer_image) = pre.image {
         if own_image()? != peer_image {
@@ -733,11 +749,38 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn launcher_credentials_match_the_parent() {
+    fn ancestor_launcher_has_no_image_in_the_worker_namespace() {
+        let image = parent_image(0, 0, |_| Err("outside image is unnameable".into()))
+            .expect("a launcher in an ancestor namespace has no /proc/0/exe to read");
+        assert_eq!(image, ImageIdentityState::Unknown);
+        for (ppid, peer) in [(0, 21), (21, 0), (21, 21)] {
+            assert!(parent_image(ppid, peer, |_| Err("image read failed".into())).is_err());
+        }
+        let image = ImageIdentityState::Known(ImageIdentity { dev: 7, ino: 11 });
+        assert_eq!(
+            parent_image(21, 21, |pid| {
+                assert_eq!(pid, 21);
+                Ok(image.clone())
+            }),
+            Ok(image)
+        );
+    }
+
+    /// Parent, peer and frame sender agree in this worker's namespace: all the
+    /// same visible pid, or all 0 for a launcher in an ancestor namespace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_credentials_match_both_namespace_coordinates() {
         for (ppid, peer, sender, uid, accepted) in [
             (21, 21, 21, 42, true),
+            (0, 0, 0, 42, true),
             (22, 21, 21, 42, false),
             (21, 21, 22, 42, false),
+            (0, 0, 21, 42, false),
+            (21, 0, 0, 42, false),
+            (0, 21, 21, 42, false),
+            (21, 21, 0, 42, false),
+            (0, 0, 0, 43, false),
             (21, 21, 21, 43, false),
         ] {
             let snapshot = ParentSnapshot {
@@ -758,27 +801,6 @@ mod tests {
                 "ppid={ppid} peer={peer} sender={sender} uid={uid}: {result:?}"
             );
         }
-    }
-
-    /// `getppid`, `SO_PEERCRED` and the frame's credentials all read 0 for a
-    /// launcher outside this PID namespace, and this worker cannot name its
-    /// image. Any same-uid process can be that launcher, so it is refused.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn launcher_outside_the_pid_namespace_is_refused() {
-        let snapshot = ParentSnapshot {
-            ppid: 0,
-            peer_pid: 0,
-            image: ImageIdentityState::Unknown,
-        };
-        let result = verify_parent_with(
-            Ok(snapshot.clone()),
-            Ok(snapshot),
-            FrameCredentials { pid: 0, uid: 42 },
-            || panic!("an unknown parent image needs no current-image lookup"),
-            42,
-        );
-        assert!(result.is_err(), "an all-zero launcher was accepted");
     }
 
     #[cfg(target_os = "linux")]
