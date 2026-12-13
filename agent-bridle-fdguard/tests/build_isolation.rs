@@ -203,13 +203,16 @@ fn child() {
         procs.join(","),
         errno(std::fs::read("/proc/meminfo")),
         errno(std::fs::read_link("/proc/1/exe")),
-        errno(std::fs::read("/proc/1/environ")),
+        errno(File::open("/proc/1/environ")),
     );
     io::stdout().flush().unwrap();
     match std::env::var(THEN).as_deref() {
         Ok("exit") => std::process::exit(7),
         // SAFETY: no pointer arguments.
         Ok("kill-group") => unsafe {
+            // Refuse to signal a group the fixture does not lead, including
+            // when running against a broken group setup during mutation tests.
+            assert_eq!(libc::getpgrp(), libc::getpid(), "payload process group");
             libc::kill(0, libc::SIGKILL);
         },
         // Until the test closes this child's stdin.
@@ -789,7 +792,7 @@ fn private_mode_relay_and_init_are_not_dumpable() {
     // The spawn returned once both had closed the exec-status pipe, which each
     // does only after it hardened.
     for pid in [child.id(), init] {
-        let environ = std::fs::read(format!("/proc/{pid}/environ"));
+        let environ = File::open(format!("/proc/{pid}/environ")).map(drop);
         assert!(
             environ
                 .as_ref()
