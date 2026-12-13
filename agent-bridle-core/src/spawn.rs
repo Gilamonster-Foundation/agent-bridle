@@ -2211,6 +2211,26 @@ mod read_resource_tests {
         }
     }
 
+    /// #565: a trailing slash or dot must preserve intermediate lookup paths.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn read_resources_keep_intermediate_lookup_paths_for_directory_spellings() {
+        let dir = ResourceDir::new();
+        let resource = dir.dir("resource");
+        let alias = dir.0.join("alias");
+        let name = dir.0.join("name");
+        std::os::unix::fs::symlink(resource, &alias).unwrap();
+        std::os::unix::fs::symlink(&alias, &name).unwrap();
+        for spelling in [name.join(""), name.join("."), name] {
+            let paths = worker_resource_lookup_paths(vec![spelling.clone()]).unwrap();
+            assert!(
+                paths.contains(&alias),
+                "missing intermediate link for {spelling:?}"
+            );
+        }
+    }
+
+    /// #565: the grant applies to intermediate links in the root's own name.
     #[cfg(unix)]
     #[test]
     fn read_resources_reject_relocatable_alias_ancestors() {
@@ -2219,7 +2239,15 @@ mod read_resource_tests {
         let writable = dir.dir("writable");
         let alias = writable.join("resource-alias");
         std::os::unix::fs::symlink(resource, &alias).unwrap();
-        assert!(resolve(&[alias], only(&writable)).is_err());
+        let name = dir.0.join("name");
+        std::os::unix::fs::symlink(&alias, &name).unwrap();
+        for spelling in [alias, name] {
+            let error = resolve(&[spelling], only(&writable)).unwrap_err();
+            assert!(
+                error.to_string().contains("writable relocation ancestor"),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]
