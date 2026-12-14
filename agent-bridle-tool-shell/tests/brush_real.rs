@@ -662,7 +662,9 @@ async fn brace_reassembly_is_refused_before_brush_runs_it() {
 /// assigned element's index as a word, then expands the result again as
 /// arithmetic, braces included, so syntax that quotes, a variable or a tilde
 /// carry past the first expansion runs: `~0` becomes the working directory,
-/// in the last row one named `x$(touch M)`. The inspector approved each before.
+/// in the tilde row one named `x$(touch M)`. In the last row an empty alias
+/// leaves no command word, so Brush assigns the suffix word. The inspector
+/// approved each before.
 #[cfg(unix)]
 async fn assignment_index_runs_twice_in_real_brush() {
     let dir = unique_temp("assignment-index");
@@ -674,6 +676,7 @@ async fn assignment_index_runs_twice_in_real_brush() {
         "a['$(touch M)']=1",
         "x='$(touch M)'; a[$x]=1",
         "mkdir 'x$(touch M)' && cd 'x$(touch M)' && a[~0]=1",
+        "shopt -s expand_aliases; alias e=; e a['$(touch M)']=1",
     ] {
         if agent_bridle_tool_shell::inspect_shell(source).is_ok() {
             approved.push(source);

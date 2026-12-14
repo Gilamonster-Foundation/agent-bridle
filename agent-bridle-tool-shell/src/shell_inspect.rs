@@ -740,8 +740,10 @@ fn inspect_simple_command(
                 CommandPrefixOrSuffixItem::Word(word)
                 | CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
                     inspect_word_constructs(word, true, options, depth, constructs, warnings)?;
-                    // Brush reads a suffix word as an assignment only for a
-                    // declaration builtin; any other command gets an argument.
+                    // Brush reads a suffix `name[i]=v` as an assignment for
+                    // its declaration builtins: these five, and `builtin`,
+                    // refused above. An empty alias would make any suffix
+                    // one, so `alias` is refused above too.
                     if let (
                         CommandPrefixOrSuffixItem::AssignmentWord(assignment, _),
                         Some("declare" | "typeset" | "local" | "readonly" | "export"),
@@ -1936,6 +1938,9 @@ fn unprojectable_program_reason(program: &str) -> Option<&'static str> {
             | "runuser"
             | "busybox"
             | "watch"
+            // Brush runs an alias's body in place of its name, and an empty
+            // body turns any suffix `name[i]=v` into an assignment.
+            | "alias"
     ) {
         return Some(
             "this dispatcher can select, construct, or evaluate another command that is absent \
@@ -3109,12 +3114,15 @@ mod tests {
         );
     }
 
-    /// A suffix word shaped like `name[i]=v` is an assignment only for a
-    /// declaration builtin. Any other command, in Brush and in bash, gets it
-    /// as a plain argument, as HTTPie's nested JSON and curl's form arrays
-    /// expect. Brush expands a declared index once and reads it as an
-    /// integer, but bash evaluates it as arithmetic, so a declared index
-    /// still gets the check.
+    /// Brush reads a suffix word shaped like `name[i]=v` as an assignment
+    /// for its declaration builtins: these five, and `builtin`, which the
+    /// inspector refuses. An empty alias would make any suffix an
+    /// assignment, in Brush and in bash, so `alias` is refused too
+    /// (`aliases_fail_closed`). Any other command gets the word as a plain
+    /// argument, as HTTPie's nested JSON and curl's form arrays expect.
+    /// Brush expands a declared index once and reads it as an integer, but
+    /// bash evaluates it as arithmetic, so a declared index still gets the
+    /// check.
     #[test]
     fn only_declaration_builtins_take_suffix_assignments() {
         assert_index_verdicts(
@@ -3132,6 +3140,34 @@ mod tests {
                 "http POST example.org/users user[name]=bob",
                 "curl -d user[name]=bob -d user[email]=b@example.org https://example.org/u",
             ],
+        );
+    }
+
+    /// With `expand_aliases` on, Brush runs an alias's body in place of its
+    /// name, and the inventory names only the alias. An empty alias leaves
+    /// no command word, so Brush, like bash, applies a suffix `name[i]=v` as
+    /// an assignment and expands its index twice. The inspector approved
+    /// each row, and Brush runs each payload; `tests/brush_real.rs` runs the
+    /// first. So `alias` is refused, as every function definition is.
+    #[test]
+    fn aliases_fail_closed() {
+        let approved: Vec<_> = [
+            "shopt -s expand_aliases; alias e=; e a['$(touch M)']=1",
+            "shopt -s expand_aliases; alias e='touch M'; e",
+            "shopt -s expand_aliases; alias echo=; echo a['$(touch M)']=1",
+        ]
+        .into_iter()
+        .filter(|source| {
+            !inspect_shell(source).is_err_and(|error| {
+                error
+                    .message()
+                    .starts_with("`alias` cannot be projected statically")
+            })
+        })
+        .collect();
+        assert!(
+            approved.is_empty(),
+            "not refused for `alias`: {approved:#?}"
         );
     }
 
