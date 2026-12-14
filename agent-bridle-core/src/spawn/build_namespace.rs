@@ -20,16 +20,15 @@ pub struct BuildNamespace {
     pub payload_pid: u32,
 }
 
-/// How long dropping a [`BuildNamespace`] waits for its teardown. A member
-/// stuck in uninterruptible kernel I/O can outlast it; the wait then reports
-/// that, never that the member stopped.
+/// Maximum time spent waiting for init during drop if no earlier wait was
+/// attempted. After any earlier wait, including a zero-duration poll, drop
+/// uses a zero wait bound. Members blocked in kernel I/O can outlive the wait.
+/// Call [`BuildNamespace::terminate`] or [`BuildNamespace::wait_gone`] and
+/// check its result when the caller needs confirmation of an empty namespace.
 pub const BUILD_TEARDOWN_BOUND: Duration = Duration::from_millis(500);
 
 impl Drop for BuildNamespace {
-    /// Kill every member through init. A drop cannot report: an owner that
-    /// needs the outcome calls [`BuildNamespace::terminate`] or
-    /// [`BuildNamespace::wait_gone`] first, after which this only re-sends the
-    /// kill and does not wait again.
+    /// Request teardown through init's pidfd and discard the bounded result.
     fn drop(&mut self) {
         let bound = if self.waited.load(Ordering::Relaxed) {
             Duration::ZERO
