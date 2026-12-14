@@ -25,6 +25,11 @@
 //! The process spawning is behind a `Spawner` seam (mocked in unit tests; real
 //! path in `tests/real_spawn.rs`). Brush is the carried full-grammar alternative
 //! behind the same construction-time registry seam.
+//!
+//! With `brush` enabled, Linux and macOS export `BrokerClient` for helpers
+//! with an explicitly delegated Unix socket. The host callback contracts are
+//! available with `brush`. Shell dispatch integration is staged. The server
+//! accepts process-attributed requests on Linux and refuses them on macOS.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -45,12 +50,23 @@ pub fn with_posix_command_discovery(command: &str) -> String {
     not(test),
     expect(
         dead_code,
-        reason = "Private codec awaits authenticated transport integration"
+        reason = "the server-side codec awaits command broker integration; other targets have no transport"
     )
 )]
 mod broker_codec;
+#[cfg(all(feature = "brush", any(target_os = "linux", target_os = "macos")))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the server half has no caller until the command broker runs it"
+    )
+)]
+mod broker_transport;
 #[cfg(feature = "brush")]
 mod command_broker;
+#[cfg(all(feature = "brush", any(target_os = "linux", target_os = "macos")))]
+pub use broker_transport::BrokerClient;
 #[cfg(feature = "brush")]
 pub use command_broker::{
     BrokerCommand, BrokerControl, BrokerPeer, BrokerProcess, BrokerSession, CommandBroker,

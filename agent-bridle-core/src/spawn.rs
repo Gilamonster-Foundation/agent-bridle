@@ -504,6 +504,16 @@ fn pid_namespace_ids(status: &str) -> ToolResult<Vec<u32>> {
     Ok(ids)
 }
 
+/// Parse the innermost PID from kernel status read in the caller's namespace.
+/// This translates a kernel-attested process; it does not authenticate a report.
+#[cfg(target_os = "linux")]
+pub fn nspid_innermost(status: &str) -> ToolResult<u32> {
+    pid_namespace_ids(status)?
+        .last()
+        .copied()
+        .ok_or_else(|| ToolError::denied("empty PID namespace translation"))
+}
+
 /// Read the PID of a visible, unreaped process from its pidfd's
 /// `/proc/self/fdinfo` entry. After a numeric PID lookup, recheck that the
 /// handle still identifies the same unreaped process. An exited child keeps
@@ -3469,6 +3479,24 @@ mod tests {
                 result.is_err(),
                 "payload={payload_pid}, reported={reported}, credentials={credentials:?}, status={status:?}, image={image}"
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidns_translation_parses_only_complete_positive_coordinates() {
+        assert_eq!(nspid_innermost("NSpid: 42\n").unwrap(), 42);
+        assert_eq!(nspid_innermost("Name: worker\nNSpid:\t42\t2\n").unwrap(), 2);
+        for status in [
+            "",
+            "NSpid:",
+            "NSpid: 42 0",
+            "NSpid: 0 2",
+            "NSpid: -1",
+            "NSpid: wrong 2",
+            "NSpid: 42\nNSpid: 2",
+        ] {
+            assert!(nspid_innermost(status).is_err(), "{status:?}");
         }
     }
 
