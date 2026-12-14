@@ -221,13 +221,13 @@ impl ControlSocket<'_> {
 
     /// Recheck the invocation immediately before each attempt to hand the
     /// descriptor to the kernel, including retries after backpressure.
+    /// An unbounded macOS send returns the kernel's `EMSGSIZE` immediately.
     pub fn send_descriptor_if(
         &mut self,
         descriptor: BorrowedFd<'_>,
         check: impl Fn() -> io::Result<()>,
     ) -> ToolResult<()> {
-        let sent = self.send(|socket, flags| {
-            check()?;
+        let sent = self.send_marker_if(check, |socket, flags| {
             send_marker(socket, descriptor, flags)
         })?;
         if sent == 0 || sent > MARKER.len() {
@@ -278,6 +278,8 @@ impl ControlSocket<'_> {
     }
 }
 
+#[cfg(test)]
+mod marker_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

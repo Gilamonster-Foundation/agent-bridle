@@ -26,6 +26,19 @@ pub(super) fn remaining_until(deadline: Instant, now: Instant) -> io::Result<Dur
         .ok_or(io::ErrorKind::TimedOut.into())
 }
 
+#[cfg(target_os = "macos")]
+fn marker_backpressure(socket: &UnixStream, error: &io::Error) -> io::Result<bool> {
+    use rustix::net::{sockopt, SocketType};
+    // XNU debits unread peer bytes from the stream's high-water mark.
+    // SO_SNDBUF adds them back. A header larger than that can never fit.
+    Ok(
+        error.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error())
+            && sockopt::socket_type(socket)? == SocketType::STREAM
+            && sockopt::socket_send_buffer_size(socket)?
+                >= rustix::cmsg_aligned_space!(ScmRights(1)),
+    )
+}
+
 impl std::os::fd::AsFd for ControlSocket<'_> {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.stream.as_fd()
@@ -108,6 +121,34 @@ impl<'a> ControlSocket<'a> {
             #[cfg(target_os = "linux")]
             let flags = flags | SendFlags::NOSIGNAL;
             operation(stream, flags)
+        })
+    }
+
+    pub(super) fn send_marker_if(
+        &mut self,
+        check: impl Fn() -> io::Result<()>,
+        mut send_marker: impl FnMut(&UnixStream, SendFlags) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        #[cfg(target_os = "macos")]
+        let deadline = self.deadline;
+        self.send(|socket, flags| {
+            #[cfg(target_os = "macos")]
+            if let Some(deadline) = deadline {
+                loop {
+                    remaining_until(deadline, Instant::now())?;
+                    check()?;
+                    match send_marker(socket, flags) {
+                        Err(error) if marker_backpressure(socket, &error)? => {
+                            // POLLOUT can stay set while the rights record cannot fit.
+                            let left = remaining_until(deadline, Instant::now())?;
+                            std::thread::sleep(left.min(Duration::from_millis(5)));
+                        }
+                        result => return result,
+                    }
+                }
+            }
+            check()?;
+            send_marker(socket, flags)
         })
     }
 
