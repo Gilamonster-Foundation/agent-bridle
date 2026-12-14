@@ -2,7 +2,7 @@
 //!
 //! Per **ADR 0005** the object-capability *boundary* is L3 (kernel) and this
 //! crate supplies complementary L2 engines. The lean [`ShellTool`] is an
-//! **exec funnel**: it parses each request itself ([`crate::parse`]), accepts
+//! **exec funnel**: it parses each request itself (its own `parse` module), accepts
 //! argv form (`program` + `args`) or a restricted free-form `cmd`, checks the
 //! `exec`/`fs` leash, spawns directly, and refuses dynamic constructs by
 //! design (command substitution `$(...)`, arithmetic expansion `$((...))`,
