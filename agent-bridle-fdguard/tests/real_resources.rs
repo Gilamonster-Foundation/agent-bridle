@@ -288,13 +288,15 @@ fn child_sees(fd: libc::c_int, guard: Guard) -> bool {
     ])
     .env(PROBE_ENV, fd.to_string())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     install(&mut cmd, guard);
     let out = cmd.output().expect("run the probe child");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("PROBE_DONE"),
-        "{guard:?}: the child did not report:\n{text}"
+        out.status.success() && text.contains("PROBE_DONE"),
+        "{guard:?}: expected a successful probe and PROBE_DONE ({}).\nstdout:\n{text}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
     text.contains(&format!("FDPROBE {fd} open"))
 }
