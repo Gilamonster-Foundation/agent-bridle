@@ -3199,17 +3199,20 @@ mod tests {
     }
 
     /// Real socket grounding for the sealed output handle's one-way contract.
-    /// Nonblocking I/O makes a missing half-close fail instead of hanging.
+    /// The child's nonblocking read checks that the parent has already half-closed.
     #[cfg(target_os = "linux")]
     #[test]
     fn worker_output_pair_is_one_way() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
 
+        const EOF_HANG_GUARD: Duration = Duration::from_secs(30);
         let (parent, child) = WorkerOutputHandle::pair().expect("worker output pair");
         let mut parent = UnixStream::from(parent);
         let mut child = UnixStream::from(child.0);
-        parent.set_nonblocking(true).unwrap();
+        // A sibling test can fork with a copy of the writer. Wait for EOF
+        // when exec or exit closes that copy, even after our child is dropped.
+        parent.set_read_timeout(Some(EOF_HANG_GUARD)).unwrap();
         child.set_nonblocking(true).unwrap();
 
         assert!(parent.write(b"forbidden").is_err(), "parent cannot send");
