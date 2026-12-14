@@ -40,8 +40,8 @@ const MAX_NESTING_WEIGHT: usize = 20;
 /// and every string the inspector parses is cut or unquoted from the source,
 /// so it holds no more. That bounds the depth of every parse but the
 /// arithmetic one, which [`ensure_static_arithmetic_expression`] bounds. Of
-/// the 587 distinct system shell scripts measured that fit [`MAX_SOURCE_BYTES`], none
-/// holds more than 784.
+/// the 587 distinct system shell scripts measured that fit
+/// [`MAX_SOURCE_BYTES`], none holds more than 784.
 const MAX_NESTING_DRIVERS: usize = 1024;
 
 /// brush-parser tries `((` as an arithmetic command before a subshell, and
@@ -58,7 +58,7 @@ const MAX_OPEN_GROUPS: usize = 8;
 /// level doubles the parse of the source:
 /// `case x in x) ` ×18 closed by `; esac` took 0.66 s in a release build and
 /// ×26 over 60 s, far inside the size bound. At that bound, four nested cases
-/// and four open `(` took up to 0.44 s in a release build (3.1 s in a debug
+/// and four open `(` took up to 0.46 s in a release build (3.2 s in a debug
 /// build), and each one more doubles it.
 /// A `case` word opens a case where a case command can start — a word, then
 /// `in`, with newlines allowed between — and [`esac_closes_case`] says which
