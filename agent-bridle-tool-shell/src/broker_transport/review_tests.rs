@@ -224,7 +224,7 @@ fn live_pidfd_reaches_the_callback() {
                 rpc,
                 &control(),
                 Some(std::process::id()),
-                |_, bytes, handle| {
+                |_, bytes, handle, _| {
                     assert_eq!(bytes, b"pidfd");
                     assert_eq!(
                         agent_bridle_core::process_handle_pid(handle.unwrap().as_fd())?,
@@ -259,9 +259,12 @@ fn announced_missing_or_invalid_pidfd_refused_before_callback() {
         let (mut client, server) = UnixStream::pair().unwrap();
         std::thread::scope(|scope| {
             let served = scope.spawn(|| {
-                serve_request(server, &control(), Some(std::process::id()), |_, _, _| {
-                    panic!("invalid handle reached callback")
-                })
+                serve_request(
+                    server,
+                    &control(),
+                    Some(std::process::id()),
+                    |_, _, _, _| panic!("invalid handle reached callback"),
+                )
             });
             let mut hello = [0; 44];
             client.read_exact(&mut hello).unwrap();
@@ -289,12 +292,17 @@ fn server_refuses_rights_on_endpoint_receipt() {
     let (mut client, server) = UnixStream::pair().unwrap();
     std::thread::scope(|scope| {
         let served = scope.spawn(|| {
-            serve_request(server, &control(), Some(std::process::id()), |_, _, _| {
-                Ok(RpcReply {
-                    payload: vec![],
-                    endpoint: Some(UnixStream::pair()?.0),
-                })
-            })
+            serve_request(
+                server,
+                &control(),
+                Some(std::process::id()),
+                |_, _, _, _| {
+                    Ok(RpcReply {
+                        payload: vec![],
+                        endpoint: Some(UnixStream::pair()?.0),
+                    })
+                },
+            )
         });
         let mut hello = [0; 44];
         client.read_exact(&mut hello).unwrap();
@@ -317,7 +325,7 @@ fn server_refuses_rights_on_endpoint_receipt() {
 fn server_refuses_process_attribution_without_message_credentials() {
     for expected in [None, Some(std::process::id())] {
         let (_client, server) = UnixStream::pair().unwrap();
-        let error = serve_request(server, &control(), expected, |_, _, _| {
+        let error = serve_request(server, &control(), expected, |_, _, _, _| {
             panic!("unattributed callback")
         })
         .unwrap_err();

@@ -11,7 +11,7 @@ use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -75,15 +75,73 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> ToolResul
 struct RegisteredProcess {
     process: BrokerProcess,
     #[cfg(target_os = "linux")]
-    _handle: OwnedFd,
+    handle: OwnedFd,
 }
 
 struct Session {
     policy: Arc<dyn BrokerSession>,
     program: std::path::PathBuf,
     expected_image: std::path::PathBuf,
+    // Serialize registrations without holding the helper wait lock across on_spawn.
+    registration: Mutex<()>,
     registered: Mutex<Option<RegisteredProcess>>,
     ready: Condvar,
+}
+
+impl Session {
+    fn authorize_helper(
+        &self,
+        peer: &crate::BrokerPeer,
+        control: &BrokerControl,
+        deadline: Instant,
+    ) -> ToolResult<()> {
+        let mut registered = self.registered.lock().unwrap();
+        let registered = loop {
+            control.check()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(error(
+                    "helper registration wait exceeded its request deadline",
+                ));
+            }
+            if let Some(process) = registered.as_ref() {
+                break process;
+            }
+            registered = self
+                .ready
+                .wait_timeout(registered, remaining.min(Duration::from_millis(10)))
+                .unwrap()
+                .0;
+        };
+        if peer.parent_process_id != registered.process.process_id
+            || peer.parent_birth != registered.process.birth
+            || peer.parent_executable != self.expected_image
+        {
+            return Err(error(
+                "helper does not belong to the registered native process",
+            ));
+        }
+        // The transport authenticated this snapshot before the registration
+        // wait. Sample again, then pin the observed parent to the retained pidfd.
+        if !matches!(broker_transport::request_identity(peer.process_id, false)?,
+            broker_transport::RequestPeer::Helper(current) if &current == peer)
+        {
+            return Err(error("helper changed before authorization"));
+        }
+        #[cfg(target_os = "linux")]
+        if agent_bridle_core::process_handle_pid(registered.handle.as_fd())?
+            != peer.parent_process_id
+        {
+            return Err(error(
+                "registered handle does not identify the helper parent",
+            ));
+        }
+        control.check()?;
+        if Instant::now() >= deadline {
+            return Err(error("helper authorization exceeded its request deadline"));
+        }
+        Ok(())
+    }
 }
 
 struct State {
@@ -91,12 +149,21 @@ struct State {
     context: ToolContext,
     control: BrokerControl,
     worker_pid: u32,
-    stopping: AtomicBool,
     sessions: Mutex<HashMap<ContentId, Arc<Session>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     sockets: Mutex<HashMap<u64, UnixStream>>,
     next_socket: AtomicU64,
-    active: AtomicUsize,
+    active: Mutex<usize>,
+    #[cfg(test)]
+    fail_next_thread: AtomicBool,
+}
+
+struct RequestSlot(Arc<State>);
+
+impl Drop for RequestSlot {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap() -= 1;
+    }
 }
 
 struct SocketLease {
@@ -133,9 +200,7 @@ impl State {
     fn track(self: &Arc<Self>, socket: &UnixStream) -> ToolResult<SocketLease> {
         let key = self.next_socket.fetch_add(1, Ordering::Relaxed);
         let mut sockets = self.sockets.lock().unwrap();
-        if self.stopping.load(Ordering::Acquire) {
-            return Err(error("broker stopped"));
-        }
+        self.control.check()?;
         sockets.insert(key, socket.try_clone()?);
         Ok(SocketLease {
             state: self.clone(),
@@ -143,12 +208,24 @@ impl State {
         })
     }
 
-    fn check(&self) -> ToolResult<()> {
-        self.control.check()?;
-        if self.stopping.load(Ordering::Acquire) {
-            return Err(error("broker stopped"));
+    fn take_slot(self: &Arc<Self>, helper: bool) -> Option<RequestSlot> {
+        // The worker endpoint carries registrations. Helpers can occupy at
+        // most all but one slot, even when they arrive before their parent registers.
+        let limit = MAX_REQUESTS - usize::from(helper);
+        let mut active = self.active.lock().unwrap();
+        if *active >= limit {
+            return None;
         }
-        Ok(())
+        *active += 1;
+        Some(RequestSlot(self.clone()))
+    }
+
+    fn start_thread(&self, run: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
+        #[cfg(test)]
+        if self.fail_next_thread.swap(false, Ordering::AcqRel) {
+            return Err(std::io::Error::other("injected thread creation failure"));
+        }
+        std::thread::Builder::new().spawn(run)
     }
 
     fn listen(
@@ -159,9 +236,9 @@ impl State {
         endpoint.set_read_timeout(Some(Duration::from_millis(50)))?;
         let lease = self.track(&endpoint)?;
         let state = self.clone();
-        let thread = std::thread::spawn(move || {
+        let thread = self.start_thread(move || {
             let _lease = lease;
-            while state.check().is_ok() {
+            while state.control.check().is_ok() {
                 let stream = match agent_bridle_core::receive_control_endpoint(&endpoint) {
                     Ok(stream) => stream,
                     Err(ToolError::Exec(ref err))
@@ -174,21 +251,16 @@ impl State {
                     }
                     Err(_) => break,
                 };
-                if state.active.fetch_add(1, Ordering::AcqRel) >= MAX_REQUESTS {
-                    state.active.fetch_sub(1, Ordering::AcqRel);
-                    drop(stream);
+                let Some(slot) = state.take_slot(session.is_some()) else {
                     continue;
-                }
-                let request_lease = match state.track(&stream) {
-                    Ok(lease) => lease,
-                    Err(_) => {
-                        state.active.fetch_sub(1, Ordering::AcqRel);
-                        break;
-                    }
+                };
+                let Ok(request_lease) = state.track(&stream) else {
+                    continue;
                 };
                 let request_state = state.clone();
                 let request_session = session.clone();
-                let request_thread = std::thread::spawn(move || {
+                let request_thread = state.start_thread(move || {
+                    let _slot = slot;
                     let _lease = request_lease;
                     let expected = request_session
                         .is_none()
@@ -197,8 +269,8 @@ impl State {
                         stream,
                         &request_state.control,
                         expected,
-                        |peer, payload, process_handle| {
-                            request_state.check()?;
+                        |peer, payload, process_handle, deadline| {
+                            request_state.control.check()?;
                             if let Some(session) = request_session {
                                 let broker_transport::RequestPeer::Helper(peer) = peer else {
                                     return Err(error("helper request requires a helper identity"));
@@ -208,25 +280,7 @@ impl State {
                                         "helper requests cannot attach a process handle",
                                     ));
                                 }
-                                let mut registered = session.registered.lock().unwrap();
-                                while registered.is_none() {
-                                    request_state.check()?;
-                                    registered = session
-                                        .ready
-                                        .wait_timeout(registered, Duration::from_millis(10))
-                                        .unwrap()
-                                        .0;
-                                }
-                                let process = &registered.as_ref().unwrap().process;
-                                if peer.parent_process_id != process.process_id
-                                    || peer.parent_birth != process.birth
-                                    || peer.parent_executable != session.expected_image
-                                {
-                                    return Err(error(
-                                        "helper does not belong to the registered native process",
-                                    ));
-                                }
-                                drop(registered);
+                                session.authorize_helper(peer, &request_state.control, deadline)?;
                                 let payload = session.policy.request(
                                     peer,
                                     payload,
@@ -244,13 +298,33 @@ impl State {
                         // Report the service error to host stderr even if the peer has gone.
                         eprintln!("{error}");
                     }
-                    request_state.active.fetch_sub(1, Ordering::AcqRel);
                 });
-                state.retain_thread(request_thread);
+                match request_thread {
+                    Ok(thread) => state.retain_thread(thread),
+                    Err(err) => eprintln!("broker request thread creation failed: {err}"),
+                }
             }
-        });
+        })?;
         self.retain_thread(thread);
         Ok(())
+    }
+
+    fn offer_session(
+        &self,
+        id: ContentId,
+        session: Arc<Session>,
+        setup: impl FnOnce() -> ToolResult<RpcReply>,
+    ) -> ToolResult<RpcReply> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.len() >= MAX_SESSIONS {
+            return Err(error("broker invocation session limit reached"));
+        }
+        let std::collections::hash_map::Entry::Vacant(entry) = sessions.entry(id) else {
+            return Err(error("duplicate broker invocation identity"));
+        };
+        let reply = setup()?;
+        entry.insert(session);
+        Ok(reply)
     }
 
     fn worker_request(
@@ -293,23 +367,18 @@ impl State {
                     policy: prepared.session,
                     program,
                     expected_image,
+                    registration: Mutex::new(()),
                     registered: Mutex::new(None),
                     ready: Condvar::new(),
                 });
-                {
-                    let mut sessions = self.sessions.lock().unwrap();
-                    if sessions.len() >= MAX_SESSIONS {
-                        return Err(error("broker invocation session limit reached"));
-                    }
-                    if sessions.insert(id, session.clone()).is_some() {
-                        return Err(error("duplicate broker invocation identity"));
-                    }
-                }
-                let (host, worker) = UnixStream::pair()?;
-                self.listen(host, Some(session))?;
-                Ok(RpcReply {
-                    payload: encode(&Reply::Prepared(Some((id, wire))))?,
-                    endpoint: Some(worker),
+                self.offer_session(id, session.clone(), || {
+                    let payload = encode(&Reply::Prepared(Some((id, wire))))?;
+                    let (host, worker) = UnixStream::pair()?;
+                    self.listen(host, Some(session))?;
+                    Ok(RpcReply {
+                        payload,
+                        endpoint: Some(worker),
+                    })
                 })
             }
             Request::Spawn { invocation, pid } => {
@@ -320,8 +389,8 @@ impl State {
                     .get(&invocation)
                     .cloned()
                     .ok_or_else(|| error("unknown broker invocation"))?;
-                let mut registered = session.registered.lock().unwrap();
-                if registered.is_some() {
+                let _registration = session.registration.lock().unwrap();
+                if session.registered.lock().unwrap().is_some() {
                     return Err(error("broker native process already registered"));
                 }
                 #[cfg(target_os = "linux")]
@@ -358,11 +427,11 @@ impl State {
                     birth,
                 };
                 session.policy.on_spawn(&process, &self.control)?;
-                self.check()?;
-                *registered = Some(RegisteredProcess {
+                self.control.check()?;
+                *session.registered.lock().unwrap() = Some(RegisteredProcess {
                     process,
                     #[cfg(target_os = "linux")]
-                    _handle: process_handle.expect("validated native process handle"),
+                    handle: process_handle.expect("validated native process handle"),
                 });
                 session.ready.notify_all();
                 Ok(RpcReply {
@@ -426,12 +495,13 @@ impl BrokerRuntime {
                 deadline,
             },
             worker_pid,
-            stopping: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
             threads: Mutex::new(Vec::new()),
             sockets: Mutex::new(HashMap::new()),
             next_socket: AtomicU64::new(0),
-            active: AtomicUsize::new(0),
+            active: Mutex::new(0),
+            #[cfg(test)]
+            fail_next_thread: AtomicBool::new(false),
         });
         let (host, worker) = UnixStream::pair()?;
         state.listen(host, None)?;
@@ -441,7 +511,7 @@ impl BrokerRuntime {
 
 impl Drop for BrokerRuntime {
     fn drop(&mut self) {
-        self.state.stopping.store(true, Ordering::Release);
+        self.state.control.cancelled.store(true, Ordering::Release);
         for socket in self.state.sockets.lock().unwrap().values() {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -812,4 +882,6 @@ mod tests {
         let mut byte = [0];
         assert_eq!(stalled.read(&mut byte).unwrap(), 0);
     }
+    #[cfg(target_os = "linux")]
+    mod lifecycle;
 }
