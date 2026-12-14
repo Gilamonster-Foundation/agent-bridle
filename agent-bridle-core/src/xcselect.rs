@@ -18,6 +18,11 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 pub fn is_xcselect_stub(real: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
+    // The stub lives directly in `/usr/bin`. Decide that from the path before
+    // opening anything, so a caller-named FIFO or device is never opened.
+    if real.parent() != Some(Path::new("/usr/bin")) {
+        return false;
+    }
     // One open fd for every check, so they all describe the same object.
     let Ok(mut f) = std::fs::File::open(real) else {
         return false;
@@ -227,6 +232,34 @@ mod tests {
         };
         assert!(crate::sandbox::exec_grant_is_multicall(&cav));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A caller-named FIFO is answered from its path and never opened: a
+    /// blocking open would wait for a writer that never comes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_fifo_is_answered_without_opening_it() {
+        let dir = std::env::temp_dir().join(format!("agent-bridle-xc-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("git");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let real = fifo.canonicalize().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(is_xcselect_stub(&real));
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if answer.is_err() {
+            // Release the blocked probe: a writer completes its open.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(answer, Ok(false));
     }
 
     /// On macOS the real `/usr/bin/git` and `python3` are the stub.
