@@ -323,14 +323,25 @@ pub fn duplicate_control_socket(
 }
 
 /// One message from [`receive_message`].
+///
+/// ```
+/// use agent_bridle_fdguard::ReceivedMessage;
+///
+/// let empty = ReceivedMessage { len: 0, rights: Vec::new(), credentials: None };
+/// assert_eq!(empty.len, 0);
+/// ```
+#[cfg(target_os = "linux")]
+pub type ReceivedMessage = ReceivedMessageWithCredentials<(i32, u32)>;
+
+/// Received bytes and owned rights, with the credentials decoded for this API.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
-pub struct ReceivedMessage<C = (i32, u32)> {
+pub struct ReceivedMessageWithCredentials<C> {
     /// The bytes received: 0 at end of stream.
     pub len: usize,
     /// Every right that came with the message, owned and close-on-exec.
     pub rights: Vec<std::os::fd::OwnedFd>,
-    /// Kernel sender credentials (PID and UID by default), present only when the
+    /// Kernel sender credentials, present only when the
     /// socket has `SO_PASSCRED` on. The pid is 0 for a sender outside the
     /// receiver's PID namespace, and at end of stream. The uid is as the
     /// receiver's user namespace sees it.
@@ -377,7 +388,7 @@ pub fn receive_message_with_credentials(
     channel: std::os::fd::BorrowedFd<'_>,
     bytes: &mut [u8],
     nonblocking: bool,
-) -> std::io::Result<ReceivedMessage<(i32, u32, u32)>> {
+) -> std::io::Result<ReceivedMessageWithCredentials<(i32, u32, u32)>> {
     let flags = if nonblocking { libc::MSG_DONTWAIT } else { 0 };
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     // Linux allows at most 253 rights per message. This aligned buffer exceeds
@@ -480,7 +491,7 @@ pub fn receive_message_with_credentials(
             "invalid socket ancillary data",
         ));
     }
-    Ok(ReceivedMessage {
+    Ok(ReceivedMessageWithCredentials {
         len: received,
         rights,
         credentials: sender,
