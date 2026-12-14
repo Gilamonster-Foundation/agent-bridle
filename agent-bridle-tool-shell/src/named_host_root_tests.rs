@@ -204,6 +204,37 @@ fn disabled_route_does_not_parse_or_change_ordinary_errors() {
     );
 }
 
+/// A source past the inspector's nesting bounds keeps the ordinary route,
+/// which owns its own worker input bounds: the lowering returns `Ok(None)`
+/// rather than refusing. `bash -n` accepts both sources.
+#[test]
+fn past_the_nesting_bounds_the_ordinary_route_is_kept() {
+    let mut cases = String::new();
+    for _ in 0..5 {
+        cases.push_str("case x in x) ");
+    }
+    cases.push(':');
+    for _ in 0..5 {
+        cases.push_str(" ;; esac");
+    }
+    assert!(
+        lower_named_host_root_command(&cases).unwrap().is_none(),
+        "five nested cases keep the ordinary route: {cases:?}"
+    );
+    let mut groups = String::new();
+    for _ in 0..9 {
+        groups.push_str("( ");
+    }
+    groups.push(':');
+    for _ in 0..9 {
+        groups.push_str(" )");
+    }
+    assert!(
+        lower_named_host_root_command(&groups).unwrap().is_none(),
+        "nine nested `(` keep the ordinary route: {groups:?}"
+    );
+}
+
 /// #2274: opt-in routing must not add unbounded synchronous parent parsing.
 #[test]
 fn named_host_root_source_limit_preserves_the_ordinary_route() {
