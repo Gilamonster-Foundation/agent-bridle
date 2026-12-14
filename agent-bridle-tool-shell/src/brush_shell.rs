@@ -1575,21 +1575,21 @@ mod cancel_tests {
             WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
         )
         .unwrap();
-        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
-        reader.set_nonblocking(true).unwrap();
-        let mut wait_for_eof = |_: &SandboxedWorkerChild, bound| {
+        // The namespace is live while this flag is set. A socket would be a
+        // poor stand-in: a parallel test can fork while it is open, and the
+        // child holds a copy until it execs.
+        let namespace_live = std::cell::Cell::new(true);
+        let wait_namespace = |_: &SandboxedWorkerChild, bound| {
             assert_eq!(bound, Duration::ZERO, "wait exceeded invocation deadline");
-            match reader.read(&mut [0]) {
-                Ok(0) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
-                }
-                other => panic!("unexpected read: {other:?}"),
+            if namespace_live.get() {
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+            } else {
+                Ok(())
             }
         };
-        let result = worker.try_reap_with(Instant::now(), &mut wait_for_eof);
-        drop(writer);
-        let drained = worker.try_reap_with(Instant::now(), wait_for_eof);
+        let result = worker.try_reap_with(Instant::now(), wait_namespace);
+        namespace_live.set(false);
+        let drained = worker.try_reap_with(Instant::now(), wait_namespace);
         assert!(
             matches!(&result, Err(ToolError::Exec(e)) if e.kind() == std::io::ErrorKind::TimedOut),
             "live namespace permitted reader joins: {result:?}"
