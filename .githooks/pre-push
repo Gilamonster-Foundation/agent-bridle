@@ -14,14 +14,21 @@
 # AppContainer but permits its documented explicit Git/elevation skip.
 # CI-only: the `cargo-audit` job in security-audit.yml (whole-lockfile audit).
 # CI-only: .github/workflows/userns-proofs.yml, which switches user namespaces on
-# (a hook cannot change a sysctl) and sets BRIDLE_REQUIRE_USERNS. `just check`
-# also runs core's private_build and worker_resource_visibility integrations,
-# and lib git_exec_path_tests and
-# private_build_keeps_declared_resources_and_their_executable_visible.
-# The CI lane requires the namespace controls to succeed.
-# `just check` also runs brush_real's
-# `private_build_worker_runs_as_its_namespaces_payload`. Userns Proofs runs it
-# with both REQUIRE flags.
+# (a hook cannot change a sysctl) and sets REQUIRE flags, so a missing kernel
+# feature fails its proofs instead of skipping them. `just check` selects the
+# same tests with only the flags you set, so by default a proof leg may return
+# early where its prerequisite is unavailable. The workflow's steps, with the
+# flags each sets (L = BRIDLE_REQUIRE_LANDLOCK, U = BRIDLE_REQUIRE_USERNS):
+#   core lib: bind_mount_in_a_new_user_namespace (L, U);
+#     spawn::tests::worker_hello_from_outside_the_pid_namespace_is_refused (U);
+#     git_exec_path_tests (U);
+#     private_build_keeps_declared_resources_and_their_executable_visible (L, U);
+#     reaper_refuses_completion_while_private_namespace_is_live (L, U);
+#   core integrations private_build and worker_resource_visibility (L, U);
+#   fdguard integration build_isolation (L, U);
+#   tool-shell brush_real: fs_restricted_command_runs_under_landlock (L) and
+#     private_build_worker_runs_as_its_namespaces_payload (L, U);
+#   tool-shell lib: worker_termination_requires_an_empty_private_namespace (L, U).
 #
 # Do NOT bypass with --no-verify. If this fails, fix the issue.
 
