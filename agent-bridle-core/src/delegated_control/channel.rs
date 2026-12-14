@@ -40,6 +40,8 @@ fn marker_fits(socket: &UnixStream) -> io::Result<bool> {
     if info.psi.soi_state & SOI_S_CANTSENDMORE != 0 {
         return Err(rustix::io::Errno::PIPE.into());
     }
+    #[cfg(test)]
+    super::marker_tests::SAMPLE_OBSERVED.with(|state| state.set(true));
     let snd = info.psi.soi_snd;
     // XNU's sosendcheck admits a short stream write at its send low-water
     // mark. Require the kernel to reserve the entire first marker even if a
@@ -156,9 +158,13 @@ impl<'a> ControlSocket<'a> {
                 let fits = marker_fits(self.stream)?;
                 let left = remaining_until(deadline, now())?;
                 if fits {
+                    check()?;
+                    remaining_until(deadline, now())?;
                     // Another holder can change the socket after the snapshot.
-                    // Return the first syscall result directly, outside io's retry loop.
-                    return send_marker(self.stream, flags);
+                    // In XNU sosendcheck, DONTWAIT bounds the lock acquisition
+                    // and MSG_NBIO (sys/socket_private.h) bounds the space wait.
+                    const MSG_NBIO: SendFlags = SendFlags::from_bits_retain(0x20000);
+                    return send_marker(self.stream, flags | MSG_NBIO);
                 }
                 std::thread::sleep(left.min(Duration::from_millis(5)));
             }

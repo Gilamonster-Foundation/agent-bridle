@@ -116,8 +116,14 @@ fn marker_callback_expiry_prevents_submission() {
     let clock = Cell::new(start);
     let submissions = Cell::new(0);
     let mut channel = ControlSocket::until(&sender, deadline);
+    #[cfg(target_os = "macos")]
+    SAMPLE_OBSERVED.set(false);
     let result = channel.send_marker_at(
         || {
+            #[cfg(target_os = "macos")]
+            if !SAMPLE_OBSERVED.get() {
+                return Ok(());
+            }
             assert!(clock.get() < deadline);
             clock.set(deadline);
             Ok(())
@@ -233,7 +239,8 @@ fn bounded_marker_completes_after_partial_drain_below_low_water() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(attempts.get(), 2);
+    // Two samples, then the final cancellation check on admission.
+    assert_eq!(attempts.get(), 3);
     let (bytes, rights) = drain_marker(&sender, &receiver);
     let mut expected = vec![0; capacity - control - MARKER.len()];
     expected.extend_from_slice(&MARKER);
@@ -264,4 +271,79 @@ fn bounded_marker_does_not_resubmit_on_ambiguous_error() {
         assert_eq!(calls, 1, "{kind:?} resubmitted the descriptor");
         assert_eq!(result.unwrap_err().kind(), kind);
     }
+}
+
+#[cfg(target_os = "macos")]
+std::thread_local! {
+    pub(super) static SAMPLE_OBSERVED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Model cancellation while the socket information query is in progress.
+/// The submission callback only counts calls and transfers no descriptor.
+#[cfg(target_os = "macos")]
+#[test]
+fn cancellation_during_admission_precedes_submission() {
+    let (sender, _peer) = UnixStream::pair().unwrap();
+    let mut channel = ControlSocket::until(&sender, Instant::now() + Duration::from_secs(5));
+    let calls = Cell::new(0);
+    SAMPLE_OBSERVED.with(|cancelled| {
+        cancelled.set(false);
+        let result = channel.send_marker_at(
+            || {
+                if cancelled.get() {
+                    return Err(std::io::Error::other("cancelled during admission"));
+                }
+                Ok(())
+            },
+            |_, _| {
+                calls.set(calls.get() + 1);
+                Ok(MARKER.len())
+            },
+            Instant::now,
+        );
+        assert!(cancelled.get(), "the native query must have run");
+        assert_eq!(calls.get(), 0, "submission preceded the cancellation recheck");
+        assert_eq!(result.unwrap_err().to_string(), "cancelled during admission");
+    });
+}
+
+/// A competing write leaves room for control and only a prefix of the marker.
+/// Even on a blocking socket the single real sendmsg must refuse immediately.
+#[cfg(target_os = "macos")]
+#[test]
+fn lost_capacity_refuses_blocking_marker_without_rights() {
+    let (sender, receiver) = UnixStream::pair().unwrap();
+    let mut alias = sender.try_clone().unwrap();
+    let capacity = 4096;
+    rustix::net::sockopt::set_socket_send_buffer_size(&sender, capacity).unwrap();
+    // Bound even a regression that waits inside sendmsg. All aliases keep
+    // the same blocking mode, send timeout and buffer settings throughout.
+    sender
+        .set_write_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let remaining = rustix::cmsg_aligned_space!(ScmRights(1)) + MARKER.len() - 1;
+    let filler = vec![0; capacity - remaining];
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let mut channel = ControlSocket::until(&sender, Instant::now() + Duration::from_secs(1));
+    let mut submissions = 0;
+    let start = Instant::now();
+    let result = channel.send_marker_at(
+        || Ok(()),
+        |socket, flags| {
+            if submissions == 0 {
+                alias.write_all(&filler)?;
+            }
+            submissions += 1;
+            send_marker(socket, reader.as_fd(), flags)
+        },
+        Instant::now,
+    );
+    let elapsed = start.elapsed();
+    let (bytes, rights) = drain_marker(&sender, &receiver);
+    assert_eq!(submissions, 1);
+    assert_eq!(rights, 0, "lost capacity transferred a descriptor");
+    assert_eq!(bytes.len(), filler.len(), "unexpected marker bytes");
+    assert_eq!(bytes, filler);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert!(elapsed < Duration::from_secs(1), "send waited {elapsed:?}");
 }

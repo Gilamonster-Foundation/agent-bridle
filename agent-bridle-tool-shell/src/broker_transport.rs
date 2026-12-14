@@ -46,6 +46,9 @@ impl BrokerClient {
     /// taking ownership of the caller's descriptor. The duplicate is CLOEXEC.
     /// A helper spawning other commands must apply the ordinary ambient-fd guard
     /// so its original inherited endpoint is not delegated onward accidentally.
+    /// On macOS, keep the send buffer size and send low-water mark stable on
+    /// every alias during a request. The kernel uses those settings to refuse
+    /// a partial marker if another writer consumes the sampled capacity.
     pub fn from_delegated_fd(fd: RawFd) -> ToolResult<Self> {
         Ok(Self {
             endpoint: agent_bridle_fdguard::duplicate_control_socket(fd)?,
