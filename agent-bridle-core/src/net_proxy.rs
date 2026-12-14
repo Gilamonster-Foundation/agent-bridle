@@ -870,26 +870,8 @@ impl ProxyHandle {
         self.teardown()
     }
 
-    /// The shared shutdown-and-join engine behind both [`Self::shutdown_and_join`]
-    /// and `Drop` — see the module-level lifecycle note for why the two share
-    /// this rather than Drop being a distinct, weaker path. Idempotent: once the
-    /// first call has drained `accept`/`workers`, a second call (Drop running
-    /// after `shutdown_and_join` already did the real work) finds nothing left
-    /// to do and returns the same frozen snapshot cheaply.
-    fn teardown(&mut self) -> Result<ProxyFinalEvidence, ProxyFinalizeError> {
-        // Idempotent fast path: `Drop` always runs `teardown` again after
-        // `shutdown_and_join` already did the real work (see the module-level
-        // lifecycle note) — by then `accept`/`workers` are already empty, so
-        // this would just re-lock and re-scan for nothing. The returned value
-        // is discarded by `Drop` either way; skip straight to a cheap snapshot.
-        if self.shared.lifecycle.load(Ordering::SeqCst) == LIFECYCLE_QUIESCENT {
-            let ev = lock(&self.shared.evidence);
-            return Ok(ev.snapshot(
-                self.shared.cap,
-                self.shared.high_water.load(Ordering::SeqCst),
-            ));
-        }
-
+    /// Stop admission and force-close active connections before a blocking join.
+    pub(crate) fn begin_shutdown(&self) {
         // Linearize: stop admitting new connections. Idempotent — a failed CAS
         // just means shutdown was already signaled (or is already Quiescent).
         let _ = self.shared.lifecycle.compare_exchange(
@@ -910,6 +892,29 @@ impl ProxyHandle {
                 closer.close_all();
             }
         }
+    }
+
+    /// The shared shutdown-and-join engine behind both [`Self::shutdown_and_join`]
+    /// and `Drop` — see the module-level lifecycle note for why the two share
+    /// this rather than Drop being a distinct, weaker path. Idempotent: once the
+    /// first call has drained `accept`/`workers`, a second call (Drop running
+    /// after `shutdown_and_join` already did the real work) finds nothing left
+    /// to do and returns the same frozen snapshot cheaply.
+    fn teardown(&mut self) -> Result<ProxyFinalEvidence, ProxyFinalizeError> {
+        // Idempotent fast path: `Drop` always runs `teardown` again after
+        // `shutdown_and_join` already did the real work (see the module-level
+        // lifecycle note) — by then `accept`/`workers` are already empty, so
+        // this would just re-lock and re-scan for nothing. The returned value
+        // is discarded by `Drop` either way; skip straight to a cheap snapshot.
+        if self.shared.lifecycle.load(Ordering::SeqCst) == LIFECYCLE_QUIESCENT {
+            let ev = lock(&self.shared.evidence);
+            return Ok(ev.snapshot(
+                self.shared.cap,
+                self.shared.high_water.load(Ordering::SeqCst),
+            ));
+        }
+
+        self.begin_shutdown();
 
         // Wake and join the accept worker. The listener itself is owned by that
         // thread's closure, so it is closed the moment the thread returns.
@@ -1759,6 +1764,7 @@ mod tests {
     /// are no-ops — the fake EOFs on script exhaustion, so nothing can block.
     #[derive(Clone, Default)]
     struct ScriptedConn {
+        shutdown: Option<std::sync::mpsc::Sender<()>>,
         /// Bytes the proxy reads FROM this endpoint (the client's request, or the
         /// origin's canned response). Drained by `read`; empty ⇒ EOF.
         to_read: Arc<Mutex<VecDeque<u8>>>,
@@ -1767,11 +1773,33 @@ mod tests {
         written: Arc<Mutex<Vec<u8>>>,
     }
 
+    impl ProxyHandle {
+        #[cfg(all(unix, feature = "spawn-tokio"))]
+        pub(crate) fn shutdown_recorder() -> (Self, std::sync::mpsc::Receiver<()>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let shared = Arc::new(Shared::new(1));
+            let closer = Arc::new(ConnCloser::new(Box::new(ScriptedConn {
+                shutdown: Some(tx),
+                ..Default::default()
+            })));
+            let connection = std::thread::spawn(|| ConnOutcome::Aborted);
+            lock(&shared.workers).active.insert(0, (connection, closer));
+            (
+                Self {
+                    addr: ([127, 0, 0, 1], 0).into(),
+                    accept: None,
+                    shared,
+                },
+                rx,
+            )
+        }
+    }
+
     impl ScriptedConn {
         fn with_script(bytes: &[u8]) -> Self {
             Self {
                 to_read: Arc::new(Mutex::new(bytes.iter().copied().collect())),
-                written: Arc::new(Mutex::new(Vec::new())),
+                ..Self::default()
             }
         }
         /// The bytes the proxy wrote to this endpoint.
@@ -1810,6 +1838,9 @@ mod tests {
             Ok(Box::new(self.clone()))
         }
         fn shutdown(&self, _how: Shutdown) -> io::Result<()> {
+            if let Some(record) = &self.shutdown {
+                let _ = record.send(());
+            }
             Ok(())
         }
         fn set_timeouts(&self, _dur: Duration) -> io::Result<()> {

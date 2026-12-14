@@ -2686,8 +2686,8 @@ mod tokio_spawn {
         start_reaper: StartReaper,
         /// The live egress proxy fencing this child's net (#257) — `Some` iff the
         /// grant was a general remote-host allow-list AND the loopback kernel
-        /// fence engaged. Owned here so the proxy's lifetime brackets the
-        /// child's: it is torn down after the child is killed on drop.
+        /// fence engaged. Drop closes admission and active connections before
+        /// handing the proxy and child to the collector.
         proxy: Option<ProxyHandle>,
         /// The private build's PID namespace, owned like the child.
         #[cfg(target_os = "linux")]
@@ -2744,12 +2744,13 @@ mod tokio_spawn {
         child: Child,
         #[cfg(target_os = "linux")]
         _namespace: Option<super::BuildNamespace>,
-        _proxy: Option<ProxyHandle>,
+        proxy: Option<ProxyHandle>,
     }
 
     // Both the worker and a rejected thread handoff drop this same owner.
     impl Drop for ReapChild {
         fn drop(&mut self) {
+            drop(self.proxy.take());
             let _ = self.child.wait();
         }
     }
@@ -2763,17 +2764,28 @@ mod tokio_spawn {
             .map(|_| ())
     }
 
-    impl Drop for ConfinedTokioChild {
-        fn drop(&mut self) {
+    impl ConfinedTokioChild {
+        fn cleanup_with(&mut self, stop: impl FnOnce(&mut Child)) {
             if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
+                if let Some(proxy) = &self.proxy {
+                    proxy.begin_shutdown();
+                }
+                stop(&mut child);
                 let _ = (self.start_reaper)(ReapChild {
                     child,
                     #[cfg(target_os = "linux")]
                     _namespace: self.build_namespace.take(),
-                    _proxy: self.proxy.take(),
+                    proxy: self.proxy.take(),
                 });
             }
+        }
+    }
+
+    impl Drop for ConfinedTokioChild {
+        fn drop(&mut self) {
+            self.cleanup_with(|child| {
+                let _ = child.kill();
+            });
         }
     }
 
@@ -2912,6 +2924,49 @@ mod tokio_spawn {
             .map(|h| pipe::Receiver::from_owned_fd(OwnedFd::from(h)))
             .transpose()?;
         Ok(owner)
+    }
+
+    #[cfg(test)]
+    mod cleanup_tests {
+        use super::*;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        /// #574: even a pending child on the inline fallback cannot defer
+        /// stopping proxy admission or closing its active connections.
+        #[test]
+        fn proxy_stops_before_pending_child_collection() {
+            let (proxy, stopping) = ProxyHandle::shutdown_recorder();
+            let mut child = std::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let writer = child.stdin.take().unwrap();
+            let mut transport = register_pipes_with(
+                child.into(),
+                SandboxKind::None,
+                Some(proxy),
+                #[cfg(target_os = "linux")]
+                None,
+                |_| Err(std::io::Error::other("reaper refused")),
+            )
+            .unwrap();
+            let (pending, entered) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    transport.cleanup_with(|_| {
+                        pending.send(stopping.try_recv().is_ok()).unwrap();
+                    })
+                });
+                let observed = entered.recv_timeout(Duration::from_secs(3));
+                drop(writer);
+                worker.join().unwrap();
+                assert!(
+                    observed == Ok(true),
+                    "proxy shutdown waited behind child collection"
+                );
+            });
+        }
     }
 }
 
