@@ -660,8 +660,9 @@ async fn brace_reassembly_is_refused_before_brush_runs_it() {
 
 /// Grounds the assignment-index refusal in the real worker. Brush expands an
 /// assigned element's index as a word, then expands the result again as
-/// arithmetic, braces included, so syntax that quotes or a variable carry
-/// past the first expansion runs. The inspector approved each before.
+/// arithmetic, braces included, so syntax that quotes, a variable or a tilde
+/// carry past the first expansion runs: `~0` becomes the working directory,
+/// in the last row one named `x$(touch M)`. The inspector approved each before.
 #[cfg(unix)]
 async fn assignment_index_runs_twice_in_real_brush() {
     let dir = unique_temp("assignment-index");
@@ -672,6 +673,7 @@ async fn assignment_index_runs_twice_in_real_brush() {
         "x='{$,}(touch M)'; a[$x]=1",
         "a['$(touch M)']=1",
         "x='$(touch M)'; a[$x]=1",
+        "mkdir 'x$(touch M)' && cd 'x$(touch M)' && a[~0]=1",
     ] {
         if agent_bridle_tool_shell::inspect_shell(source).is_ok() {
             approved.push(source);
@@ -683,7 +685,10 @@ async fn assignment_index_runs_twice_in_real_brush() {
             )
             .await
             .expect("invoke the index assignment");
-        if std::fs::remove_file(dir.join("M")).is_err() {
+        // The tilde row runs its payload in the directory it made.
+        let ran =
+            ["M", "x$(touch M)/M"].map(|marker| std::fs::remove_file(dir.join(marker)).is_ok());
+        if !ran.contains(&true) {
             inert.push(source);
         }
     }

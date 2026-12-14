@@ -823,10 +823,18 @@ fn inspect_non_argv_item(
 
 /// Brush expands an assigned element's index as a word, then evaluates the
 /// result as arithmetic, which expands it again, braces included. So the
-/// index must be static arithmetic, as a `${a[…]}` subscript must. For
-/// simplicity a suffix word gets the check whatever its command.
+/// index must be static arithmetic, as a `${a[…]}` subscript must, and hold
+/// no `~`: the first expansion turns `~0`, `~+0` or `~-0` into the working
+/// directory, and the second runs any `$(…)` in its name. For simplicity a
+/// suffix word gets the check whatever its command.
 fn ensure_assignment_index_is_static(name: &AssignmentName) -> Result<(), ShellInspectionError> {
     match name {
+        AssignmentName::ArrayElementName(_, index) if index.contains('~') => {
+            Err(ShellInspectionError::new(
+                "array subscript in an assignment cannot contain `~`: Brush can expand it to the \
+                 working directory, then expand that path again as arithmetic",
+            ))
+        }
         AssignmentName::ArrayElementName(_, index) => {
             ensure_static_arithmetic_expression(index, "array subscript in an assignment")
         }
@@ -3035,39 +3043,57 @@ mod tests {
         }
     }
 
+    /// Panics unless every `refuse` row is refused for its index and every
+    /// `approve` row is approved, listing each row that is not.
+    #[track_caller]
+    fn assert_index_verdicts(refuse: &[&str], approve: &[&str]) {
+        let approved: Vec<_> = refuse
+            .iter()
+            .filter(|source| {
+                !inspect_shell(source)
+                    .is_err_and(|error| error.message().contains("subscript in an assignment"))
+            })
+            .collect();
+        let refused: Vec<_> = approve
+            .iter()
+            .filter(|source| inspect_shell(source).is_err())
+            .collect();
+        assert!(
+            approved.is_empty() && refused.is_empty(),
+            "not refused for its index: {approved:#?}\nrefused: {refused:#?}"
+        );
+    }
+
     /// Brush expands an assigned element's index as a word, then evaluates
     /// the result as arithmetic, which expands it again, braces included.
-    /// Quotes or a variable carry syntax past the first expansion, and Brush
-    /// runs the payload in each of the first seven rows; `tests/brush_real.rs`
-    /// runs rows 1, 3, 4 and 7. So an index must be static arithmetic, as a
-    /// `${a[…]}` subscript must, and the last two rows read runtime state.
-    /// Before this fix the inspector approved every refused row.
+    /// Quotes, a variable or a tilde carry syntax past the first expansion:
+    /// `~0`, `~+0` and `~-0` become the working directory, whose name can
+    /// hold `$(…)`. Brush runs the payload in each of the first seven rows,
+    /// and in the four tilde rows in such a directory; `tests/brush_real.rs`
+    /// runs rows 1, 3, 4 and 7 and a tilde row. So an index must be static
+    /// arithmetic, as a `${a[…]}` subscript must, and hold no `~`; the last
+    /// two rows read runtime state. Before these fixes the inspector
+    /// approved every refused row.
     #[test]
     fn assignment_indexes_must_be_static_arithmetic() {
-        let approved: Vec<_> = [
-            "payload='$(touch M)'; a['{$,}{payload@P}']=1",
-            r#"payload='$(touch M)'; a["{\$,}{payload@P}"]=1"#,
-            "x='{$,}(touch M)'; a[$x]=1",
-            "a['$(touch M)']=1",
-            "a['$(touch M)']=1 true",
-            "a['$(touch M)']+=1",
-            "x='$(touch M)'; a[$x]=1",
-            "a[i]=1",
-            "declare a[$i]=1",
-        ]
-        .into_iter()
-        .filter(|source| {
-            !inspect_shell(source)
-                .is_err_and(|error| error.message().contains("subscript in an assignment"))
-        })
-        .collect();
-        assert!(
-            approved.is_empty(),
-            "not refused for its index: {approved:#?}"
+        assert_index_verdicts(
+            &[
+                "payload='$(touch M)'; a['{$,}{payload@P}']=1",
+                r#"payload='$(touch M)'; a["{\$,}{payload@P}"]=1"#,
+                "x='{$,}(touch M)'; a[$x]=1",
+                "a['$(touch M)']=1",
+                "a['$(touch M)']=1 true",
+                "a['$(touch M)']+=1",
+                "x='$(touch M)'; a[$x]=1",
+                "a[~0]=1",
+                "a[~+0]=1",
+                "a[~-0]=1",
+                "a[~0/1]=1",
+                "a[i]=1",
+                "declare a[$i]=1",
+            ],
+            &["a[0]=1", "a[1+2*3]=x", "a[0]+=$x", "declare a[2]=b"],
         );
-        for source in ["a[0]=1", "a[1+2*3]=x", "a[0]+=$x", "declare a[2]=b"] {
-            inspect_shell(source).unwrap_or_else(|error| panic!("`{source}`: {error}"));
-        }
     }
 
     /// Brush expands a parameter expansion's operand words (a default, an

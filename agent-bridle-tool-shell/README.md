@@ -127,7 +127,9 @@ variables, array references, assignments, and nested shell expansions fail
 closed. This matters because bash-like arithmetic recursively interprets shell
 state and array indices. The same state-free check covers parameter array
 subscripts, substring offsets/lengths, and the index of an assigned array
-element, which Brush expands twice. Indirect parameter expansion and the
+element. Brush expands that index twice, so it must also hold no `~`: the
+first expansion turns `~0` into the working directory, and the second runs
+any `$(…)` in the path. Indirect parameter expansion and the
 prompt-expanding `@P` transformation also fail closed because they can
 reinterpret a runtime value as expansion syntax. It cannot show a
 substitution's value: that value exists only after the inner command runs.
