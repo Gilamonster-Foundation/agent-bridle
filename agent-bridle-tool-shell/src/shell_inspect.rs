@@ -3090,9 +3090,10 @@ mod tests {
     /// hold `$(…)`. Brush runs the payload in each of the first seven rows,
     /// and in the four tilde rows in such a directory; `tests/brush_real.rs`
     /// runs rows 1, 3, 4 and 7 and a tilde row. So an index must be static
-    /// arithmetic, as a `${a[…]}` subscript must, and hold no `~`; the last
-    /// row reads runtime state. Before these fixes the inspector approved
-    /// every refused row.
+    /// arithmetic, as a `${a[…]}` subscript must, and hold no `~` anywhere:
+    /// Brush expands only a leading one, but `a[1+~0]=1` is refused too. The
+    /// last row reads runtime state. Before these fixes the inspector
+    /// approved every refused row.
     #[test]
     fn assignment_indexes_must_be_static_arithmetic() {
         assert_index_verdicts(
@@ -3108,6 +3109,7 @@ mod tests {
                 "a[~+0]=1",
                 "a[~-0]=1",
                 "a[~0/1]=1",
+                "a[1+~0]=1",
                 "a[i]=1",
             ],
             &["a[0]=1", "a[1+2*3]=x", "a[0]+=$x"],
@@ -3116,7 +3118,8 @@ mod tests {
 
     /// Brush reads a suffix word shaped like `name[i]=v` as an assignment
     /// for its declaration builtins: these five, and `builtin`, which the
-    /// inspector refuses. An empty alias would make any suffix an
+    /// inspector refuses. Brush decides on the expanded command word, so
+    /// `\declare` counts. An empty alias would make any suffix an
     /// assignment, in Brush and in bash, so `alias` is refused too
     /// (`aliases_fail_closed`). Any other command gets the word as a plain
     /// argument, as HTTPie's nested JSON and curl's form arrays expect.
@@ -3133,6 +3136,7 @@ mod tests {
                 "readonly a[$i]=1",
                 "export a[$i]=1",
                 "declare a[~0]=1",
+                r"\declare a[$i]=1",
             ],
             &[
                 "declare a[2]=b",
