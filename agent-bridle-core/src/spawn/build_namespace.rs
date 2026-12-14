@@ -235,9 +235,13 @@ mod tests {
     const LIVE: [&str; 2] = ["Pid:\t41\nNSpid:\t41\t1\n", "Pid:\t42\nNSpid:\t42\t2\n"];
 
     fn report() -> Vec<u8> {
+        report_for(41, 42)
+    }
+
+    fn report_for(init: u32, payload: u32) -> Vec<u8> {
         let mut bytes = STARTUP_REPORT_TAG.to_vec();
-        bytes.extend(41u32.to_ne_bytes());
-        bytes.extend(42u32.to_ne_bytes());
+        bytes.extend(init.to_ne_bytes());
+        bytes.extend(payload.to_ne_bytes());
         bytes
     }
 
@@ -251,11 +255,15 @@ mod tests {
 
     #[test]
     fn accepts_reaped_handles_on_creator_provenance() {
-        let reaped = ["Pid:\t-1\nNSpid:\t-1\n", LIVE[1]];
-        assert_eq!(
-            validate_report(&report(), SENDER, RELAY, &reaped, false).unwrap(),
-            [41, 42]
-        );
+        for reaped in [
+            ["Pid:\t-1\nNSpid:\t-1\n", LIVE[1]],
+            ["Pid:\t-1\n", "Pid:\t-1\n"],
+        ] {
+            assert_eq!(
+                validate_report(&report(), SENDER, RELAY, &reaped, false).unwrap(),
+                [41, 42]
+            );
+        }
     }
 
     #[test]
@@ -282,6 +290,83 @@ mod tests {
             pid(i32::MAX as u32 + 1),
         ] {
             assert!(validate_report(&invalid, SENDER, RELAY, &LIVE, false).is_err());
+        }
+    }
+
+    /// An empty credentialed packet is still queued data on the report socket.
+    /// EOF and a sender that stays open after the first report are both valid.
+    #[test]
+    fn receive_distinguishes_empty_second_packet_from_eof_and_idle_sender() {
+        use rustix::net::{
+            send, sendmsg, shutdown, socketpair, AddressFamily, SendAncillaryBuffer,
+            SendAncillaryMessage, SendFlags, Shutdown, SocketFlags, SocketType,
+        };
+
+        // Reaped children have stable pidfds and need no private PID namespace.
+        let reaped_handle = || {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let fd = rustix::process::pidfd_open(
+                rustix::process::Pid::from_child(&child),
+                rustix::process::PidfdFlags::empty(),
+            );
+            assert!(child.wait().unwrap().success());
+            (child.id(), fd.unwrap())
+        };
+        let (init_pid, init) = reaped_handle();
+        let (payload_pid, payload) = reaped_handle();
+        let bytes = report_for(init_pid, payload_pid);
+        let rights = [init.as_fd(), payload.as_fd()];
+
+        for (close_sender, extra_packet) in [(false, false), (true, false), (true, true)] {
+            let (sender, receiver) = socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            rustix::net::sockopt::set_socket_passcred(&receiver, true).unwrap();
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+            assert_eq!(
+                sendmsg(
+                    &sender,
+                    &[io::IoSlice::new(&bytes)],
+                    &mut control,
+                    SendFlags::empty()
+                )
+                .unwrap(),
+                bytes.len()
+            );
+            if extra_packet {
+                assert_eq!(send(&sender, &[], SendFlags::empty()).unwrap(), 0);
+            }
+            if close_sender {
+                shutdown(&sender, Shutdown::Write).unwrap();
+            }
+            let received = BuildNamespace::receive(receiver, std::process::id());
+            if extra_packet {
+                assert_eq!(
+                    received
+                        .expect_err("accepted an empty second packet")
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+            } else {
+                assert_eq!(received.unwrap().payload_pid, payload_pid);
+            }
+        }
+    }
+
+    /// A matching host PID alone cannot establish the init or payload role.
+    #[test]
+    fn refuses_unreaped_handle_without_namespace_role() {
+        for infos in [["Pid: 41\n", LIVE[1]], [LIVE[0], "Pid: 42\n"]] {
+            assert!(
+                validate_report(&report(), SENDER, RELAY, &infos, false).is_err(),
+                "accepted a handle without NSpid: {infos:?}"
+            );
         }
     }
 
