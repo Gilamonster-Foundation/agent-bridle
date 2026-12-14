@@ -199,7 +199,7 @@ unsafe fn spawn_members(
     setup_relay: impl FnOnce(&mut [i32]) -> io::Result<()>,
     confirm: impl FnOnce(i32) -> io::Result<()>,
     signal: impl Fn(i32, i32) -> io::Result<()>,
-    mut wait: impl FnMut(i32, i32, &mut dyn FnMut()) -> Mirror,
+    mut wait: impl FnMut(i32, i32, &mut dyn FnMut()) -> io::Result<Mirror>,
 ) -> io::Result<()> {
     // SAFETY: called in the single-threaded pre-exec child.
     unsafe {
@@ -243,6 +243,12 @@ unsafe fn spawn_members(
         ))
         .map_err(retry)?;
         check(libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC)).map_err(retry)?;
+        // Keep the member's handle until a terminal wait succeeds. An
+        // inherited filter may permit waitid even when waitpid is denied.
+        let mut collect_member = |pid, fd, teardown: &mut dyn FnMut()| {
+            wait(pid, fd, teardown)
+                .or_else(|_| wait_member_with(pid, fd, |_| status_by_handle(fd), &signal, teardown))
+        };
         let mut initfd = -1;
         let init = fork_raw(&mut initfd).map_err(retry)?;
         if init == 0 {
@@ -316,7 +322,6 @@ unsafe fn spawn_members(
                         startup = Err(startup::CANCELED);
                     }
                 }
-                libc::close(report.control);
                 if startup.is_err() {
                     // Cancellation also works for a stopped payload.
                     if signal(payloadfd, libc::SIGKILL)
@@ -326,11 +331,18 @@ unsafe fn spawn_members(
                         teardown();
                     }
                 }
-                let outcome = wait(payload, payloadfd, &mut teardown);
-                libc::close(payloadfd);
+                let outcome = collect_member(payload, payloadfd, &mut teardown);
                 teardown();
-                wait(init, initfd, &mut || {});
+                let init_status = collect_member(init, initfd, &mut || {});
+                let (Ok(outcome), Ok(_)) = (outcome, init_status) else {
+                    // Neither a setup refusal nor a collection receipt may
+                    // stand in for a wait that both kernel interfaces denied.
+                    libc::_exit(1);
+                };
+                libc::close(payloadfd);
                 libc::close(initfd);
+                let _ = send_byte(report.control, startup::COLLECTED);
+                libc::close(report.control);
                 if let Err(reason) = startup {
                     if !published {
                         libc::close(gate[1]);
@@ -342,8 +354,8 @@ unsafe fn spawn_members(
                 finish(outcome);
             }
             Err(error) => {
-                end_namespace(initfd, lifeline[1], signal);
-                wait(init, initfd, &mut || {});
+                end_namespace(initfd, lifeline[1], &signal);
+                collect_member(init, initfd, &mut || {})?;
                 libc::close(initfd);
                 return Err(retry(error));
             }
@@ -542,21 +554,44 @@ fn wait_member_with(
     mut status: impl FnMut(i32) -> io::Result<i32>,
     mut signal: impl FnMut(i32, i32) -> io::Result<()>,
     mut teardown: impl FnMut(),
-) -> Mirror {
+) -> io::Result<Mirror> {
     loop {
         match status(pid) {
             Ok(status) => match dispatch_status(status, pidfd, &mut signal) {
-                Ok(Some(outcome)) => return outcome,
+                Ok(Some(outcome)) => return Ok(outcome),
                 Err(error) if hard_signal_error(&error) => teardown(),
                 _ => (),
             },
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Mirror::Exit(1),
+            Err(error) => return Err(error),
         }
     }
 }
 
-unsafe fn wait_member(pid: i32, pidfd: i32, teardown: &mut dyn FnMut()) -> Mirror {
+/// Return waitpid's status encoding so ptrace stops take the same dispatch
+/// path through either wait interface. WEXITED requests terminal events.
+fn status_by_handle(pidfd: i32) -> io::Result<i32> {
+    let mut info = std::mem::MaybeUninit::uninit();
+    // SAFETY: waitid initializes siginfo for this blocking wait.
+    let info = unsafe {
+        check(libc::waitid(
+            libc::P_PIDFD,
+            pidfd as u32,
+            info.as_mut_ptr(),
+            libc::WEXITED,
+        ))?;
+        info.assume_init()
+    };
+    let status = unsafe { info.si_status() };
+    match info.si_code {
+        libc::CLD_EXITED => Ok(status << 8),
+        libc::CLD_KILLED | libc::CLD_DUMPED => Ok(status),
+        libc::CLD_STOPPED | libc::CLD_TRAPPED => Ok((status << 8) | 0x7f),
+        _ => Err(io::Error::from_raw_os_error(libc::EIO)),
+    }
+}
+
+unsafe fn wait_member(pid: i32, pidfd: i32, teardown: &mut dyn FnMut()) -> io::Result<Mirror> {
     wait_member_with(
         pid,
         pidfd,

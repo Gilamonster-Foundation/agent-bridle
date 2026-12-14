@@ -72,7 +72,7 @@ use crate::Scope;
 /// imitate; a caller that decides anything on the mode reads this instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildIsolation {
-    /// Every private mechanism was installed before the program ran.
+    /// The relay released the payload and the launcher validated its member handles.
     Private,
     /// Private setup was declined or failed before exec; the child ran under both
     /// deny-all floors and never entered a namespace.
@@ -1442,40 +1442,19 @@ impl ConfinedCommand {
             };
 
             after_apply();
-            let spawned = cmd.spawn();
             #[cfg(target_os = "linux")]
             let (child, build_isolation, build_namespace, build_banner) = match preparation {
                 Some(prepared) => {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    // The first child failed in namespace setup BEFORE exec.
-                    // Retry only that failure, once, with both deny-all floors.
-                    let retry = matches!(&spawned, Err(error) if error.raw_os_error()
-                        == Some(agent_bridle_fdguard::build_isolation::RETRY_DENY_ALL));
-                    let mut child = if retry {
-                        prepared.fallback.store(true, Relaxed);
-                        cmd.spawn()
-                    } else {
-                        spawned
-                    }?;
-                    // The hook holds this process's copy of the report sender.
-                    drop(cmd);
-                    let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
-                    let build_banner = match (&prepared.report, isolation) {
-                        (Some(report), BuildIsolation::Private) => report.private_banner().to_vec(),
-                        (_, BuildIsolation::DenyAllFallback) => agent_bridle_fdguard::build_isolation::FALLBACK.as_bytes().to_vec(),
-                        (None, BuildIsolation::Private) => Vec::new(),
-                    };
-                    let report = prepared.report.filter(|_| isolation == BuildIsolation::Private)
-                        .map(|report| report.released(&mut child)).transpose()?;
-                    let namespace = BuildNamespace::from_spawn(&mut child, isolation, report)?;
-                    (child, Some(isolation), namespace, build_banner)
+                    let (child, namespace, banner) = BuildNamespace::spawn(cmd, prepared, BuildNamespace::receive)?;
+                    let isolation = BuildIsolation::from_fallback(namespace.is_none());
+                    (child, Some(isolation), namespace, banner)
                 }
-                None => (spawned?, None, None, Vec::new()),
+                None => (cmd.spawn()?, None, None, Vec::new()),
             };
             #[cfg(not(target_os = "linux"))]
             let (child, build_isolation, build_banner) = {
                 let _ = preparation;
-                (spawned?, None, Vec::new())
+                (cmd.spawn()?, None, Vec::new())
             };
             Ok(ConfinedChild {
                 child,

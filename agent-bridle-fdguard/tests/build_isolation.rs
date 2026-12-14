@@ -68,8 +68,8 @@ const SCRATCH: u64 = (ll::LANDLOCK_ACCESS_FS_READ_FILE
 #[ignore = "child-process entrypoint run by the legs below"]
 fn child() {
     if std::env::var_os(PROBE_STDERR_TO_STDOUT).is_some() {
-        // Exec has succeeded. Send the probe's diagnostics, including those
-        // from exit handlers, to captured stdout so only startup uses the pipe.
+        // Loader and constructor writes before this redirect still reach the
+        // delegated stderr. Later writes (including exit handlers) go to stdout.
         // SAFETY: dup2 copies the probe's live stdout onto its own stderr.
         assert_eq!(
             unsafe { libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) },
@@ -598,10 +598,10 @@ fn private(
     fallback: &AtomicBool,
     report: Option<StartupReport>,
 ) -> Option<Run> {
-    let mut child = spawn_private(command, fallback)?;
+    let child = spawn_private(command, fallback)?;
     let report = report.unwrap();
     assert!(report.private_banner().starts_with(PRIVATE.as_bytes()));
-    report.released(&mut child).unwrap();
+    let (child, ()) = report.accept_release(child, |_, _| Ok(())).unwrap();
     let run = finish(child).unwrap();
     Some(run)
 }
@@ -734,10 +734,13 @@ fn private_mode_runs_the_child_in_its_own_pid_namespace_and_proc() {
     let Some((mut command, fallback, report)) = confined(0, SCRATCH, &[], |_| ()) else {
         return;
     };
-    let Some(mut child) = spawn_private(&mut command, &fallback) else {
+    let Some(child) = spawn_private(&mut command, &fallback) else {
         return;
     };
-    let report = report.unwrap().released(&mut child).unwrap();
+    let (child, report) = report
+        .unwrap()
+        .accept_release(child, |report, _| Ok(report))
+        .unwrap();
     let run = finish(child).unwrap();
     assert!(!run.stderr.contains(PRIVATE), "{}", run.stderr);
     let (eperm, eacces) = (libc::EPERM.to_string(), libc::EACCES.to_string());
@@ -809,10 +812,13 @@ fn private_mode_relay_and_init_are_not_dumpable() {
         return;
     };
     command.env(THEN, "hold").stdin(Stdio::piped());
-    let Some(mut child) = spawn_private(&mut command, &fallback) else {
+    let Some(child) = spawn_private(&mut command, &fallback) else {
         return;
     };
-    let report = report.unwrap().released(&mut child).unwrap();
+    let (mut child, report) = report
+        .unwrap()
+        .accept_release(child, |report, _| Ok(report))
+        .unwrap();
     let mut bytes = [0; 17];
     agent_bridle_fdguard::receive_message(report.as_fd(), &mut bytes).unwrap();
     let init = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
@@ -909,14 +915,18 @@ fn private_exec_under_pressure(mode: &str) {
     };
     let (stderr, rescue) = pressure::delegated_stderr(mode);
     command.env(PROBE_STDERR_TO_STDOUT, "1").stderr(stderr);
-    let Some(mut child) = spawn_private(&mut command, &fallback) else {
+    let Some(child) = spawn_private(&mut command, &fallback) else {
         return;
     };
-    report.unwrap().released(&mut child).unwrap();
+    let (child, ()) = report
+        .unwrap()
+        .accept_release(child, |_, _| Ok(()))
+        .unwrap();
     let output = child.wait_with_output().unwrap();
     if let Some(rescue) = rescue {
         rescue.finish();
     }
+    // The witness proves entry. Diagnostics after the redirect may accompany it.
     assert!(
         String::from_utf8_lossy(&output.stdout)
             .lines()

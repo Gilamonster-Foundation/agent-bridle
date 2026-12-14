@@ -56,11 +56,12 @@ its inherited argument bytes. Their original length can remain visible in
 `/proc/1/cmdline`.
 
 The relay completes its descriptor sweep before sending the startup report
-and releasing the payload. The caller accepts the pidfds only after the
-relay confirms the gate write on its separate credentialed socket. If
-startup fails, the relay kills the payload through its pidfd, reaps it,
-and then collects namespace init. The caller receives the diagnostic after
-cleanup. A hard error signaling a stopped payload starts namespace teardown
+and releasing the payload. The launcher validates the member handles before
+acknowledging the release on the control socket. Release grants permission
+to proceed toward exec. Entry into the intended image needs its own
+witness. On failure the relay signals the payload through its pidfd and
+reaps both members before confirming collection. If it cannot complete a
+wait through either waitpid or the member pidfd, it withholds that proof. A hard error signaling a stopped payload starts namespace teardown
 before the next wait. A private launch requires a waitable relay, so
 preparation refuses a launcher with SIGCHLD ignored or SA_NOCLDWAIT set.
 

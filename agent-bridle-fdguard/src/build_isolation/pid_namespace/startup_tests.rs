@@ -103,7 +103,7 @@ fn stopped_payload_dispatches_sigkill_to_its_handle() {
         },
         || teardown.set(true),
     );
-    assert_eq!(outcome, Mirror::Exit(7));
+    assert_eq!(outcome.unwrap(), Mirror::Exit(7));
     assert!(statuses.next().is_none());
 }
 
@@ -176,6 +176,66 @@ fn hardening_failure_survives_backpressured_stderr() {
 #[test]
 fn hardening_failure_survives_disconnected_stderr() {
     run_case("disconnected");
+}
+
+/// Local member validation is part of startup, while a live payload can still be canceled.
+#[test]
+fn validation_refusal_collects_the_live_members() {
+    run_case("validation");
+}
+
+/// Refusal relinquishes the caller's Child even when raw waitid collected the relay.
+#[test]
+fn public_refusal_returns_no_reaped_child() {
+    let (report, senders) = report_channel().unwrap();
+    drop(senders);
+    let child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    let returned = report.accept_release(child, |_, _| Ok(())).ok();
+    assert!(returned.is_none(), "refusal left a signal-capable Child");
+    assert_eq!(
+        unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}
+
+#[test]
+fn pre_exec_death_can_release_without_an_image_witness() {
+    run_case("before-exec");
+}
+
+#[test]
+fn fast_exec_releases_with_an_independent_image_witness() {
+    run_case("fast-exec");
+}
+
+/// Reap during validation and record whether the now-unowned relay was accepted.
+#[test]
+fn wait_ownership_lost_during_validation_withholds_acceptance() {
+    run_case("lost-during-validation");
+}
+
+/// A denied payload wait must recover the real status from the retained handle.
+#[test]
+fn member_wait_error_recovers_the_terminal_status() {
+    run_case("wait-payload");
+}
+
+/// A failed init wait is still owed when reporting a setup refusal.
+#[test]
+fn init_wait_error_must_be_collected_before_refusal() {
+    run_case("wait-init");
+}
+
+/// If neither wait interface can collect init, the launcher must withhold the
+/// setup diagnostic reserved for a collected refusal.
+#[test]
+fn two_failed_waits_do_not_certify_collection() {
+    run_case("unverified-init");
 }
 
 #[path = "../../../tests/support/pressure.rs"]
@@ -278,7 +338,23 @@ fn fixture() {
         if matches!(case.as_str(), "send" | "stopped") {
             check(libc::shutdown(receiver.handles.as_raw_fd(), libc::SHUT_RD)).unwrap();
         }
-        let mut cmd = Command::new(if case == "observer" { "cat" } else { "true" });
+        let control_probe = matches!(
+            case.as_str(),
+            "before-exec" | "fast-exec" | "lost-during-validation"
+        )
+        .then(|| sender.control.try_clone().unwrap());
+        let mut cmd = Command::new(match case.as_str() {
+            "validation" | "observer" => "cat",
+            "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
+            _ => "true",
+        });
+        if matches!(
+            case.as_str(),
+            "fast-exec" | "before-exec" | "lost-during-validation"
+        ) {
+            cmd.arg("IMAGE");
+        }
+        cmd.stdout(std::process::Stdio::piped());
         cmd.stdin(std::process::Stdio::piped());
         let pressure = matches!(case.as_str(), "full" | "full-nonblocking" | "disconnected");
         let rescue = if pressure {
@@ -348,7 +424,7 @@ fn fixture() {
                     fds[..keep.len()].copy_from_slice(keep);
                     fds[keep.len()] = writer.as_raw_fd();
                     close_all_except(&mut fds[..=keep.len()])?;
-                    if mode == "sweep" {
+                    if matches!(mode, "sweep" | "wait-init" | "unverified-init") {
                         // The relay has already lost its copy of std's status fd.
                         return Err(io::Error::from_raw_os_error(libc::EIO));
                     }
@@ -381,6 +457,22 @@ fn fixture() {
                         signal_pidfd(fd, libc::SIGKILL).unwrap();
                     }
                     record_pid(writer.as_raw_fd(), pid);
+                    if mode == "unverified-init" && fd == init_handle.get() {
+                        // Make the alternate wait fail with EBADF in this relay only.
+                        libc::close(fd);
+                    }
+                    if (mode == "wait-payload" && fd == payload_handle.get())
+                        || (matches!(mode, "wait-init" | "unverified-init")
+                            && fd == init_handle.get())
+                    {
+                        return wait_member_with(
+                            pid,
+                            fd,
+                            |_| Err(io::Error::from_raw_os_error(libc::EACCES)),
+                            signal_pidfd,
+                            teardown,
+                        );
+                    }
                     wait_member(pid, fd, teardown)
                 },
             )?;
@@ -391,7 +483,7 @@ fn fixture() {
             {
                 libc::_exit(4);
             }
-            if mode == "observer" {
+            if matches!(mode, "observer" | "validation" | "fast-exec") {
                 return Ok(()); // exec cat, held live by the launcher
             }
             if mode == "mask" {
@@ -405,7 +497,7 @@ fn fixture() {
         drop(cmd);
         if case == "relay-loss" {
             let refused = match result {
-                Ok(mut child) => receiver.released(&mut child).is_err(),
+                Ok(child) => receiver.accept_release(child, |_, _| Ok(())).is_err(),
                 Err(_) => true,
             };
             // The subreaper owns both ordinary children after the injected exit.
@@ -419,31 +511,102 @@ fn fixture() {
             );
             return;
         }
-        if case == "observer" {
+        if matches!(
+            case.as_str(),
+            "fast-exec" | "before-exec" | "lost-during-validation"
+        ) {
+            let mut child = result.unwrap();
+            let pid = child.id();
+            let mut info = std::mem::zeroed();
+            check(libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            ))
+            .unwrap();
+            let mut output = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut output)
+                .unwrap();
+            let exec = case == "fast-exec";
+            assert_eq!(output, if exec { "IMAGE\n" } else { "" });
+            assert_eq!(info.si_status(), if exec { 0 } else { 7 });
+            let acknowledged = || {
+                let mut b = 0u8;
+                let n = libc::recv(
+                    control_probe.as_ref().unwrap().as_raw_fd(),
+                    (&mut b as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                );
+                n > 0
+            };
+            let validate = |_: OwnedFd, _: u32| {
+                if case == "lost-during-validation" {
+                    check(libc::waitpid(pid as i32, std::ptr::null_mut(), 0))?;
+                } else {
+                    assert!(
+                        !acknowledged(),
+                        "release acknowledged before validating the fast outcome"
+                    );
+                }
+                Ok(())
+            };
+            let accepted = receiver.accept_release(child, validate);
+            if case == "lost-during-validation" {
+                assert!(
+                    !acknowledged(),
+                    "acknowledged after validation lost wait ownership"
+                );
+                assert_eq!(
+                    accepted.unwrap_err().raw_os_error(),
+                    Some(libc::ECHILD),
+                    "accepted after losing wait ownership"
+                );
+            } else {
+                accepted.unwrap().0.wait().unwrap();
+            }
+            return;
+        }
+        if matches!(case.as_str(), "validation" | "observer") {
             let mut child = result.unwrap();
             let input = child.stdin.take();
-            let mut byte = [0; 1];
+            let mut byte = [0];
             (&entered).read_exact(&mut byte).unwrap();
-            let error = receiver
-                .released_with(&mut child, |_, _| {
-                    Err(io::Error::from_raw_os_error(libc::EMFILE))
+            let refused = if case == "validation" {
+                receiver.accept_release(child, |_, _| {
+                    Err::<(), _>(io::Error::from_raw_os_error(libc::EMFILE))
                 })
-                .unwrap_err();
+            } else {
+                receiver.released_with(
+                    child,
+                    |_, _| Ok(()),
+                    |_, _| Err(io::Error::from_raw_os_error(libc::EMFILE)),
+                )
+            };
             let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
             let errno = io::Error::last_os_error().raw_os_error();
             drop(input);
             while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
-            assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EMFILE));
             assert_eq!(
                 (remaining, errno),
                 (-1, Some(libc::ECHILD)),
-                "observer failure left an uncollected member"
+                "{case} failure left an uncollected member"
             );
             return;
         }
-        if matches!(case.as_str(), "ignore" | "no-cldwait" | "mask") {
-            let mut child = result.unwrap();
-            receiver.released(&mut child).unwrap();
+        if matches!(
+            case.as_str(),
+            "ignore" | "no-cldwait" | "mask" | "wait-payload"
+        ) {
+            let (mut child, ()) = receiver
+                .accept_release(result.unwrap(), |_, _| Ok(()))
+                .unwrap();
             let status = child.wait().unwrap();
             if case == "mask" {
                 assert_eq!(status.signal(), Some(libc::SIGTERM));
@@ -454,15 +617,25 @@ fn fixture() {
         }
         let error = match result {
             Err(error) => Some(error),
-            Ok(mut child) => match receiver.released(&mut child) {
+            Ok(child) => match receiver.accept_release(child, |_, _| Ok(())) {
                 Err(error) => Some(error),
-                Ok(_) => {
+                Ok((mut child, ())) => {
                     child.wait().unwrap();
                     None
                 }
             },
         };
         let mut byte = 0u8;
+        if case == "unverified-init" {
+            // The subreaper owns the wait that the relay could not complete.
+            let adopted = libc::waitpid(-1, std::ptr::null_mut(), 0);
+            assert!(adopted > 0);
+            assert_eq!(
+                error.unwrap().to_string(),
+                "relay did not confirm member collection"
+            );
+            return;
+        }
         let dest = (&mut byte as *mut u8).cast();
         assert_eq!(
             libc::recv(handles.as_raw_fd(), dest, 1, libc::MSG_DONTWAIT),
@@ -474,7 +647,7 @@ fn fixture() {
             0,
             "payload released on {case}"
         );
-        if pressure || matches!(case.as_str(), "harden" | "sweep") {
+        if pressure || matches!(case.as_str(), "harden" | "sweep" | "wait-init") {
             assert_eq!(
                 error.map(|e| e.to_string()).as_deref(),
                 Some("Build supervisor could not be confined; build stopped."),

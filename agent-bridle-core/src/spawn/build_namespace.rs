@@ -41,31 +41,34 @@ impl Drop for BuildNamespace {
 }
 
 impl BuildNamespace {
-    /// Finish a private spawn only with a validated report. On error the
-    /// caller must regain control only after its relay has been reaped.
-    pub(super) fn from_spawn(
-        child: &mut std::process::Child,
-        isolation: super::BuildIsolation,
-        report: Option<OwnedFd>,
-    ) -> io::Result<Option<Self>> {
-        let namespace = match (isolation, report) {
-            (super::BuildIsolation::Private, Some(report)) => {
-                Self::receive(report, child.id()).map(Some)
-            }
-            (super::BuildIsolation::Private, None) => {
-                Err(io::Error::other("private build has no startup report"))
-            }
-            (super::BuildIsolation::DenyAllFallback, _) => Ok(None),
-        };
-        match namespace {
-            Ok(namespace) => Ok(namespace),
-            Err(error) => {
-                // The relay's death ends its namespace.
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(error)
+    /// Resolve the startup channel before spawning. A private attempt keeps
+    /// cancellation and its relay through the caller's member validation.
+    pub(super) fn spawn(
+        mut cmd: std::process::Command,
+        prepared: crate::sandbox::BuildPreparation,
+        validate: impl FnOnce(OwnedFd, u32) -> io::Result<Self>,
+    ) -> io::Result<(std::process::Child, Option<Self>, Vec<u8>)> {
+        use agent_bridle_fdguard::build_isolation::{FALLBACK, RETRY_DENY_ALL};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        if !prepared.fallback.load(Relaxed) {
+            let report = prepared
+                .report
+                .ok_or_else(|| io::Error::other("private build has no startup report"))?;
+            match cmd.spawn() {
+                Ok(child) => {
+                    drop(cmd); // Close the launcher's relay endpoints before validation.
+                    let banner = report.private_banner().to_vec();
+                    let (child, members) = report.accept_release(child, validate)?;
+                    return Ok((child, Some(members), banner));
+                }
+                Err(e) if e.raw_os_error() == Some(RETRY_DENY_ALL) => {
+                    prepared.fallback.store(true, Relaxed)
+                }
+                Err(e) => return Err(e),
             }
         }
+        Ok((cmd.spawn()?, None, FALLBACK.as_bytes().to_vec()))
     }
 
     /// Read the relay's one record, after the spawn returned. `relay` is the
@@ -226,6 +229,9 @@ fn validate_report(
     }
     Ok(pids)
 }
+
+#[cfg(all(test, feature = "linux-landlock"))]
+mod validation_tests;
 
 #[cfg(test)]
 mod tests {
@@ -400,44 +406,24 @@ mod tests {
         );
     }
 
-    /// Private startup must refuse a missing or invalid record and reap its
-    /// relay before returning. An open stdin keeps this stand-in relay live.
-    fn assert_report_refusal(report: Option<OwnedFd>, kind: io::ErrorKind) {
-        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
-        let mut relay = Owned(
-            std::process::Command::new("cat")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let _input = relay.0.stdin.take().unwrap();
-        let pid = Pid::from_child(&relay.0);
-        let result =
-            BuildNamespace::from_spawn(&mut relay.0, super::super::BuildIsolation::Private, report);
-        assert_eq!(result.unwrap_err().kind(), kind);
-        // Using the kernel here distinguishes a reaped relay from a zombie.
-        assert!(
-            matches!(
-                waitid(
-                    WaitId::Pid(pid),
-                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT
-                ),
-                Err(rustix::io::Errno::CHILD)
-            ),
-            "the refused relay was not reaped"
-        );
+    #[test]
+    fn private_spawn_without_report_refuses_before_starting_the_command() {
+        let prepared = crate::sandbox::BuildPreparation {
+            fallback: std::sync::Arc::new(AtomicBool::new(false)),
+            report: None,
+        };
+        // An attempted spawn would fail with NotFound.
+        let cmd = std::process::Command::new("/absent-private-build-command");
+        let error = BuildNamespace::spawn(cmd, prepared, BuildNamespace::receive).unwrap_err();
+        assert_eq!(error.to_string(), "private build has no startup report");
     }
 
     #[test]
-    fn private_spawn_without_report_reaps_relay() {
-        assert_report_refusal(None, io::ErrorKind::Other);
-    }
-
-    #[test]
-    fn private_spawn_with_malformed_report_reaps_relay() {
+    fn private_spawn_refuses_a_malformed_member_report() {
         let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
         sender.send(b"invalid").unwrap();
-        assert_report_refusal(Some(receiver.into()), io::ErrorKind::InvalidData);
+        let error = BuildNamespace::receive(receiver.into(), std::process::id()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     /// The wait reports a live init as an expired bound, never as gone, and

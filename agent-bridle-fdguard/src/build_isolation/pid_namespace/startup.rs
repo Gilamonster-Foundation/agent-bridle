@@ -2,10 +2,12 @@
 use super::{check, credentialed_pair, read_byte, send_byte};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::process::Child;
 
 pub(super) const RELEASED: u8 = b'G';
 pub(super) const SETUP_FAILED: u8 = b'H';
 pub(super) const CANCELED: u8 = b'C';
+pub(super) const COLLECTED: u8 = b'W';
 
 pub(in super::super) struct RelayChannels<F> {
     pub(super) handles: F,
@@ -84,11 +86,16 @@ impl StartupReport {
         &self.banner
     }
 
-    /// Consume on the spawning thread immediately after spawn. A confirmed
-    /// release remains valid for a fast exit. A refusal is returned after the
-    /// relay has completed both waits.
-    pub fn released(self, relay: &mut std::process::Child) -> io::Result<OwnedFd> {
-        self.released_with(relay, |report, pid| {
+    /// Validate the member report on the spawning thread before acknowledging
+    /// permission for the payload to proceed. A release can precede death in
+    /// pre-exec, or a successful fast exec. Proving entry into the intended
+    /// image requires a witness from that image. Only success returns the relay.
+    pub fn accept_release<T>(
+        self,
+        relay: Child,
+        validate: impl FnOnce(OwnedFd, u32) -> io::Result<T>,
+    ) -> io::Result<(Child, T)> {
+        self.released_with(relay, validate, |report, pid| {
             let mut byte = [0];
             let packet = crate::receive_message(report.identity.as_fd(), &mut byte)?;
             if packet.len == 1
@@ -103,51 +110,82 @@ impl StartupReport {
         })
     }
 
-    pub(super) fn released_with(
+    pub(super) fn released_with<T>(
         self,
-        relay: &mut std::process::Child,
+        relay: Child,
+        validate: impl FnOnce(OwnedFd, u32) -> io::Result<T>,
         open: impl FnOnce(&Self, u32) -> io::Result<[OwnedFd; 2]>,
-    ) -> io::Result<OwnedFd> {
+    ) -> io::Result<(Child, T)> {
         let pid = relay.id();
         let [fd, receipt] = match open(&self, pid) {
             Ok(pair) => pair,
             // No descriptor could be received (for example EMFILE). Only the
             // just-spawned child of this thread may be waited for by number.
-            Err(error) => return self.cancel_and_collect(libc::P_PID, pid, error),
+            Err(error) => {
+                return Self::cancel_and_collect(&self.control, libc::P_PID, pid, pid, error)
+            }
         };
         let observed = with_waitable_relay(&fd, || Self::receive_status(pid, &fd, &receipt));
         let relay_fd = fd.as_raw_fd() as u32;
-        match observed {
-            Ok(Decision::Released) => {
-                // A fast payload exit permits the relay to finish both waits
-                // before the launcher acknowledges the release.
-                match unsafe { send_byte(self.control.as_raw_fd(), ACCEPTED) } {
-                    Ok(()) => Ok(self.handles),
-                    Err(e) if matches!(e.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) => {
-                        Ok(self.handles)
+        let validated = match observed {
+            Ok(Decision::Released) => validate(self.handles, pid).and_then(|members| {
+                with_waitable_relay(&fd, || {
+                    // The relay may already have collected a fast payload.
+                    match unsafe { send_byte(self.control.as_raw_fd(), ACCEPTED) } {
+                        Ok(()) => Ok(members),
+                        Err(e)
+                            if matches!(e.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) =>
+                        {
+                            Self::confirm_collection(&self.control, pid)?;
+                            Ok(members)
+                        }
+                        Err(e) => Err(e),
                     }
-                    Err(e) => self.cancel_and_collect(libc::P_PIDFD, relay_fd, e),
-                }
-            }
+                })
+            }),
             Ok(Decision::Collected(error)) => {
                 collect(libc::P_PIDFD, relay_fd)?;
-                Err(error)
+                return Err(error);
             }
-            Err(error) => self.cancel_and_collect(libc::P_PIDFD, relay_fd, error),
+            Err(error) => Err(error),
+        };
+        match validated {
+            Ok(members) => Ok((relay, members)),
+            Err(error) => {
+                Self::cancel_and_collect(&self.control, libc::P_PIDFD, relay_fd, pid, error)
+            }
         }
     }
 
-    fn cancel_and_collect(
-        &self,
+    fn cancel_and_collect<T>(
+        control: &OwnedFd,
         kind: libc::idtype_t,
         id: libc::id_t,
+        pid: u32,
         error: io::Error,
-    ) -> io::Result<OwnedFd> {
-        // Cancellation addresses the per-attempt channel. Shutdown also
-        // reaches the relay past fork aliases and needs no free descriptors.
-        unsafe { libc::shutdown(self.control.as_raw_fd(), libc::SHUT_WR) };
+    ) -> io::Result<T> {
+        // Shutdown reaches the relay past fork aliases and needs no new fd.
+        unsafe { libc::shutdown(control.as_raw_fd(), libc::SHUT_WR) };
         collect(kind, id)?;
+        Self::confirm_collection(control, pid)?;
         Err(error)
+    }
+
+    fn confirm_collection(control: &OwnedFd, pid: u32) -> io::Result<()> {
+        // Relay death alone cannot certify both member waits. Concurrent
+        // forks can still hold a writer, so only inspect the queued receipt.
+        let on: libc::c_int = 1;
+        check(unsafe { libc::ioctl(control.as_raw_fd(), libc::FIONBIO, &on) })?;
+        let mut byte = [0];
+        let packet = crate::receive_message(control.as_fd(), &mut byte)?;
+        if packet.len != 1
+            || byte != [COLLECTED]
+            || !packet.rights.is_empty()
+            || packet.credentials != Some((pid as i32, unsafe { libc::getuid() }))
+        {
+            return Err(io::Error::other("relay did not confirm member collection"));
+        }
+        Ok(())
     }
 
     fn receive_status(relay: u32, pidfd: &OwnedFd, receipt: &OwnedFd) -> io::Result<Decision> {

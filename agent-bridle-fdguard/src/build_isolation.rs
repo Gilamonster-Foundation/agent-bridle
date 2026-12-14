@@ -192,10 +192,12 @@ impl SameObjectBind {
 ///
 /// In private mode the spawned process is a relay: it stays in the caller's
 /// PID namespace under both `fallback` fences, never execs, and exits as the
-/// payload (PID 2, the process that execs the program) did. After hardening
+/// payload (PID 2, the process released to exec the program) did. After hardening
 /// and closing its ambient descriptors, the relay sends one record, then lets
 /// the payload proceed toward exec. The caller must consume the returned
 /// [`StartupReport`] with the spawned relay before accepting the pidfds.
+/// Release grants permission to continue through pre-exec. Only the new image
+/// can witness entry. Validate the member record inside [`StartupReport::accept_release`].
 /// The relay confirms release on an independent socket. On startup failure
 /// it kills and collects the payload, collects init, and reports the refusal.
 /// The caller presents [`StartupReport::private_banner`] after the complete
