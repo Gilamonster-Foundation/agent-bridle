@@ -8,11 +8,16 @@ repo=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." >/dev/null && pwd -P)
 tmp=$(mktemp -d "$TMPDIR/bridle-publish-test.XXXXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 export CARGO_TERM_COLOR=never
+# A wrapper daemon such as sccache started here would keep this TMPDIR after
+# the test deletes it, and fail every later build on the host. Empty values
+# override a wrapper from any Cargo config too.
+export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
 
 if (( $# == 0 )); then
-    # Invoke the public script from outside the checkout with a relative TMPDIR.
+    # Invoke the public script from outside the checkout with a relative TMPDIR
+    # and a compiler wrapper that must never run.
     mkdir "$tmp/caller temp"
-    (cd "$tmp" && TMPDIR='caller temp' CDPATH=. bash "$repo/scripts/test-publish-check.sh" env)
+    (cd "$tmp" && TMPDIR='caller temp' RUSTC_WRAPPER=false CDPATH=. bash "$repo/scripts/test-publish-check.sh" env)
     rmdir "$tmp/caller temp"
     set -- config split
 fi
