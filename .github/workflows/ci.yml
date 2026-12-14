@@ -6,7 +6,8 @@
 # (BRIDLE_REQUIRE_LANDLOCK / _SEATBELT / _FD_FIXTURES / _APPCONTAINER /
 # _NATIVE_GIT / _ELEVATED), not just the commands. A
 # flag armed here and not in the hook means the local gate silently tests a
-# weaker property than CI (agent-bridle#352).
+# weaker property than CI (agent-bridle#352). The Linux and macOS real-socket
+# broker steps are CI-only, as recorded in .githooks/pre-push.
 #
 # The `check` job (ubuntu) is the primary matrix. The `check-macos` job
 # (macos-latest, free for public repos) is the ONLY place the macOS-only
@@ -87,6 +88,12 @@ jobs:
           BRIDLE_REQUIRE_LANDLOCK: "1"
           BRIDLE_REQUIRE_FD_FIXTURES: "1"
         run: cargo test --workspace --all-features
+
+      - name: Test broker hello timeout and reply endpoint over real sockets
+        run: >-
+          env -u RUSTC_WRAPPER CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3
+          cargo test -p agent-bridle-tool-shell --all-features --test broker_transport_real
+          -- --broker-transport-real --iterations=1000
 
       - name: Test (no default features)
         run: cargo test --workspace --no-default-features
@@ -212,6 +219,12 @@ jobs:
           BRIDLE_REQUIRE_FD_FIXTURES: "1"
           BRIDLE_E4_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: cargo test --workspace --exclude agent-bridle-py --all-features
+
+      - name: Test broker hello timeout over real sockets
+        run: >-
+          env -u RUSTC_WRAPPER CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3
+          cargo test -p agent-bridle-tool-shell --all-features --test broker_transport_real
+          -- --broker-transport-real
 
   check-windows:
     name: Windows — AppContainer L3 backend (clippy + unbridle honesty leg)
