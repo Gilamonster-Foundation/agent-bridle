@@ -176,6 +176,7 @@ pub(super) fn private_pids(
             report,
             |lifeline, ready| init_main(lifeline, ready, fallback, argv),
             |keep| setup_relay(keep, fallback),
+            |status| send_byte(status, startup::RELEASED),
             signal_pidfd,
             |pid, fd, teardown| wait_member(pid, fd, teardown),
         )
@@ -196,6 +197,7 @@ unsafe fn spawn_members(
     report: RelayChannels<i32>,
     run_init: impl FnOnce(i32, i32),
     setup_relay: impl FnOnce(&mut [i32]) -> io::Result<()>,
+    confirm: impl FnOnce(i32) -> io::Result<()>,
     signal: impl Fn(i32, i32) -> io::Result<()>,
     mut wait: impl FnMut(i32, i32, &mut dyn FnMut()) -> Mirror,
 ) -> io::Result<()> {
@@ -278,7 +280,7 @@ unsafe fn spawn_members(
                 .and_then(|()| {
                     send_startup(report.handles, [init, payload], [initfd, payloadfd])
                         .and_then(|()| send_byte(gate[1], b'G'))
-                        .and_then(|()| send_byte(report.status, startup::RELEASED))
+                        .and_then(|()| confirm(report.status))
                         .map_err(|_| startup::CANCELED)
                 });
                 libc::close(report.handles);

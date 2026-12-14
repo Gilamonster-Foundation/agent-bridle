@@ -67,7 +67,15 @@ impl StartupReport {
     /// Consume before waiting for the spawned relay. A confirmed release
     /// remains valid if the payload has already exited. Refusal reaps the relay.
     pub fn released(self, relay: &mut std::process::Child) -> io::Result<OwnedFd> {
-        if let Err(error) = self.confirm(relay.id()) {
+        self.released_with(relay, |report, pid| report.confirm(pid))
+    }
+
+    pub(super) fn released_with(
+        self,
+        relay: &mut std::process::Child,
+        observe: impl FnOnce(&Self, u32) -> io::Result<()>,
+    ) -> io::Result<OwnedFd> {
+        if let Err(error) = observe(&self, relay.id()) {
             let _ = relay.kill();
             relay.wait()?;
             return Err(error);
@@ -82,6 +90,10 @@ impl StartupReport {
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, relay, 0u32) } as i32;
         check(pidfd)?;
         let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+        with_waitable_relay(&pidfd, || self.receive_status(relay, &pidfd))
+    }
+
+    fn receive_status(&self, relay: u32, pidfd: &OwnedFd) -> io::Result<()> {
         let pollfd = |fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -125,4 +137,11 @@ impl StartupReport {
             "missing or invalid relay release confirmation",
         ))
     }
+}
+
+pub(super) fn with_waitable_relay<T>(
+    _pidfd: &OwnedFd,
+    use_handle: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    use_handle()
 }

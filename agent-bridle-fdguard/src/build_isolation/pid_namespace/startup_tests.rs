@@ -3,7 +3,7 @@
 //! can be tested without wedging the runner.
 
 use super::*;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
@@ -112,6 +112,47 @@ fn launcher_must_own_a_waitable_relay() {
     run_case("launcher");
 }
 
+/// A relay that dies before publishing its decision cannot release the payload.
+#[test]
+fn relay_loss_before_confirmation_withholds_payload_entry() {
+    run_case("relay-loss");
+}
+
+/// A local observation failure must return with both live members collected.
+#[test]
+fn observer_error_cancels_and_collects_live_members() {
+    run_case("observer");
+}
+
+/// Model a candidate pidfd naming another thread's child after ownership loss.
+/// Record any use of its signal authority without delivering a signal.
+#[test]
+fn lost_wait_ownership_never_uses_the_candidate_handle() {
+    let (send, recv) = std::sync::mpsc::channel();
+    let (done, wait) = std::sync::mpsc::channel();
+    let owner = std::thread::spawn(move || {
+        let mut other = Command::new("true").spawn().unwrap();
+        send.send(other.id()).unwrap();
+        wait.recv().unwrap();
+        other.wait().unwrap();
+    });
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, recv.recv().unwrap(), 0u32) } as i32;
+    check(fd).unwrap();
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut signals = Vec::new();
+    let used = startup::with_waitable_relay(&fd, || {
+        signals.push((fd.as_raw_fd(), libc::SIGKILL));
+        Ok(())
+    });
+    done.send(()).unwrap();
+    owner.join().unwrap();
+    assert!(
+        signals.is_empty(),
+        "signal authority used after loss of wait ownership"
+    );
+    assert_eq!(used.unwrap_err().raw_os_error(), Some(libc::ECHILD));
+}
+
 /// A queued pair of pidfds cannot authorize a release to a vanished peer.
 #[test]
 fn lost_gate_peer_refuses_the_queued_report() {
@@ -137,36 +178,8 @@ fn hardening_failure_survives_disconnected_stderr() {
     run_case("disconnected");
 }
 
-fn delegated_stderr(mode: &str) -> (std::process::Stdio, Option<std::fs::File>) {
-    let mut pipe = [-1; 2];
-    // SAFETY: both slots receive fresh owned descriptors.
-    unsafe {
-        check(libc::pipe2(
-            pipe.as_mut_ptr(),
-            libc::O_CLOEXEC | libc::O_NONBLOCK,
-        ))
-        .unwrap();
-        let reader = std::fs::File::from_raw_fd(pipe[0]);
-        let mut writer = std::fs::File::from_raw_fd(pipe[1]);
-        if mode == "disconnected" {
-            return (writer.into(), None);
-        }
-        // Fill down to the last byte, then optionally restore blocking writes.
-        for bytes in [&[0; 4096][..], &[0][..]] {
-            loop {
-                match writer.write(bytes) {
-                    Ok(_) => (),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => panic!("{e}"),
-                }
-            }
-        }
-        if mode == "full" {
-            check(libc::fcntl(pipe[1], libc::F_SETFL, 0)).unwrap();
-        }
-        (writer.into(), Some(reader))
-    }
-}
+#[path = "../../../tests/support/pressure.rs"]
+mod pressure;
 
 unsafe fn sigchld() -> libc::sigaction {
     // SAFETY: live output storage; no new disposition.
@@ -265,10 +278,11 @@ fn fixture() {
         if matches!(case.as_str(), "send" | "stopped") {
             check(libc::shutdown(receiver.handles.as_raw_fd(), libc::SHUT_RD)).unwrap();
         }
-        let mut cmd = Command::new("true");
+        let mut cmd = Command::new(if case == "observer" { "cat" } else { "true" });
+        cmd.stdin(std::process::Stdio::piped());
         let pressure = matches!(case.as_str(), "full" | "full-nonblocking" | "disconnected");
-        let _stderr_reader = if pressure {
-            let (stderr, reader) = delegated_stderr(&case);
+        let rescue = if pressure {
+            let (stderr, reader) = pressure::delegated_stderr(&case);
             cmd.stderr(stderr);
             reader
         } else {
@@ -340,6 +354,12 @@ fn fixture() {
                     }
                     Ok(())
                 },
+                |status| {
+                    if mode == "relay-loss" {
+                        libc::_exit(23);
+                    }
+                    send_byte(status, startup::RELEASED)
+                },
                 |fd, sig| {
                     if sig == libc::SIGKILL && fd == payload_handle.get() {
                         killed.set(true);
@@ -352,6 +372,8 @@ fn fixture() {
                 |pid, fd, teardown| {
                     if fd == init_handle.get() && !init_killed.get() {
                         record_pid(writer.as_raw_fd(), -2);
+                        // Rescue an init-first wait while its lifeline is still open.
+                        signal_pidfd(fd, libc::SIGKILL).unwrap();
                     }
                     if mode == "stopped" && fd == payload_handle.get() && !killed.get() {
                         // Rescue this fixture at the first wait on the old implementation.
@@ -369,6 +391,9 @@ fn fixture() {
             {
                 libc::_exit(4);
             }
+            if mode == "observer" {
+                return Ok(()); // exec cat, held live by the launcher
+            }
             if mode == "mask" {
                 term_mask(libc::SIG_UNBLOCK)?;
                 libc::kill(libc::getpid(), libc::SIGTERM);
@@ -378,6 +403,42 @@ fn fixture() {
         let handles = receiver.handles.try_clone().unwrap();
         let result = cmd.spawn();
         drop(cmd);
+        if case == "relay-loss" {
+            if let Ok(mut child) = result {
+                let _ = receiver.released(&mut child);
+            }
+            // The subreaper owns both ordinary children after the injected exit.
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            let mut bytes = Vec::new();
+            (&entered).read_to_end(&mut bytes).unwrap();
+            assert!(
+                bytes.is_empty(),
+                "payload entered after unconfirmed relay death"
+            );
+            return;
+        }
+        if case == "observer" {
+            let mut child = result.unwrap();
+            let input = child.stdin.take();
+            let mut byte = [0; 1];
+            (&entered).read_exact(&mut byte).unwrap();
+            let error = receiver
+                .released_with(&mut child, |_, _| {
+                    Err(io::Error::from_raw_os_error(libc::EMFILE))
+                })
+                .unwrap_err();
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            let errno = io::Error::last_os_error().raw_os_error();
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+            assert_eq!(
+                (remaining, errno),
+                (-1, Some(libc::ECHILD)),
+                "observer failure left an uncollected member"
+            );
+            return;
+        }
         if matches!(case.as_str(), "ignore" | "no-cldwait" | "mask") {
             let mut child = result.unwrap();
             receiver.released(&mut child).unwrap();
@@ -441,7 +502,11 @@ fn fixture() {
         let init = read_pid();
         let first_wait = read_pid();
         assert_ne!(first_wait, -1, "payload wait preceded cancellation");
+        assert_ne!(first_wait, -2, "init wait preceded namespace teardown");
         assert_ne!(first_wait, init, "namespace init waited on before payload");
         assert_eq!(read_pid(), init, "init must be the second wait");
+        if let Some(rescue) = rescue {
+            rescue.finish();
+        }
     }
 }

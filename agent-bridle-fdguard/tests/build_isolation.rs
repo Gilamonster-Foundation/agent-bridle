@@ -876,3 +876,41 @@ fn private_mode_ends_every_process_before_the_relay_exits() {
         io::Error::last_os_error()
     );
 }
+
+#[path = "support/pressure.rs"]
+mod pressure;
+
+/// A child with pressured diagnostic output must reach the intended executable.
+/// The exec'd probe's stdout and exit status witness the complete handoff.
+fn private_exec_under_pressure(mode: &str) {
+    let Some((mut command, fallback, report)) = confined(0, SCRATCH, &[], |_| ()) else {
+        return;
+    };
+    let (stderr, rescue) = pressure::delegated_stderr(mode);
+    command.stderr(stderr);
+    let Some(mut child) = spawn_private(&mut command, &fallback) else {
+        return;
+    };
+    report.unwrap().released(&mut child).unwrap();
+    let output = child.wait_with_output().unwrap();
+    if let Some(rescue) = rescue {
+        rescue.finish();
+    }
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.starts_with("PROBE ")),
+        "intended command did not reach exec"
+    );
+    assert!(output.status.success(), "{:?}", output.status);
+}
+
+#[test]
+fn private_command_execs_with_full_stderr() {
+    private_exec_under_pressure("full");
+}
+
+#[test]
+fn private_command_execs_with_disconnected_stderr() {
+    private_exec_under_pressure("disconnected");
+}
