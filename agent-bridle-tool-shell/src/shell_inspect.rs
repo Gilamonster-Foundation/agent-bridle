@@ -333,18 +333,24 @@ pub(crate) fn parse_shell_program(
         .unwrap_or_default();
     for (position, token) in tokens.iter().enumerate() {
         if let Token::Word(text, _) = token {
-            let index = text.trim_start_matches(|c: char| c == '_' || c.is_ascii_alphanumeric());
-            if index.len() < text.len()
-                && index.starts_with('[')
-                && !is_here_document_body(&tokens, position)
-            {
-                ensure_nesting_is_bounded(index, Reading::Index)?;
+            if !is_here_document_body(&tokens, position) {
+                ensure_index_nesting_is_bounded(text)?;
             }
         }
     }
     Parser::new(std::io::Cursor::new(source.as_bytes()), options)
         .parse_program()
         .map_err(|error| ShellInspectionError::new(format!("malformed shell syntax: {error}")))
+}
+
+/// Bound the nesting of the array index that `text` starts with, as in
+/// `a[…]=1`, before brush-parser reads that index as arithmetic.
+fn ensure_index_nesting_is_bounded(text: &str) -> Result<(), ShellInspectionError> {
+    let index = text.trim_start_matches(|c: char| c == '_' || c.is_ascii_alphanumeric());
+    if index.len() < text.len() && index.starts_with('[') {
+        ensure_nesting_is_bounded(index, Reading::Index)?;
+    }
+    Ok(())
 }
 
 /// A word before an empty token is a here-document body before its end tag.
@@ -744,12 +750,11 @@ fn inspect_simple_command(
                     // its declaration builtins: these five, and `builtin`,
                     // refused above. An empty alias would make any suffix
                     // one, so `alias` is refused above too.
-                    if let (
-                        CommandPrefixOrSuffixItem::AssignmentWord(assignment, _),
-                        Some("declare" | "typeset" | "local" | "readonly" | "export"),
-                    ) = (item, resolved_program.as_deref())
-                    {
-                        ensure_assignment_index_is_static(&assignment.name)?;
+                    if matches!(
+                        resolved_program.as_deref(),
+                        Some("declare" | "typeset" | "local" | "readonly" | "export")
+                    ) {
+                        ensure_declared_index_is_static(item, word, options)?;
                     }
                     argv.push(word.value.clone());
                     argv_words.push(word);
@@ -846,6 +851,31 @@ fn ensure_assignment_index_is_static(name: &AssignmentName) -> Result<(), ShellI
             ensure_static_arithmetic_expression(index, "array subscript in an assignment")
         }
         AssignmentName::VariableName(_) => Ok(()),
+    }
+}
+
+/// Checks a declaration builtin's argument that assigns an array element.
+/// Brush assigns only an assignment word, but bash's `declare`, `typeset`
+/// and `local` also assign a quoted word that reads `name[i]=v`, as in
+/// `declare 'a[$i]=1'`, and evaluate its index as arithmetic. A word that
+/// only expansion resolves, as in `declare "$x"` or a brace expansion, is
+/// not checked, though bash would evaluate that too.
+fn ensure_declared_index_is_static(
+    item: &CommandPrefixOrSuffixItem,
+    word: &Word,
+    options: &ParserOptions,
+) -> Result<(), ShellInspectionError> {
+    if let CommandPrefixOrSuffixItem::AssignmentWord(assignment, _) = item {
+        return ensure_assignment_index_is_static(&assignment.name);
+    }
+    let Ok(value) = static_shell_word(word, options) else {
+        return Ok(());
+    };
+    // Quotes hid this index from the word's scan.
+    ensure_index_nesting_is_bounded(&value)?;
+    match word::parse_scalar_assignment(&value, options) {
+        Ok(assignment) => ensure_assignment_index_is_static(&assignment.name),
+        Err(_) => Ok(()),
     }
 }
 
@@ -3124,8 +3154,8 @@ mod tests {
     /// (`aliases_fail_closed`). Any other command gets the word as a plain
     /// argument, as HTTPie's nested JSON and curl's form arrays expect.
     /// Brush expands a declared index once and reads it as an integer, but
-    /// bash evaluates it as arithmetic, so a declared index still gets the
-    /// check.
+    /// bash evaluates it as arithmetic, even in a quoted `'a[i]=v'` that
+    /// Brush rejects as a name, so a declared index still gets the check.
     #[test]
     fn only_declaration_builtins_take_suffix_assignments() {
         assert_index_verdicts(
@@ -3137,9 +3167,11 @@ mod tests {
                 "export a[$i]=1",
                 "declare a[~0]=1",
                 r"\declare a[$i]=1",
+                "declare 'a[$(touch M)]=1'",
             ],
             &[
                 "declare a[2]=b",
+                "declare 'a[2]=b'",
                 "echo a[i]=1",
                 "http POST example.org/users user[name]=bob",
                 "curl -d user[name]=bob -d user[email]=b@example.org https://example.org/u",
@@ -3247,11 +3279,13 @@ mod tests {
 
     /// brush-parser backtracks without memoizing, so parse time grows
     /// exponentially with nesting. Before #557 each refused row but the last
-    /// four took 3 to 13 seconds in a debug build; the guard refuses each
-    /// before any parse. The last four recurse instead, and 200, 200, 4,000
-    /// and 200 levels overflow a 2 MiB stack; #557 missed the last, groups
-    /// in a substring offset. The approved rows are the deepest idioms found
-    /// in real scripts.
+    /// five took 3 to 13 seconds in a debug build; the guard refuses each
+    /// before any parse. The last five recurse instead, and 200, 200, 4,000,
+    /// 200 and 200 levels overflow a 2 MiB stack without the guard; #557
+    /// missed the fourth, groups in a substring offset. In the fifth, quotes
+    /// hide a declared index from the word's scan, so the index is scanned
+    /// again once they are removed. The approved rows are the deepest idioms
+    /// found in real scripts.
     #[test]
     fn deep_nesting_is_refused_before_parsing() {
         let subscripts = format!("{}0{}", "${a[".repeat(5), "]}".repeat(5));
@@ -3268,6 +3302,7 @@ mod tests {
             format!("echo $(({}1{}))", "(".repeat(10), ")".repeat(10)),
             format!("echo \"$( {}echo x{} )\"", "( ".repeat(10), " )".repeat(10)),
             format!("echo ${{x:{}1{}}}", "(".repeat(10), ")".repeat(10)),
+            format!("declare 'a[{}1{}]=1'", "(".repeat(10), ")".repeat(10)),
         ] {
             let error = inspect_shell(&source).expect_err("deep nesting must fail closed");
             assert!(
