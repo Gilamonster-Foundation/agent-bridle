@@ -72,6 +72,24 @@ fn client_refuses_rights_at_hello_and_linked_reply() {
 }
 
 #[test]
+fn client_limit_precedes_rpc_socket_allocation() {
+    for (size, should_open) in [(524_288, true), (524_289, false)] {
+        let mut opened = false;
+        let error = create_rpc_pair(size, || {
+            opened = true;
+            Err(ErrorKind::Unsupported.into())
+        })
+        .unwrap_err();
+        assert_eq!(opened, should_open, "{error}");
+        if should_open {
+            assert!(matches!(error, ToolError::Exec(e) if e.kind() == ErrorKind::Unsupported));
+        } else {
+            assert!(matches!(error, ToolError::Denied { .. }));
+        }
+    }
+}
+
+#[test]
 fn client_preflights_literal_payload_limit_before_delegating() {
     let (host, client) = UnixStream::pair().unwrap();
     let mut broker = BrokerClient::new(client);
@@ -102,7 +120,15 @@ fn delegation_backpressure_consumes_the_exchange_budget() {
             }
         }
     }
+    // Exercise the public blocking-socket case. The fixture's own timeout
+    // bounds regressions that fall back to a blocking send on this socket.
+    client.set_nonblocking(false).unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let shared = client.try_clone().unwrap();
+    let original_timeout = shared.write_timeout().unwrap();
+    let original_flags = nix::fcntl::fcntl(&shared, nix::fcntl::FcntlArg::F_GETFL).unwrap();
     let error = BrokerClient::new(client)
         .request_inner(&[], Duration::from_millis(10))
         .err()
@@ -112,7 +138,11 @@ fn delegation_backpressure_consumes_the_exchange_budget() {
         error.contains("send RPC endpoint") && error.contains("timed out"),
         "{error}"
     );
-    assert_eq!(shared.write_timeout().unwrap(), None);
+    assert_eq!(shared.write_timeout().unwrap(), original_timeout);
+    assert_eq!(
+        nix::fcntl::fcntl(&shared, nix::fcntl::FcntlArg::F_GETFL).unwrap(),
+        original_flags
+    );
 }
 
 #[cfg(target_os = "linux")]
