@@ -45,6 +45,7 @@ exec 1>&2
 
 only_deletions() {
     local LC_ALL=C format width record pattern saw_deletion=false
+    shopt -u nocasematch
     format=$(git rev-parse --show-object-format) || return 1
     case $format in
         sha1) width=40 ;;

@@ -26,7 +26,7 @@ expect_hook() {
     if [[ $expected == 0 ]]; then
         message='[pre-push] only ref deletions; skipping gates'
     fi
-    GIT_DIR="$repo" .githooks/pre-push > "$tmp/out" 2> "$tmp/err" || status=$?
+    env GIT_DIR="$repo" "${@:3}" .githooks/pre-push > "$tmp/out" 2> "$tmp/err" || status=$?
     if [[ $status == "$expected" && ! -s "$tmp/out" ]] && grep -Fxq "$message" "$tmp/err"; then
         echo "PASS $format/$name"
     else
@@ -71,6 +71,7 @@ for format in sha1 sha256; do
     expect_hook empty 37 < /dev/null
 
     expect_hook wrong-marker 37 <<< "$dest $zero $dest $old"
+    expect_hook uppercase-marker 37 BASHOPTS=nocasematch <<< "(DELETE) $zero $dest $old"
     expect_hook source-with-spaces 37 <<< "source 0 word $new $dest $old"
     expect_hook short-null-id 37 <<< "(delete) 0 $dest $old"
     expect_hook other-object-format 37 <<< "(delete) $other_zero $dest $other_old"
