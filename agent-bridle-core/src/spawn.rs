@@ -2784,46 +2784,61 @@ mod tokio_spawn {
             }
 
             let ConfinedChild {
-                mut child,
+                child,
                 sandbox_kind,
                 #[cfg(target_os = "linux")]
                 build_namespace,
                 ..
             } = self.spawn_with_effective(cx, effective)?;
 
-            // Convert each *piped* std handle into a tokio pipe end.
-            // `pipe::{Sender,Receiver}::from_owned_fd` set O_NONBLOCK and register
-            // the fd with the reactor. The `OwnedFd` conversion moves ownership
-            // out of the std `Child`, so each fd is closed exactly once (the tokio
-            // end owns it; `Child` no longer does after `take`). A handle that was
-            // not piped stays `None`. `?` maps the io error via `ToolError::from`.
-            let stdin = child
-                .stdin
-                .take()
-                .map(|h| pipe::Sender::from_owned_fd(OwnedFd::from(h)))
-                .transpose()?;
-            let stdout = child
-                .stdout
-                .take()
-                .map(|h| pipe::Receiver::from_owned_fd(OwnedFd::from(h)))
-                .transpose()?;
-            let stderr = child
-                .stderr
-                .take()
-                .map(|h| pipe::Receiver::from_owned_fd(OwnedFd::from(h)))
-                .transpose()?;
-
-            Ok(ConfinedTokioChild {
+            register_pipes(
+                child,
                 sandbox_kind,
-                stdin,
-                stdout,
-                stderr,
-                child: Some(child),
                 proxy,
                 #[cfg(target_os = "linux")]
                 build_namespace,
-            })
+            )
         }
+    }
+
+    pub(super) fn register_pipes(
+        mut child: Child,
+        sandbox_kind: SandboxKind,
+        proxy: Option<ProxyHandle>,
+        #[cfg(target_os = "linux")] build_namespace: Option<super::BuildNamespace>,
+    ) -> ToolResult<ConfinedTokioChild> {
+        // Convert each *piped* std handle into a tokio pipe end.
+        // `pipe::{Sender,Receiver}::from_owned_fd` set O_NONBLOCK and register
+        // the fd with the reactor. The `OwnedFd` conversion moves ownership
+        // out of the std `Child`, so each fd is closed exactly once (the tokio
+        // end owns it; `Child` no longer does after `take`). A handle that was
+        // not piped stays `None`. `?` maps the io error via `ToolError::from`.
+        let stdin = child
+            .stdin
+            .take()
+            .map(|h| pipe::Sender::from_owned_fd(OwnedFd::from(h)))
+            .transpose()?;
+        let stdout = child
+            .stdout
+            .take()
+            .map(|h| pipe::Receiver::from_owned_fd(OwnedFd::from(h)))
+            .transpose()?;
+        let stderr = child
+            .stderr
+            .take()
+            .map(|h| pipe::Receiver::from_owned_fd(OwnedFd::from(h)))
+            .transpose()?;
+
+        Ok(ConfinedTokioChild {
+            sandbox_kind,
+            stdin,
+            stdout,
+            stderr,
+            child: Some(child),
+            proxy,
+            #[cfg(target_os = "linux")]
+            build_namespace,
+        })
     }
 }
 
