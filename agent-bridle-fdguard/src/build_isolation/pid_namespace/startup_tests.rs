@@ -3,6 +3,7 @@
 //! can be tested without wedging the runner.
 
 use super::*;
+use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
@@ -91,6 +92,34 @@ unsafe fn term_mask(how: i32) -> io::Result<()> {
     }
 }
 
+/// Writes are causally ordered by init readiness and the relay's wait loop.
+unsafe fn record_pid(journal: i32, pid: i32) {
+    let bytes = pid.to_ne_bytes();
+    // SAFETY: four bytes of stack storage, one writer at a time.
+    if unsafe { libc::write(journal, bytes.as_ptr().cast(), bytes.len()) } != bytes.len() as isize {
+        unsafe { libc::_exit(3) };
+    }
+}
+
+unsafe fn fixture_init(life: i32, ready: i32, journal: i32) {
+    // SAFETY: the first clone owns its descriptor table and never returns.
+    unsafe {
+        record_pid(journal, libc::getpid());
+        let inherited = sigchld();
+        if inherited.sa_sigaction != libc::SIG_DFL || inherited.sa_flags & libc::SA_NOCLDWAIT != 0 {
+            libc::_exit(2);
+        }
+        if close_all_except(&mut [life, ready]).is_err()
+            || libc::write(ready, b"R".as_ptr().cast(), 1) != 1 {
+            libc::_exit(3);
+        }
+        libc::close(ready);
+        let mut byte = 0u8;
+        libc::read(life, (&mut byte as *mut u8).cast(), 1);
+        libc::_exit(0);
+    }
+}
+
 /// Only this subprocess owns/adopts the relay's children. WNOHANG detects
 /// either an uncollected zombie or a live orphan at the spawn boundary.
 #[test]
@@ -99,7 +128,7 @@ fn fixture() {
     let case = std::env::var(CASE).unwrap();
     let (receiver, sender) = report_channel().unwrap();
     let (entered, witness) = UnixStream::pair().unwrap();
-    let (created, count) = UnixStream::pair().unwrap();
+    let (mut journal, writer) = UnixStream::pair().unwrap();
     // SAFETY: this dedicated subprocess owns its subreaper setting. All of
     // the closure's mutations and forks below take place in the pre-exec child.
     unsafe {
@@ -131,37 +160,26 @@ fn fixture() {
             }
             spawn_members(
                 sender.as_raw_fd(),
-                |life, ready| {
-                    // Init witnesses the actual disposition at the first clone.
-                    let inherited = sigchld();
-                    if inherited.sa_sigaction != libc::SIG_DFL
-                        || inherited.sa_flags & libc::SA_NOCLDWAIT != 0
-                    {
-                        libc::_exit(2);
-                    }
-                    if close_all_except(&mut [life, ready]).is_err()
-                        || libc::write(ready, b"R".as_ptr().cast(), 1) != 1
-                    {
-                        libc::_exit(3);
-                    }
-                    libc::close(ready);
-                    let mut byte = 0u8;
-                    libc::read(life, (&mut byte as *mut u8).cast(), 1);
-                    libc::_exit(0);
-                },
+                |life, ready| fixture_init(life, ready, writer.as_raw_fd()),
                 |keep| {
-                    // Both children exist when the relay reaches its setup.
-                    check(libc::write(count.as_raw_fd(), b"2".as_ptr().cast(), 1) as i32)?;
                     if mode == "harden" {
                         return Err(io::Error::from_raw_os_error(libc::EACCES));
                     }
                     check(disposition(libc::SIGCHLD, libc::SIG_DFL))?;
-                    close_all_except(keep)?;
+                    // Keep the fixture's wait journal alongside the relay handles.
+                    let mut fds = [-1; 6];
+                    fds[..keep.len()].copy_from_slice(keep);
+                    fds[keep.len()] = writer.as_raw_fd();
+                    close_all_except(&mut fds[..=keep.len()])?;
                     if mode == "sweep" {
                         // The relay has already lost its copy of std's status fd.
                         return Err(io::Error::from_raw_os_error(libc::EIO));
                     }
                     Ok(())
+                },
+                |pid, fd| {
+                    record_pid(writer.as_raw_fd(), pid);
+                    wait_member(pid, fd)
                 },
             )?;
             check(libc::write(witness.as_raw_fd(), b"P".as_ptr().cast(), 1) as i32)?;
@@ -213,11 +231,6 @@ fn fixture() {
             "spawn on {case}"
         );
         assert_eq!(
-            libc::recv(created.as_raw_fd(), dest, 1, libc::MSG_DONTWAIT),
-            1,
-            "setup never reached both children"
-        );
-        assert_eq!(
             libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG),
             -1,
             "uncollected member on {case}"
@@ -226,5 +239,14 @@ fn fixture() {
             io::Error::last_os_error().raw_os_error(),
             Some(libc::ECHILD)
         );
+        let mut read_pid = || {
+            let mut bytes = [0; 4];
+            journal.read_exact(&mut bytes).unwrap();
+            i32::from_ne_bytes(bytes)
+        };
+        let init = read_pid();
+        let first_wait = read_pid();
+        assert_ne!(first_wait, init, "namespace init waited on before payload");
+        assert_eq!(read_pid(), init, "init must be the second wait");
     }
 }
