@@ -3,7 +3,7 @@
 //! can be tested without wedging the runner.
 
 use super::*;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
@@ -66,11 +66,103 @@ fn relay_mirrors_a_signal_blocked_at_spawn() {
 /// waiting again. Terminal statuses consume no signal authority.
 #[test]
 fn stopped_payload_dispatches_sigkill_to_its_handle() {
-    let mut sent = Vec::new();
-    for status in [(libc::SIGSTOP << 8) | 0x7f, 7 << 8] {
-        dispatch_status(status, 23, |fd, signal| sent.push((fd, signal)));
+    use std::cell::RefCell;
+    let sent = RefCell::new(Vec::new());
+    let kill = |fd, signal| {
+        sent.borrow_mut().push((fd, signal));
+        Ok(())
+    };
+    let stopped = (libc::SIGSTOP << 8) | 0x7f;
+    assert_eq!(dispatch_status(stopped, 23, kill), None);
+    assert_eq!(*sent.borrow(), [(23, libc::SIGKILL)]);
+    sent.borrow_mut().clear();
+    assert_eq!(dispatch_status(7 << 8, 23, kill), Some(Mirror::Exit(7)));
+    assert!(sent.borrow().is_empty());
+
+    // Exercise the production wait loop with distinct pid and handle values.
+    // A denied dispatch must start namespace teardown before the next wait.
+    let teardown = std::cell::Cell::new(false);
+    let mut statuses = [stopped, 7 << 8].into_iter();
+    let outcome = wait_member_with(
+        71,
+        23,
+        |pid| {
+            assert_eq!(pid, 71);
+            let status = statuses.next().unwrap();
+            if status != stopped {
+                assert!(teardown.get(), "wait resumed before namespace teardown");
+            }
+            Ok(status)
+        },
+        |fd, signal| {
+            assert_eq!((fd, signal), (23, libc::SIGKILL));
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        },
+        || teardown.set(true),
+    );
+    assert_eq!(outcome, Mirror::Exit(7));
+    assert!(statuses.next().is_none());
+}
+
+#[test]
+fn launcher_must_own_a_waitable_relay() {
+    run_case("launcher");
+}
+
+/// A queued pair of pidfds cannot authorize a release to a vanished peer.
+#[test]
+fn lost_gate_peer_refuses_the_queued_report() {
+    run_case("lost");
+}
+
+/// A stopped payload cannot cooperate in a startup failure.
+#[test]
+fn failed_startup_cancels_a_stopped_payload_by_handle() {
+    run_case("stopped");
+}
+
+/// The caller must receive the hardening diagnostic after both waits even
+/// with a full blocking pipe or with SIGPIPE at its default disposition.
+#[test]
+fn hardening_failure_survives_backpressured_stderr() {
+    run_case("full-nonblocking");
+    run_case("full");
+}
+
+#[test]
+fn hardening_failure_survives_disconnected_stderr() {
+    run_case("disconnected");
+}
+
+fn delegated_stderr(mode: &str) -> (std::process::Stdio, Option<std::fs::File>) {
+    let mut pipe = [-1; 2];
+    // SAFETY: both slots receive fresh owned descriptors.
+    unsafe {
+        check(libc::pipe2(
+            pipe.as_mut_ptr(),
+            libc::O_CLOEXEC | libc::O_NONBLOCK,
+        ))
+        .unwrap();
+        let reader = std::fs::File::from_raw_fd(pipe[0]);
+        let mut writer = std::fs::File::from_raw_fd(pipe[1]);
+        if mode == "disconnected" {
+            return (writer.into(), None);
+        }
+        // Fill down to the last byte, then optionally restore blocking writes.
+        for bytes in [&[0; 4096][..], &[0][..]] {
+            loop {
+                match writer.write(bytes) {
+                    Ok(_) => (),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+        if mode == "full" {
+            check(libc::fcntl(pipe[1], libc::F_SETFL, 0)).unwrap();
+        }
+        (writer.into(), Some(reader))
     }
-    assert_eq!(sent, [(23, libc::SIGKILL)]);
 }
 
 unsafe fn sigchld() -> libc::sigaction {
@@ -127,6 +219,35 @@ unsafe fn fixture_init(life: i32, ready: i32, journal: i32) {
 #[ignore = "subprocess fixture"]
 fn fixture() {
     let case = std::env::var(CASE).unwrap();
+    if case == "launcher" {
+        // The test harness parent retains its own disposition.
+        unsafe {
+            let original = sigchld();
+            for (handler, flags) in [(libc::SIG_IGN, 0), (libc::SIG_DFL, libc::SA_NOCLDWAIT)] {
+                let mut action = original;
+                action.sa_sigaction = handler;
+                action.sa_flags = flags;
+                check(libc::sigaction(
+                    libc::SIGCHLD,
+                    &action,
+                    std::ptr::null_mut(),
+                ))
+                .unwrap();
+                assert_eq!(
+                    report_channel().err().and_then(|e| e.raw_os_error()),
+                    Some(libc::ECHILD),
+                    "auto-reaping launcher accepted"
+                );
+            }
+            check(libc::sigaction(
+                libc::SIGCHLD,
+                &original,
+                std::ptr::null_mut(),
+            ))
+            .unwrap();
+        }
+        return;
+    }
     let (receiver, sender) = report_channel().unwrap();
     let (entered, witness) = UnixStream::pair().unwrap();
     let (mut journal, writer) = UnixStream::pair().unwrap();
@@ -138,10 +259,22 @@ fn fixture() {
             1 as libc::c_ulong,
         ))
         .unwrap();
-        if case == "send" {
-            check(libc::shutdown(receiver.as_raw_fd(), libc::SHUT_RD)).unwrap();
+        if matches!(case.as_str(), "send" | "stopped") {
+            check(libc::shutdown(receiver.handles.as_raw_fd(), libc::SHUT_RD)).unwrap();
         }
         let mut cmd = Command::new("true");
+        let pressure = matches!(case.as_str(), "full" | "full-nonblocking" | "disconnected");
+        let _stderr_reader = if pressure {
+            let (stderr, reader) = delegated_stderr(&case);
+            cmd.stderr(stderr);
+            reader
+        } else {
+            None
+        };
+        let invalid_fences = Fences {
+            filesystem: std::fs::File::open("/dev/null").unwrap().into(),
+            network: Vec::new(),
+        };
         let mode = case.clone();
         cmd.pre_exec(move || {
             let mode = mode.as_str();
@@ -159,16 +292,37 @@ fn fixture() {
             if mode == "mask" {
                 term_mask(libc::SIG_BLOCK)?;
             }
+            let killed = std::cell::Cell::new(false);
             spawn_members(
-                sender.as_raw_fd(),
+                sender.raw(),
                 |life, ready| fixture_init(life, ready, writer.as_raw_fd()),
                 |keep| {
+                    if pressure {
+                        // Run the production hardening path with a non-ruleset fd.
+                        return setup_relay(keep, || harden(&invalid_fences));
+                    }
+                    if matches!(mode, "stopped" | "lost") {
+                        let (sig, flags) = if mode == "stopped" {
+                            (libc::SIGSTOP, libc::WSTOPPED)
+                        } else {
+                            (libc::SIGKILL, libc::WEXITED | libc::WNOWAIT)
+                        };
+                        let payloadfd = keep[2];
+                        signal_pidfd(payloadfd, sig)?;
+                        let mut info = std::mem::zeroed();
+                        check(libc::waitid(
+                            libc::P_PIDFD,
+                            payloadfd as u32,
+                            &mut info,
+                            flags,
+                        ))?;
+                    }
                     if mode == "harden" {
                         return Err(io::Error::from_raw_os_error(libc::EACCES));
                     }
                     check(disposition(libc::SIGCHLD, libc::SIG_DFL))?;
                     // Keep the fixture's wait journal alongside the relay handles.
-                    let mut fds = [-1; 6];
+                    let mut fds = [-1; 7];
                     fds[..keep.len()].copy_from_slice(keep);
                     fds[keep.len()] = writer.as_raw_fd();
                     close_all_except(&mut fds[..=keep.len()])?;
@@ -178,9 +332,18 @@ fn fixture() {
                     }
                     Ok(())
                 },
-                |pid, fd| {
+                |fd, sig| {
+                    killed.set(true);
+                    signal_pidfd(fd, sig)
+                },
+                |pid, fd, teardown| {
+                    if mode == "stopped" && !killed.get() {
+                        // Rescue this fixture at the first wait on the old implementation.
+                        record_pid(writer.as_raw_fd(), -1);
+                        signal_pidfd(fd, libc::SIGKILL).unwrap();
+                    }
                     record_pid(writer.as_raw_fd(), pid);
-                    wait_member(pid, fd)
+                    wait_member(pid, fd, teardown)
                 },
             )?;
             check(libc::write(witness.as_raw_fd(), b"P".as_ptr().cast(), 1) as i32)?;
@@ -196,10 +359,13 @@ fn fixture() {
             }
             libc::_exit(7);
         });
+        let handles = receiver.handles.try_clone().unwrap();
         let result = cmd.spawn();
         drop(cmd);
         if matches!(case.as_str(), "ignore" | "no-cldwait" | "mask") {
-            let status = result.unwrap().wait().unwrap();
+            let mut child = result.unwrap();
+            receiver.released(&mut child).unwrap();
+            let status = child.wait().unwrap();
             if case == "mask" {
                 assert_eq!(status.signal(), Some(libc::SIGTERM));
             } else {
@@ -209,16 +375,19 @@ fn fixture() {
         }
         let error = match result {
             Err(error) => Some(error),
-            Ok(mut child) => {
-                child.wait().unwrap();
-                None
-            }
+            Ok(mut child) => match receiver.released(&mut child) {
+                Err(error) => Some(error),
+                Ok(_) => {
+                    child.wait().unwrap();
+                    None
+                }
+            },
         };
         let mut byte = 0u8;
         let dest = (&mut byte as *mut u8).cast();
         assert_eq!(
-            libc::recv(receiver.as_raw_fd(), dest, 1, libc::MSG_DONTWAIT),
-            0,
+            libc::recv(handles.as_raw_fd(), dest, 1, libc::MSG_DONTWAIT),
+            isize::from(case == "lost"),
             "unexpected startup report on {case}"
         );
         assert_eq!(
@@ -226,11 +395,19 @@ fn fixture() {
             0,
             "payload released on {case}"
         );
-        assert_eq!(
-            error.and_then(|e| e.raw_os_error()),
-            Some(libc::ECANCELED),
-            "spawn on {case}"
-        );
+        if pressure || matches!(case.as_str(), "harden" | "sweep") {
+            assert_eq!(
+                error.map(|e| e.to_string()).as_deref(),
+                Some("Build supervisor could not be confined; build stopped."),
+                "caller hardening diagnostic on {case}"
+            );
+        } else {
+            assert_eq!(
+                error.and_then(|e| e.raw_os_error()),
+                Some(libc::ECANCELED),
+                "spawn on {case}"
+            );
+        }
         assert_eq!(
             libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG),
             -1,
@@ -247,6 +424,7 @@ fn fixture() {
         };
         let init = read_pid();
         let first_wait = read_pid();
+        assert_ne!(first_wait, -1, "payload wait preceded cancellation");
         assert_ne!(first_wait, init, "namespace init waited on before payload");
         assert_eq!(read_pid(), init, "init must be the second wait");
     }

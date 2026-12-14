@@ -344,7 +344,11 @@ fn confined(
     scratch: u64,
     roots: &[&Path],
     edit: impl FnOnce(&mut BuildFences),
-) -> Option<(Command, Arc<AtomicBool>, Option<OwnedFd>)> {
+) -> Option<(
+    Command,
+    Arc<AtomicBool>,
+    Option<agent_bridle_fdguard::build_isolation::StartupReport>,
+)> {
     let rulesets = ruleset().zip(ruleset());
     if skip_unless(rulesets.is_some(), LANDLOCK, "the kernel lacks Landlock") {
         return None;
@@ -709,9 +713,11 @@ fn private_mode_runs_the_child_in_its_own_pid_namespace_and_proc() {
     let Some((mut command, fallback, report)) = confined(0, SCRATCH, &[], |_| ()) else {
         return;
     };
-    let Some(run) = private(&mut command, &fallback) else {
+    let Some(mut child) = spawn_private(&mut command, &fallback) else {
         return;
     };
+    let report = report.unwrap().released(&mut child).unwrap();
+    let run = finish(child).unwrap();
     let (eperm, eacces) = (libc::EPERM.to_string(), libc::EACCES.to_string());
     let flags = libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC;
     check(
@@ -731,7 +737,6 @@ fn private_mode_runs_the_child_in_its_own_pid_namespace_and_proc() {
             ("host", &libc::ESRCH.to_string()),
         ],
     );
-    let report = report.expect("a child that may run private has a report channel");
     let mut bytes = [0; 17];
     let record = agent_bridle_fdguard::receive_message(report.as_fd(), &mut bytes).unwrap();
     // SAFETY: no arguments, and it cannot fail.
@@ -785,7 +790,7 @@ fn private_mode_relay_and_init_are_not_dumpable() {
     let Some(mut child) = spawn_private(&mut command, &fallback) else {
         return;
     };
-    let report = report.expect("a child that may run private has a report channel");
+    let report = report.unwrap().released(&mut child).unwrap();
     let mut bytes = [0; 17];
     agent_bridle_fdguard::receive_message(report.as_fd(), &mut bytes).unwrap();
     let init = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());

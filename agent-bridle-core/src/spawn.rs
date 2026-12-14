@@ -1454,7 +1454,9 @@ impl ConfinedCommand {
                     // The hook holds this process's copy of the report sender.
                     drop(cmd);
                     let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
-                    let namespace = BuildNamespace::from_spawn(&mut child, isolation, prepared.report)?;
+                    let report = prepared.report.filter(|_| isolation == BuildIsolation::Private)
+                        .map(|report| report.released(&mut child)).transpose()?;
+                    let namespace = BuildNamespace::from_spawn(&mut child, isolation, report)?;
                     (child, Some(isolation), namespace)
                 }
                 None => (spawned?, None, None),

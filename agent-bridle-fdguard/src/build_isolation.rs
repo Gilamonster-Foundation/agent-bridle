@@ -22,7 +22,7 @@ use std::sync::{
 };
 
 mod pid_namespace;
-pub use pid_namespace::STARTUP_REPORT_TAG;
+pub use pid_namespace::{StartupReport, STARTUP_REPORT_TAG};
 
 /// Private pre-exec signal: namespace setup failed before any program ran.
 pub const RETRY_DENY_ALL: i32 = libc::ENONET;
@@ -221,7 +221,7 @@ pub fn confine<'a>(
     fences: BuildFences,
     (scratch_access, private_scratch): (u64, &[PathBuf]),
     roots: impl Iterator<Item = &'a Path>,
-) -> io::Result<(Arc<AtomicBool>, Option<OwnedFd>)> {
+) -> io::Result<(Arc<AtomicBool>, Option<StartupReport>)> {
     // Map to the same numeric identity so build tools do not suddenly run as
     // uid 0. Kernel credentials continue to name the original host identity.
     let uid = unsafe { libc::geteuid() };
@@ -331,7 +331,7 @@ pub fn confine<'a>(
                 let missing = || io::Error::from_raw_os_error(RETRY_DENY_ALL);
                 let sender = sender.as_ref().ok_or_else(missing)?;
                 let argv = argv.as_ref().ok_or_else(missing)?;
-                pid_namespace::private_pids(&fences.fallback, sender.as_raw_fd(), argv)?;
+                pid_namespace::private_pids(&fences.fallback, sender.raw(), argv)?;
                 pid_namespace::private_proc(ruleset, scratch_access)
                     .map_err(|_| io::Error::from_raw_os_error(RETRY_DENY_ALL))?;
             }

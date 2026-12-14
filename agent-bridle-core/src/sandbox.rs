@@ -45,7 +45,7 @@ pub struct BuildPreparation {
     /// The private PID namespace's startup report; `None` when the fallback
     /// was chosen before fork.
     #[cfg(target_os = "linux")]
-    pub(crate) report: Option<std::os::fd::OwnedFd>,
+    pub(crate) report: Option<agent_bridle_fdguard::build_isolation::StartupReport>,
 }
 
 /// A read root the caller already HOLDS as a directory descriptor, for a
