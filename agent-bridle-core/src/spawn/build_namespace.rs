@@ -70,14 +70,14 @@ impl BuildNamespace {
 
     /// Read the relay's one record, after the spawn returned. `relay` is the
     /// spawned child's pid. The record was sent before the spawn could return,
-    /// so nothing here waits: a missing record is refused, and so is a second
-    /// one. A sender still open in a concurrent fork of this process is not.
+    /// so the nonblocking reads reject a missing record or an extra packet
+    /// queued at inspection time. A concurrently forked sender may remain open.
     pub(super) fn receive(channel: OwnedFd, relay: u32) -> io::Result<Self> {
         rustix::io::ioctl_fionbio(&channel, true)?;
         let mut bytes = [0u8; 17];
         let record = agent_bridle_fdguard::receive_message(channel.as_fd(), &mut bytes)?;
         let another = match agent_bridle_fdguard::receive_message(channel.as_fd(), &mut [0; 1]) {
-            Ok(next) => next.len > 0 || !next.rights.is_empty(),
+            Ok(next) => next.len > 0 || !next.rights.is_empty() || next.credentials.is_some(),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
             Err(error) => return Err(error),
         };
@@ -142,7 +142,7 @@ impl BuildNamespace {
         }
     }
 
-    /// The payload's pidfd, for checks that must see whether it still lives.
+    /// The payload's pidfd, for identity checks and polling for exit.
     pub fn payload_handle(&self) -> BorrowedFd<'_> {
         self.payload.as_fd()
     }
@@ -216,8 +216,8 @@ fn validate_report(
             }
         } else if pid <= 0
             || pid as u32 != pids[index]
-            || nspids.as_ref().is_some_and(|ids| {
-                // Init is 1 and the payload 2 in their own namespace.
+            || nspids.as_ref().is_none_or(|ids| {
+                // An unreaped handle must identify init (1) or the payload (2).
                 ids.first() != Some(&pid) || ids.last() != Some(&(index as i32 + 1))
             })
         {
