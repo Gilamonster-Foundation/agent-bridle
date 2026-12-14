@@ -2,6 +2,14 @@
 # Exercise Git's pre-push stdin protocol without contacting a remote.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# A push hook inherits the caller's repository settings. Clear them before
+# git init so each bare fixture uses its own config and object database.
+repo_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r var; do
+    unset "$var"
+done <<< "$repo_vars"
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/just" <<'STUB'
