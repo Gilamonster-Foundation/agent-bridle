@@ -278,7 +278,7 @@ impl Gate {
     }
 }
 
-/// Step-up admission (human-presence capabilities) — see [`crate::step_up`].
+/// Step-up admission (human-presence capabilities) — see the `step_up` module.
 ///
 /// [`Gate::evaluate`] is the pure entry point; when a step-up is owed it returns
 /// [`Decision::NeedsDischarge`] without minting or charging. The caller obtains a
@@ -316,7 +316,7 @@ impl Gate {
         }
     }
 
-    /// Admit a call that owes a step-up by verifying a [`Discharge`].
+    /// Admit a call that owes a step-up by verifying a [`crate::step_up::Discharge`].
     ///
     /// Recomputes the bound [`Challenge`] from `request`, the gate's generation,
     /// and `nonce`, then asks `verifier` to check the proof. On success mints the

@@ -64,7 +64,7 @@
 //!   i.e. the harness prompts. `deny`/`ask`/`passkey` files load unsigned.
 //! - Verification is a pure seam ([`ApproveVerifier`]), mirroring the step-up
 //!   [`crate::step_up::DischargeVerifier`] pattern: no ceremony, no IO. The
-//!   production Ed25519 impl ([`Ed25519ApproveVerifier`]) is feature-gated
+//!   production Ed25519 impl (`Ed25519ApproveVerifier`) is feature-gated
 //!   behind `verifier-ed25519` (ADR 0007's dependency posture).
 //!
 //! **Known limit (documented, not solved):** deleting an entry does not revoke
@@ -264,7 +264,7 @@ pub(crate) fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-/// Encode bytes as lowercase hex — the inverse of [`hex_decode`], for write
+/// Encode bytes as lowercase hex — the inverse of the crate's `hex_decode`, for write
 /// paths that mint signed entries.
 pub fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()

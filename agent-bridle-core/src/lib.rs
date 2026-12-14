@@ -14,7 +14,7 @@
 //!
 //! Dependency budget is deliberately tiny — `anyhow`, `serde`, `serde_json`,
 //! `async-trait`, `agent-mesh-protocol`. No tokio. No brush. Heavy runtimes
-//! live in leaf tool crates only. The [`step_up`] module's content-addressing
+//! live in leaf tool crates only. The `step_up` module's content-addressing
 //! reuses `agent-mesh-protocol`'s BLAKE3 primitive (no new runtime dep); its
 //! production `Ed25519Verifier` is gated behind the off-by-default
 //! `verifier-ed25519` feature (pulls `ed25519-dalek`), so the default build

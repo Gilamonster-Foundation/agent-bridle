@@ -294,8 +294,9 @@ pub trait Sandbox: Send + Sync {
     /// corollary). A known mechanism bypass — `io_uring` egress under `net:none`,
     /// an ambient Mach network deputy, an executable process image outside the
     /// exec grant, a symlinked grant root, a DACL that necessarily confers read
-    /// on a write grant — MUST be reflected here as [`ResolvedScope::Unknown`] (or
-    /// a `Superset`/`Unbounded` scope) on the affected axis, so mesh admission
+    /// on a write grant — MUST be reflected here as
+    /// [`ResolvedScope::Unknown`](crate::ResolvedScope::Unknown) (or a
+    /// `Superset`/`Unbounded` scope) on the affected axis, so mesh admission
     /// (`resolved ⊑ delegated ∪ closure`) fails closed. This is the operand the
     /// spawn-path scope check consumes; it is never `ResolvedAuthority::from_delegated`
     /// (which merely lifts the caveats verbatim and re-asserts the fidelity the
@@ -311,7 +312,7 @@ pub trait Sandbox: Send + Sync {
     /// specific spawn's stdin/stdout/stderr are each an audited shape (a pipe,
     /// `/dev/null` or an ADR 0015 E7/E8 trusted-worker socket: `Audited`) or
     /// something this builder cannot vouch for (`Unaudited`, the default).
-    /// Only [`SeatbeltSandbox`] consults it today (the Mach
+    /// Only the Seatbelt backend consults it today (the Mach
     /// deputy audit's own precondition, agent-bridle#416 round 3: an L3 scope
     /// bound is the admission gate under a non-Kernel floor, so it must share
     /// the same stdio precondition `seatbelt_net_kernel_witness` already
@@ -337,7 +338,7 @@ pub trait Sandbox: Send + Sync {
     /// runtime substrate (the loader, library/system-data read base, the resolved
     /// image of a granted program, device sinks) but MUST be disjoint from
     /// harness-private authority (secrets, keys, control sockets, the authority/
-    /// provenance store) — see [`crate::admitted::closure_is_harness_disjoint`],
+    /// provenance store) — the crate's canonical harness-disjointness check,
     /// the one canonical guard `AdmittedFence::admit` applies. The default
     /// declares nothing (`empty_closure`); each backend overrides with the
     /// substrate it actually adds, so a *legitimate* grant admits as `Subset`
@@ -897,11 +898,11 @@ pub(crate) fn net_loopback_full_interface(caveats: &Caveats) -> bool {
 }
 
 /// The granted host set of a **general remote-host** `net` allow-list — the case
-/// SBPL cannot express and [`net_loopback_only`] therefore leaves advisory
+/// SBPL cannot express and the loopback-only predicate therefore leaves advisory
 /// (ADR 0015 D3). `Some(hosts)` iff `net` is `Only(set)`, non-empty, with **at
 /// least one non-loopback host**; `None` for `All`, the empty set (deny-all), and
 /// a loopback-only allow-list — those three keep their existing owners
-/// ([`net_fully_denied`] / [`net_loopback_only`]).
+/// (the fully-denied and loopback-only predicates).
 ///
 /// This is the trigger for the macOS **egress-proxy** mechanism (#124, ADR 0016):
 /// a caller confines a spawned child's egress to the loopback interface
@@ -932,7 +933,7 @@ pub fn net_egress_proxy_hosts(caveats: &Caveats) -> Option<Vec<String>> {
 
 /// The confinement caveats for a spawned child paired with a loopback **egress
 /// proxy** (#124, ADR 0016): identical to `caveats` except the `net` axis is
-/// replaced by the loopback set, so its [`seatbelt_profile`] emits the ADR 0015
+/// replaced by the loopback set, so its Seatbelt profile emits the ADR 0015
 /// kernel fence — `(deny network*)` + `(allow network* (remote ip
 /// "localhost:*"))` — while the `fs`/`exec` rules are preserved verbatim. The
 /// child can then reach *nothing* off-box directly; its only path off the
@@ -958,7 +959,8 @@ pub fn loopback_fenced_caveats(caveats: &Caveats) -> Caveats {
 /// through to the ordinary confinement paths. `Some((allow_hosts, fenced))`
 /// **iff** the grant is a general remote-host `net` allow-list
 /// ([`net_egress_proxy_hosts`]) *and* the available backend can kernel-fence the
-/// child's egress **to the loopback interface** ([`loopback_net_enforceable`]) —
+/// child's egress **to the loopback interface** (the loopback-enforceable
+/// predicate) —
 /// the precondition for the proxy to be real confinement instead of a
 /// walk-around-able advisory. A proxy a rogue child can dial around is not
 /// confinement, so backends that cannot address-fence stay inert (the ADR 0015
@@ -1044,9 +1046,10 @@ const fn loopback_net_enforceable(available: SandboxKind) -> bool {
 ///
 /// Capabilities differ per backend, so the engaging condition does too: Landlock
 /// governs the filesystem axes; Seatbelt governs those, kernel-denies all egress
-/// when `net` is empty ([`net_fully_denied`]) or confines it to the loopback
-/// interface for a loopback-only allow-list ([`net_loopback_only`], ADR 0015),
-/// **and** confines the `exec` axis via `process-exec*` ([`restricts_exec`]) — a
+/// when `net` is empty (fully denied) or confines it to the loopback
+/// interface for a loopback-only allow-list (ADR 0015),
+/// **and** confines the `exec` axis via `process-exec*` (the exec-restriction
+/// predicate) — a
 /// confinement Landlock cannot supply (ADR 0014). Landlock's exec axis stays held
 /// (agent-bridle#31/#57), so a Landlock host does not engage on `exec` alone.
 /// AppContainer (Windows, #51 / #123 / #133) engages when: `net` is fully denied
@@ -1932,7 +1935,7 @@ pub(crate) mod landlock_impl {
     /// kernel ≥ 6.7). Probed non-destructively — creates but never
     /// `restrict_self`s a throwaway ruleset. This is the *capability* threshold
     /// (TCP rules first appear at V4), distinct from the configurable request
-    /// floor in [`abi_from_u32`].
+    /// floor in the crate's ABI-from-u32 conversion.
     pub fn landlock_net_is_supported() -> bool {
         Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)

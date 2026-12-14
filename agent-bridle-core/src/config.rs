@@ -100,7 +100,8 @@ pub struct GatePolicy {
     /// are not configurable, so the floor can only raise confinement. A scalar
     /// value (the form this field had while nothing read it) is refused at
     /// load, never widened or guessed at. Defaults to
-    /// [`EnforcementFloor::DEFAULT`], the historic `DEFAULT_STRENGTH_FLOOR`.
+    /// [`EnforcementFloor::DEFAULT`](crate::EnforcementFloor::DEFAULT), the
+    /// historic `DEFAULT_STRENGTH_FLOOR`.
     pub default_strength_floor: crate::EnforcementFloor,
     /// Cap on the discharge freshness-window scan (`MAX_FRESHNESS_WINDOW`).
     pub max_freshness_window: u64,

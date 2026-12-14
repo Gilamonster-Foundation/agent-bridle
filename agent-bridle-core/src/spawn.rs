@@ -789,8 +789,8 @@ pub enum ConfinedStdio {
     /// required. It cannot be an ongoing XPC-style network deputy because the
     /// protocol riding it has no worker→host request at all, let alone one
     /// that performs I/O. A worker configured for endpoint delegation uses
-    /// [`Self::Other`] instead (ADR 0015 E9). Constructible only by
-    /// [`SandboxedWorker::spawn_supported`] via [`WorkerControlHandle::new`]
+    /// [`Self::Other`] instead (ADR 0015 E9). Constructible only by the private
+    /// spawn-supported path and handle constructor
     /// (private to this module, round-2 review item 3 — narrower than merely
     /// crate-private), so no other caller, in this crate or outside it, can
     /// claim this credit for an arbitrary fd.
@@ -904,7 +904,7 @@ impl ConfinedStdio {
 
 /// Any already-constructed [`Stdio`] converts in as [`ConfinedStdio::Other`] —
 /// deliberately conservative: a value built outside this type has no attached
-/// provenance, so a caller that wants [`ConfinedStdio::Piped`]/[`Null`] credit
+/// provenance, so a caller that wants [`ConfinedStdio::Piped`] or [`ConfinedStdio::Null`] credit
 /// must say so by name, not by what the `Stdio` happens to contain.
 impl From<Stdio> for ConfinedStdio {
     fn from(stdio: Stdio) -> Self {

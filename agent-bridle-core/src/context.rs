@@ -21,8 +21,8 @@ use crate::{Caveats, EnforcementFloor, SandboxKind, Scope, ToolError, ToolResult
 /// Proof that a tool invocation has passed the capability leash, carrying the
 /// least-authority caveats it is permitted to act under.
 ///
-/// Constructible only inside this crate (see [`ToolContext::mint`], called
-/// solely by [`crate::Gate::authorize`]). There is intentionally no public
+/// Constructible only inside this crate (via the crate-private minting entry
+/// point, called solely by [`crate::Gate::authorize`]). There is intentionally no public
 /// constructor and no `pub` field — that un-forgeability is the enforcement.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -91,11 +91,10 @@ impl ToolContext {
     /// `git` reachable on PATH (PATH ordering / shadowing decides which one
     /// actually runs). When that ambiguity is unacceptable, grant the full
     /// path to pin exactly. A grant that contains a path separator only ever
-    /// matches that exact path (its basename is still considered, but a grant
-    /// like `["/bin/echo"]` will not be matched by a bare `echo` because the
-    /// grant's own basename `echo` is compared against the program token, not
-    /// the reverse — see [`exec_scope_allows`]). Out-of-scope programs are
-    /// denied here, before the tool spawns anything.
+    /// matches that exact path: only the program's basename is compared with
+    /// the grants, never a grant's basename with the program, so a grant of
+    /// `["/bin/echo"]` is not matched by a bare `echo`. Out-of-scope programs
+    /// are denied here, before the tool spawns anything.
     pub fn check_exec(&self, program: &str) -> ToolResult<()> {
         if exec_scope_allows(&self.effective.exec, program) {
             Ok(())
