@@ -25,12 +25,12 @@ descriptor the same way. They neither authenticate peers nor decide what is
 sent, but a delivered endpoint is authority: its receiver can use whatever the
 endpoint's peer serves. The receiver owns accepted descriptors and closes
 rejected descriptors, including complete ancillary batches on macOS.
-Attaching an endpoint to a worker's take-once bootstrap, before its ACK, is
-staged: `SandboxedWorkerChild::send_payload_with_control_channel` is
-crate-private and unused outside tests. ADR 0015 E7 counts the worker's control
-channel as audited stdio because no descriptor crosses it, so the attach stays
-private until broker activation can update the stdio posture and ADR 0015
-together.
+To delegate an endpoint, call `SandboxedWorker::allow_control_endpoint` before
+spawn, then call `SandboxedWorkerChild::send_payload_with_control_channel`.
+The worker receives the endpoint before its bootstrap ACK. An ordinary spawn
+refuses attachment. An opted-in spawn admits stdin as unaudited because the
+peer can serve requests after bootstrap. On Seatbelt this removes audited
+stdio credit for the network witness (ADR 0015 E9).
 
 The non-bypassable invariant: a `Tool` can only act through a `ToolContext`,
 and a `ToolContext` can only be minted inside `Gate::authorize`. The tool
