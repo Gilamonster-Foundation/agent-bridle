@@ -36,7 +36,7 @@ pub(crate) struct RpcReply {
 /// by a message kind. The trusted launcher's endpoint selects the server.
 /// A zero Linux server credential PID in a nested namespace indicates that
 /// the server has no locally visible PID. It supplies no ancestry evidence.
-/// The staged host callback must apply its domain policy to the request.
+/// The host callback must apply its domain policy to the request.
 pub struct BrokerClient {
     endpoint: UnixStream,
 }
