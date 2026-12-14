@@ -30,8 +30,9 @@ spawn, then call `SandboxedWorkerChild::send_payload_with_control_channel`.
 The payload must instruct the worker to receive the endpoint before sending
 its bootstrap ACK. Success confirms that the worker acknowledged the payload
 frame. If the exchange fails, close or disable the endpoint's peer because
-the worker may already hold the endpoint. An ordinary spawn refuses attachment. An opted-in spawn admits stdin as unaudited because the
-peer can serve requests after bootstrap. On Seatbelt this removes audited
+the worker may already hold the endpoint. An ordinary spawn refuses attachment.
+An opted-in spawn admits stdin as unaudited because the peer can serve
+requests after bootstrap. On Seatbelt this removes audited
 stdio credit for the network witness (ADR 0015 E9).
 
 The non-bypassable invariant: a `Tool` can only act through a `ToolContext`,

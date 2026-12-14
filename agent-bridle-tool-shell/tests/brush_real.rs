@@ -111,6 +111,18 @@ fn run_platform() {
         "broker_prepares_registers_and_replies",
         broker_round_trip::exercise,
     );
+    #[cfg(target_os = "linux")]
+    run_async_case(
+        &runtime,
+        "fast_exiting_command_reports_its_exit_code",
+        broker_round_trip::fast_exiting_command_reports_its_exit_code,
+    );
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    run_async_case(
+        &runtime,
+        "read_only_resources_declared",
+        broker_round_trip::read_only_resources_declared,
+    );
     run_async_case(&runtime, "posix_command_discovery", || async {
         posix_discovery::exercise(&tool()).await;
     });

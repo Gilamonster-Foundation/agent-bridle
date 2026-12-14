@@ -148,6 +148,7 @@ fn session(peer: &BrokerPeer) -> Arc<Session> {
         expected_image: peer.parent_executable.clone(),
         registration: Mutex::new(()),
         registered: Mutex::new(None),
+        used: AtomicBool::new(false),
         ready: Condvar::new(),
     })
 }
@@ -292,4 +293,171 @@ fn helper_authorization_refreshes_transport_observations() {
             .is_err(),
         "authorization reused the observation from before registration"
     );
+}
+
+/// The Spawn arm marks the invocation used when it registers a process. That
+/// mark must not refuse the registered process's own helpers.
+#[test]
+fn registered_invocation_still_authorizes_helpers() {
+    let peer = peer();
+    let session = session(&peer);
+    *session.registered.lock().unwrap() = Some(registered_parent(&peer));
+    session.used.store(true, Ordering::Release);
+    let control = BrokerControl {
+        cancelled: Arc::new(AtomicBool::new(false)),
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    session
+        .authorize_helper(&peer, &control, control.deadline())
+        .expect("a registered process's helper is authorized");
+}
+
+/// An exited child acknowledged without registration never registers, so a
+/// waiting helper is refused at once, not at its deadline.
+#[test]
+fn acknowledged_exit_refuses_helpers_at_once() {
+    let peer = peer();
+    let session = session(&peer);
+    session.used.store(true, Ordering::Release);
+    let control = BrokerControl {
+        cancelled: Arc::new(AtomicBool::new(false)),
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    let error = session
+        .authorize_helper(&peer, &control, control.deadline())
+        .expect_err("no process registered");
+    assert!(error.to_string().contains("already used"), "{error}");
+}
+
+/// A prepared command that exits before its registration request is handled.
+struct Exits;
+impl CommandBroker for Exits {
+    fn prepare(
+        &self,
+        _: &BrokerCommand,
+        _: &ToolContext,
+        _: &BrokerControl,
+    ) -> ToolResult<Option<PreparedBrokerCommand>> {
+        Ok(Some(PreparedBrokerCommand {
+            expected_process_image: None,
+            args: None,
+            env: Vec::new(),
+            target_fd: 7,
+            session: Arc::new(Policy),
+        }))
+    }
+}
+
+/// An exited but unreaped child must still be acknowledged, not registered.
+#[test]
+fn exited_native_child_is_acknowledged_not_registered() {
+    use rustix::process::{pidfd_open, waitid, Pid, PidfdFlags, WaitId, WaitIdOptions};
+    let (_, context, _, _) = fixture();
+    let (runtime, endpoint) = start(Arc::new(Exits), context.clone());
+    let client = BrokerClient::new(endpoint);
+
+    // First: a live child still registers.
+    let reply = client
+        .request_inner(
+            &encode(&Request::Prepare(BrokerCommand {
+                program: "/bin/sleep".into(),
+                original_command: "live".into(),
+                argv0: "live".into(),
+                args: Vec::new(),
+                env: Vec::new(),
+                cwd: std::env::current_dir().unwrap(),
+            }))
+            .unwrap(),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    let Reply::Prepared(Some((id, _))) = decode(&reply.payload).unwrap() else {
+        panic!("prepared reply expected for live child");
+    };
+    let mut live = agent_bridle_core::ConfinedCommand::new("/bin/sleep")
+        .args(["5"])
+        .spawn(&context)
+        .unwrap()
+        .child;
+    let pid = Pid::from_child(&live);
+    let handle = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+    let registered = client.request_with_process(
+        &encode(&Request::Spawn {
+            invocation: id,
+            pid: live.id(),
+        })
+        .unwrap(),
+        Duration::from_secs(3),
+        Some(handle.as_fd()),
+    );
+    assert!(
+        registered.is_ok(),
+        "live child registration failed: {:?}",
+        registered.err()
+    );
+    let _ = live.kill();
+    live.wait().unwrap();
+
+    // Second: an exited but unreaped child is acknowledged, not terminated.
+    let reply = client
+        .request_inner(
+            &encode(&Request::Prepare(BrokerCommand {
+                program: "/bin/sh".into(),
+                original_command: "exited".into(),
+                argv0: "exited".into(),
+                args: Vec::new(),
+                env: Vec::new(),
+                cwd: std::env::current_dir().unwrap(),
+            }))
+            .unwrap(),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    let Reply::Prepared(Some((id, _))) = decode(&reply.payload).unwrap() else {
+        panic!("prepared reply expected for exited child");
+    };
+    let mut child = agent_bridle_core::ConfinedCommand::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn(&context)
+        .unwrap()
+        .child;
+    let pid = Pid::from_child(&child);
+    waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )
+    .unwrap();
+    let handle = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+    let acknowledged = client.request_with_process(
+        &encode(&Request::Spawn {
+            invocation: id,
+            pid: child.id(),
+        })
+        .unwrap(),
+        Duration::from_secs(3),
+        Some(handle.as_fd()),
+    );
+    assert!(
+        acknowledged.is_ok(),
+        "exited child should be acknowledged, not terminated: {:?}",
+        acknowledged.err()
+    );
+
+    // Third: a second Spawn for the same invocation is refused.
+    let second = client.request_with_process(
+        &encode(&Request::Spawn {
+            invocation: id,
+            pid: child.id(),
+        })
+        .unwrap(),
+        Duration::from_secs(3),
+        Some(handle.as_fd()),
+    );
+    assert!(
+        second.is_err(),
+        "second Spawn for same invocation should be refused"
+    );
+    let _ = child.kill();
+    child.wait().unwrap();
+    drop(runtime);
 }

@@ -85,6 +85,10 @@ struct Session {
     // Serialize registrations without holding the helper wait lock across on_spawn.
     registration: Mutex<()>,
     registered: Mutex<Option<RegisteredProcess>>,
+    // Single-use: set once any Spawn outcome (registered or exited-child
+    // ack) has been observed, so a second Spawn for the same invocation is
+    // refused even when the first child exited before registration.
+    used: AtomicBool,
     ready: Condvar,
 }
 
@@ -106,6 +110,13 @@ impl Session {
             }
             if let Some(process) = registered.as_ref() {
                 break process;
+            }
+            // Used but unregistered: an exited child was acknowledged and
+            // will never register, so refuse now instead of at the deadline.
+            if self.used.load(Ordering::Acquire) {
+                return Err(error(
+                    "broker invocation is already used and cannot authorize helpers",
+                ));
             }
             registered = self
                 .ready
@@ -369,6 +380,7 @@ impl State {
                     expected_image,
                     registration: Mutex::new(()),
                     registered: Mutex::new(None),
+                    used: AtomicBool::new(false),
                     ready: Condvar::new(),
                 });
                 self.offer_session(id, session.clone(), || {
@@ -390,8 +402,10 @@ impl State {
                     .cloned()
                     .ok_or_else(|| error("unknown broker invocation"))?;
                 let _registration = session.registration.lock().unwrap();
-                if session.registered.lock().unwrap().is_some() {
-                    return Err(error("broker native process already registered"));
+                if session.registered.lock().unwrap().is_some()
+                    || session.used.load(Ordering::Acquire)
+                {
+                    return Err(error("broker invocation already used"));
                 }
                 #[cfg(target_os = "linux")]
                 let kernel_pid = agent_bridle_core::process_handle_pid(
@@ -405,7 +419,29 @@ impl State {
                 // The declared inside PID is only compared with translation;
                 // every host lookup starts from the received kernel handle.
                 let (parent, birth) = broker_transport::process_parent_and_birth(kernel_pid)?;
-                let executable = broker_transport::executable_path(kernel_pid)?;
+                // A child that exits before registration stays a zombie: its
+                // stat, NSpid and pidfd Pid still work, but its image read
+                // fails. Judge exit from the received pidfd, never the PID.
+                let executable = match broker_transport::executable_path(kernel_pid) {
+                    Ok(executable) => executable,
+                    #[cfg(target_os = "linux")]
+                    Err(_)
+                        if process_handle
+                            .as_ref()
+                            .is_some_and(|handle| handle_pidfd_readable(&handle.as_fd())) =>
+                    {
+                        // Nothing remains to describe: acknowledge the exited
+                        // child without registering it, and keep the
+                        // invocation single-use.
+                        session.used.store(true, Ordering::Release);
+                        session.ready.notify_all();
+                        return Ok(RpcReply {
+                            payload: encode(&Reply::Spawned)?,
+                            endpoint: None,
+                        });
+                    }
+                    Err(err) => return Err(err),
+                };
                 let translated = broker_transport::process_innermost_pid(kernel_pid)?;
                 let pid = verify_spawn_identity(
                     self.worker_pid,
@@ -471,6 +507,19 @@ fn verify_spawn_identity(
         ));
     }
     Ok(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn handle_pidfd_readable(fd: &std::os::fd::BorrowedFd) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags};
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
+    // A zero timeout is enough; the kernel sets POLLIN on exit.
+    match poll(&mut fds, Some(&Duration::ZERO.try_into().unwrap())) {
+        Ok(_) => fds[0]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
+        Err(_) => false,
+    }
 }
 
 /// Dropped only after the owning worker has stopped and been reaped.
