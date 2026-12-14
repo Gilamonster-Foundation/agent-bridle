@@ -40,7 +40,14 @@ fn lower_literal_command(
         return Ok(None);
     }
     let options = ParserOptions::default();
-    let program = parse_shell_program(source, &options)?;
+    // A source past the inspector's `(` and `case` nesting bounds keeps the
+    // ordinary route too, rather than turning those bounds into a denial.
+    // Every other refusal still fails closed, the array-index bound included:
+    // it guards the arithmetic parse itself.
+    let program = match parse_shell_program(source, &options) {
+        Err(error) if error.is_too_deep_to_parse() => return Ok(None),
+        program => program?,
+    };
     let [complete] = program.complete_commands.as_slice() else {
         return Ok(None);
     };
