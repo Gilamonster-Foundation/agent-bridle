@@ -2783,16 +2783,23 @@ mod tokio_spawn {
     }
 
     pub(super) struct ReapChild {
-        child: Child,
+        pub(super) child: Child,
         #[cfg(target_os = "linux")]
-        _namespace: Option<super::BuildNamespace>,
-        proxy: Option<ProxyHandle>,
+        pub(super) _namespace: Option<super::BuildNamespace>,
+        pub(super) proxy: Option<ProxyHandle>,
     }
 
     // Both the worker and a rejected thread handoff drop this same owner.
     impl Drop for ReapChild {
         fn drop(&mut self) {
             drop(self.proxy.take());
+            #[cfg(target_os = "linux")]
+            if let Some(namespace) = &self._namespace {
+                // A refused or pending relay can block the collection below.
+                // EOF on the pre-armed endpoint ends init, and the kernel then
+                // ends every namespace member, releasing the relay.
+                namespace.request_shutdown();
+            }
             let _ = self.child.wait();
         }
     }

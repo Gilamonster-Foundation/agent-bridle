@@ -184,11 +184,21 @@ impl BuildNamespace {
                 Ok(_) if init[0].revents().intersects(PollFlags::IN | PollFlags::HUP) => {
                     return Ok(())
                 }
-                Ok(_) => {
+                // An expired bound reports no revents bits. Any other
+                // revents bit means the observation itself broke, not that
+                // init is live: report it as a permanent failure instead of
+                // folding it into a timeout a collector would retry forever
+                // (finding 3).
+                Ok(_) if init[0].revents().is_empty() => {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "private PID namespace teardown did not finish within its bound; \
                          members may be blocked in the kernel",
+                    ))
+                }
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "private PID namespace init pidfd reported an unexpected event",
                     ))
                 }
                 Err(rustix::io::Errno::INTR) => continue,
@@ -201,6 +211,15 @@ impl BuildNamespace {
     pub fn terminate(&self, bound: Duration) -> io::Result<()> {
         self.kill_init()?;
         self.wait_gone(bound)
+    }
+
+    /// End init through the pre-armed parent endpoint. EOF releases init's
+    /// teardown wait, and the kernel then ends every namespace member,
+    /// including a relay whose signal was refused. Request this before any
+    /// blocking collection on a refusal path.
+    #[cfg(all(unix, feature = "spawn-tokio"))]
+    pub(super) fn request_shutdown(&self) {
+        let _ = self._shutdown.shutdown(std::net::Shutdown::Write);
     }
 
     fn kill_init(&self) -> io::Result<()> {
@@ -681,6 +700,81 @@ mod tests {
             Some(rustix::process::Signal::KILL.as_raw()),
             "the accepted namespace's init was not killed"
         );
+    }
+
+    /// #574 round seven, finding 1: a refused handoff with a pending relay
+    /// must request shutdown through the pre-armed parent endpoint before the
+    /// blocking collection. The observer sees the endpoint's EOF while the
+    /// collector is still blocked; releasing the fixture's writer then lets
+    /// collection finish with the relay collected and the error preserved.
+    #[cfg(feature = "spawn-tokio")]
+    #[test]
+    fn refused_relay_signal_ends_the_namespace_before_collection() {
+        use rustix::process::{pidfd_open, waitid, Pid, PidfdFlags, WaitId, WaitIdOptions};
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let (_init_child, mut namespace) = sleeping();
+        // An observable endpoint: init's end reports EOF only after the
+        // refusal path requests shutdown, never by closing the whole socket.
+        let (parent_end, mut init_end) = UnixStream::pair().unwrap();
+        namespace._shutdown = parent_end;
+        init_end.set_nonblocking(true).unwrap();
+        let mut pending = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let writer = pending.stdin.take().unwrap();
+        namespace.relay = PrivateRelay::acquire(&pending).unwrap();
+        let relay_fd = pidfd_open(Pid::from_child(&pending), PidfdFlags::empty()).unwrap();
+        let cleanup = super::super::tokio_spawn::ReapChild {
+            child: pending.into(),
+            #[cfg(target_os = "linux")]
+            _namespace: Some(namespace),
+            proxy: None,
+        };
+        let (eof_sender, eof) = std::sync::mpsc::channel::<bool>();
+        std::thread::scope(|scope| {
+            let observer = scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut probe = [0u8; 1];
+                let observed = loop {
+                    match init_end.read(&mut probe) {
+                        Ok(0) => break true,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                break false;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) | Ok(_) => break false,
+                    }
+                };
+                let _ = eof_sender.send(observed);
+            });
+            let dropper = scope.spawn(move || drop(cleanup));
+            // The observer reports EOF (or its expired deadline) while the
+            // collector is still blocked; only then release its writer.
+            let observed = eof
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the endpoint observer never reported");
+            drop(writer);
+            observer.join().unwrap();
+            dropper.join().unwrap();
+            assert!(
+                observed,
+                "the refusal did not request shutdown before the blocking collection"
+            );
+            assert!(
+                matches!(
+                    waitid(
+                        WaitId::PidFd(relay_fd.as_fd()),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+                    ),
+                    Err(rustix::io::Errno::CHILD)
+                ),
+                "the pending relay was not collected"
+            );
+        });
     }
 
     fn killed(child: &mut Owned) -> bool {
