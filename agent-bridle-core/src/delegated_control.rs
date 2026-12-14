@@ -189,6 +189,72 @@ mod tests {
     use super::*;
     use std::io::Read;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_writer_requires_pid_and_uid_on_each_fragment() {
+        for credentials in [None, Some((17, 101)), Some((18, 100)), Some((17, 100))] {
+            assert_eq!(
+                verify_writer(Some((17, 100)), credentials).is_ok(),
+                credentials == Some((17, 100))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bound_reader_checks_native_byte_and_marker_fragments() {
+        use std::time::{Duration, Instant};
+        let pid = rustix::process::getpid().as_raw_nonzero().get();
+        let uid = rustix::process::getuid().as_raw();
+        for creds in [false, true] {
+            for writer in [(pid, uid), (0, uid), (pid, uid.wrapping_add(1))] {
+                for marker in [false, true] {
+                    let (mut sender, receiver) = UnixStream::pair().unwrap();
+                    rustix::net::sockopt::set_socket_passcred(&receiver, creds).unwrap();
+                    let mut channel = ControlSocket::until(&receiver, Instant::now() + Duration::from_secs(5));
+                    channel.writer = Some(writer);
+                    let accepted = if marker {
+                        let (endpoint, _) = UnixStream::pair().unwrap();
+                        send_control_endpoint(&sender, &endpoint).unwrap();
+                        channel.receive_endpoint().is_ok()
+                    } else {
+                        sender.write_all(b"x").unwrap();
+                        channel.read_exact(&mut [0]).is_ok()
+                    };
+                    assert_eq!(accepted, creds && writer == (pid, uid), "{creds} {writer:?} {marker}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_progress_keeps_the_original_deadline() {
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(5);
+        for (elapsed, seconds_left) in [(0, 5), (4, 1), (5, 0), (6, 0)] {
+            let result = remaining_until(deadline, start + std::time::Duration::from_secs(elapsed));
+            if seconds_left == 0 {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            } else {
+                assert_eq!(result.unwrap(), std::time::Duration::from_secs(seconds_left));
+            }
+        }
+    }
+
+    #[test]
+    fn queued_fragment_after_timeout_cannot_restart_exchange() {
+        use std::time::{Duration, Instant};
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        sender.write_all(b"a").unwrap();
+        let mut channel = ControlSocket::until(&receiver, Instant::now() + Duration::from_millis(100));
+        let mut fragment = [0];
+        channel.read_exact(&mut fragment).unwrap();
+        assert_eq!(fragment, *b"a");
+        assert_eq!(channel.read(&mut fragment).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        sender.write_all(b"b").unwrap();
+        assert_eq!(channel.read(&mut fragment).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
     #[test]
     fn byte_receive_refuses_and_closes_attached_rights() {
         let (sender, receiver) = UnixStream::pair().unwrap();

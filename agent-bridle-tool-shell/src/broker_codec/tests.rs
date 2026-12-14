@@ -12,7 +12,7 @@ fn wire(frame: &Frame) -> Vec<u8> {
 
 #[test]
 fn receiving_request_enforces_payload_bound() {
-    for (size, accepted) in [(MAX_PAYLOAD, true), (MAX_PAYLOAD + 1, false)] {
+    for (size, accepted) in [(524_288, true), (524_289, false)] {
         let bytes = wire(&request(vec![0; size]));
         assert_eq!(
             read_request(&mut bytes.as_slice(), &[7; 32]).is_ok(),
