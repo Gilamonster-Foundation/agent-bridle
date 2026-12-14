@@ -562,10 +562,10 @@ fn verify_live_worker_hello(
 /// Check the kernel's record of who wrote the hello, then, for the spawned
 /// worker only, the procfs facts `inspect` reads: its `/proc/<pid>/status`, and
 /// whether `/proc/<pid>/exe` is this executable. In a private build the worker
-/// is `payload_pid`, the payload its relay reported, not the spawned child:
-/// it must be the child's own child, exactly one PID namespace below the
-/// launcher in its procfs view. Workers in the same namespace as the launcher
-/// or two levels below it are refused.
+/// must be the relay's child and have the PID the relay reported. The depth
+/// check assumes `/proc` was mounted for the launcher's PID namespace. It
+/// requires exactly two `NSpid` entries in the worker's status, one for the
+/// namespace of that mount and one for the worker's own namespace.
 #[cfg(target_os = "linux")]
 fn verify_worker_hello(
     child_pid: u32,
@@ -3365,7 +3365,7 @@ mod tests {
         }
     }
 
-    /// In the launcher's procfs view the private worker is one namespace down.
+    /// Model a procfs mount for the launcher's PID namespace.
     #[cfg(target_os = "linux")]
     #[test]
     fn private_worker_hello_refuses_other_namespace_depths() {
