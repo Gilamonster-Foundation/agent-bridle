@@ -22,20 +22,9 @@ on:
     # Mondays 08:30 UTC, beside the weekly regression sweep.
     - cron: "30 8 * * 1"
   workflow_dispatch: {}
-  pull_request:
-    paths:
-      - ".github/workflows/userns-proofs.yml"
-      - "agent-bridle-core/src/spawn.rs"
-      - "agent-bridle-core/src/spawn/launch.rs"
-      - "agent-bridle-core/src/sandbox.rs"
-      - "agent-bridle-core/tests/private_build.rs"
-      - "agent-bridle-core/tests/worker_resource_visibility.rs"
-      - "agent-bridle-core/src/spawn/resource_test_dir.rs"
-      - "agent-bridle-fdguard/src/lib.rs"
-      - "agent-bridle-fdguard/src/beneath.rs"
-      - "agent-bridle-tool-shell/tests/brush_real.rs"
-      - "agent-bridle-fdguard/src/build_isolation.rs"
-      - "agent-bridle-fdguard/tests/build_isolation.rs"
+  # Every PR, with no paths filter: a filter missed files that change namespace
+  # behaviour, so those changes merged without these proofs.
+  pull_request: {}
 
 permissions:
   contents: read
@@ -127,3 +116,13 @@ jobs:
           BRIDLE_REQUIRE_LANDLOCK: "1"
           BRIDLE_REQUIRE_USERNS: "1"
         run: cargo test -p agent-bridle-core --all-features --test private_build -- --nocapture
+      # Completion waits for an empty private PID namespace, in core's reaper and
+      # in the Brush worker. With both flags these fail, not skip.
+      - name: Private-namespace teardown (user namespaces on)
+        if: always()
+        env:
+          BRIDLE_REQUIRE_LANDLOCK: "1"
+          BRIDLE_REQUIRE_USERNS: "1"
+        run: |
+          cargo test -p agent-bridle-core --all-features --lib -- --exact execution::tests::real_process::reaper_refuses_completion_while_private_namespace_is_live --nocapture
+          cargo test -p agent-bridle-tool-shell --all-features --lib -- --exact brush_shell::cancel_tests::worker_termination_requires_an_empty_private_namespace --nocapture
