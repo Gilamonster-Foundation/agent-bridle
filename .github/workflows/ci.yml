@@ -90,6 +90,15 @@ jobs:
           PATH="$tmp:$PATH" git -c core.hooksPath=.githooks hook run --to-stdin="$tmp/update" pre-push
           test -f "$GIT_DIR/regression-passed"
 
+      - name: Install just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      # HOOK PARITY: `just check` runs the same regression before the Rust checks.
+      - name: Test same-version package verification
+        run: bash scripts/test-publish-check.sh
+
       - name: Format check
         run: cargo fmt --all -- --check
 
@@ -131,31 +140,9 @@ jobs:
         # carried-coreutils, while no-default-features omits Brush.
         run: cargo test -p agent-bridle-tool-shell --no-default-features --features brush --test brush_real
 
-      # HOOK PARITY: mirrors `just publish-check` run by .githooks/pre-push.
-      # Guards the out-of-tree dependency boundary (ADR 0008): fails if
-      # agent-bridle-core stops being publishable (a git dep, a path-only
-      # required dep), which would strand external consumers like newt-agent.
-      # HOOK PARITY: mirrors the `publish-check` recipe in justfile, including
-      # its handling of an internal dependency that is not yet on crates.io at
-      # the workspace version — the normal state of every lockstep version bump,
-      # since release.yml publishes the workspace in topological order after the
-      # tag. Then both crates are packaged together and each compiles from its
-      # tarball. Inlined rather than shelling out to `just`, which this job does
-      # not install; when editing, change the justfile recipe to match.
+      # HOOK PARITY: .githooks/pre-push runs this recipe for ADR 0008.
       - name: Publishability gate (agent-bridle-core dry-run)
-        run: |
-          set -uo pipefail
-          err="$(mktemp)"
-          if cargo publish --dry-run --allow-dirty -p agent-bridle-core 2>"${err}"; then
-            cat "${err}" >&2
-            exit 0
-          fi
-          cat "${err}" >&2
-          if grep -qiE 'no matching package named|failed to select a version for the requirement' "${err}"; then
-            echo "::notice::an internal dependency is not on crates.io at the workspace version yet (a lockstep bump); packaging agent-bridle-fdguard and agent-bridle-core together instead"
-            exec cargo package --allow-dirty --locked -p agent-bridle-fdguard -p agent-bridle-core
-          fi
-          exit 1
+        run: just publish-check
 
   # Build the PyO3 wheel + run the Python (Pillar A) tests, so the leash
   # invariant is verified from the language it's published for (agent-bridle#71).

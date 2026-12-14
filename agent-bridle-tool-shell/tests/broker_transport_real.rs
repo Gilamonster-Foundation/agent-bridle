@@ -113,7 +113,7 @@ fn broker_handshakes() {
                     stream,
                     &control,
                     Some(std::process::id()),
-                    |_, payload, process| {
+                    |_, payload, process, _| {
                         assert!(process.is_none());
                         assert_eq!(payload, b"request");
                         Ok(RpcReply {

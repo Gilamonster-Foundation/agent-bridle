@@ -143,6 +143,8 @@ pub struct CaveatInterceptor {
     /// `None` for the [`Default`] interceptor, which denies everything and so
     /// has nothing to memoize. See [`AllowCache`] for the security invariant.
     allow_cache: Option<AllowCache>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    broker: Option<Arc<crate::broker_runtime::WorkerBroker>>,
 }
 
 impl CaveatInterceptor {
@@ -158,6 +160,8 @@ impl CaveatInterceptor {
             cx: Some(cx),
             sink: Some(sink),
             cancel: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            broker: None,
             allow_cache: Some(Arc::new(Mutex::new(HashSet::new()))),
         }
     }
@@ -187,6 +191,12 @@ impl CaveatInterceptor {
     #[must_use]
     pub(crate) fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_broker(mut self, broker: Arc<crate::broker_runtime::WorkerBroker>) -> Self {
+        self.broker = Some(broker);
         self
     }
 
@@ -382,6 +392,39 @@ fn cancelled_error(reason: String) -> brush_core::Error {
 }
 
 impl CmdExecFilter for CaveatInterceptor {
+    async fn pre_external_cmd<'a, SE: ShellExtensions>(
+        &self,
+        params: ExternalCmdParams<'a, SE>,
+    ) -> PreFilterResult<ExternalCmdParams<'a, SE>, brush_core::filter::ExternalCmdOutput> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut params = params;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(broker) = &self.broker {
+            if let Err(error) = broker.prepare(&mut params) {
+                return PreFilterResult::Return(Err(
+                    permission_error(error.to_string()).into_terminating()
+                ));
+            }
+        }
+        PreFilterResult::Continue(params)
+    }
+
+    async fn external_cmd_spawned(
+        &self,
+        command: &brush_core::filter::ExternalCommand,
+        pid: Option<u32>,
+    ) -> Result<(), brush_core::Error> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(broker) = &self.broker {
+            broker
+                .spawned(command, pid)
+                .map_err(|error| permission_error(error.to_string()).into_terminating())?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (command, pid);
+        Ok(())
+    }
+
     async fn pre_simple_cmd<'a, SE: ShellExtensions>(
         &self,
         params: SimpleCmdParams<'a, SE>,
@@ -439,9 +482,18 @@ impl CmdExecFilter for CaveatInterceptor {
                 "final executable must not inherit the worker's ambient environment",
             ));
         }
-        // Only a transform delegates descriptors, and this interceptor has none.
         #[cfg(unix)]
         if !params.command.delegated_fds().is_empty() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let broker = self.broker.as_ref().ok_or_else(|| {
+                    deny("final executable must not receive delegated descriptors")
+                })?;
+                broker
+                    .check_delegations(&params.command)
+                    .map_err(|error| deny(&error.to_string()))?;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             return Err(deny(
                 "final executable must not receive delegated descriptors",
             ));

@@ -1,9 +1,9 @@
 //! Host-owned command preparation and scoped helper callbacks.
 //!
 //! These contracts describe trusted host callbacks, not a host command executor.
+//! The original native command runs once inside the worker's existing fence.
 //! Implementations MUST enforce domain policy: authenticated helper messages are
-//! still untrusted input. Transport and shell activation are separate; no callback
-//! is invoked by the shell yet.
+//! still untrusted input.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -64,11 +64,10 @@ impl BrokerControl {
     }
 }
 
-/// Caller-filled identity of a helper making a scoped callback.
+/// Helper identity observed and verified by the Linux Brush runtime.
 ///
-/// The embedder MUST populate and verify these fields from kernel observations,
-/// not request-body claims, before admitting a callback. This struct performs no
-/// identity lookup or authentication.
+/// Other integrations must also derive these fields from kernel observations
+/// before admitting the callback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerPeer {
     /// Actual peer process ID, not a value asserted by the request body.
@@ -85,10 +84,10 @@ pub struct BrokerPeer {
     pub parent_birth: u64,
 }
 
-/// Caller-filled native process identity for spawn registration.
+/// Native process identity captured by the Linux Brush runtime at registration.
 ///
-/// The embedder MUST capture and verify these fields from kernel observations
-/// before admitting helper requests; this struct performs no identity lookup.
+/// Other integrations must also verify these fields against the native child
+/// before admitting helper requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerProcess {
     /// Actual native child process ID.
@@ -107,12 +106,14 @@ pub struct BrokerProcess {
 /// implementations MUST validate canonical payloads and actual repository state
 /// independently.
 pub trait BrokerSession: Send + Sync {
-    /// An implementation MUST bind the native child's actual PID before any
-    /// helper request is admitted. On error, the embedder MUST abort the launch
-    /// owner and prevent successful helper replies.
+    /// Receive the verified native process and invocation control at registration.
+    /// An error must abort the launch and prevent successful helper replies.
+    /// A command that exits before registration is acknowledged without this
+    /// call, and its helpers are refused.
     fn on_spawn(&self, process: &BrokerProcess, control: &BrokerControl) -> ToolResult<()>;
 
-    /// Handle opaque helper bytes. The embedder MUST authenticate the helper and
+    /// Receive the verified peer, opaque helper bytes and invocation control.
+    /// The embedder MUST authenticate the helper and
     /// enforce the 512 KiB request payload bound before calling this method.
     /// Replies have only the codec's 1 MiB encoded-frame bound, not a 512 KiB
     /// payload cap; the embedder MUST refuse replies exceeding that frame bound.
