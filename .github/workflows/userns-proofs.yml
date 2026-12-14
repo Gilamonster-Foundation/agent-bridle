@@ -22,8 +22,8 @@ on:
     # Mondays 08:30 UTC, beside the weekly regression sweep.
     - cron: "30 8 * * 1"
   workflow_dispatch: {}
-  # Every PR, with no paths filter: a filter missed files that change namespace
-  # behaviour, so those changes merged without these proofs.
+  # Every PR, with no paths filter: the old list omitted files that change
+  # namespace behaviour, so a PR touching only those files could skip the proofs.
   pull_request: {}
 
 permissions:
@@ -116,13 +116,23 @@ jobs:
           BRIDLE_REQUIRE_LANDLOCK: "1"
           BRIDLE_REQUIRE_USERNS: "1"
         run: cargo test -p agent-bridle-core --all-features --test private_build -- --nocapture
-      # Completion waits for an empty private PID namespace, in core's reaper and
-      # in the Brush worker. With both flags these fail, not skip.
-      - name: Private-namespace teardown (user namespaces on)
+      # Core's reaper completes only once the private PID namespace is empty.
+      # With both flags the test fails, not skips, without the kernel features.
+      - name: Core reaper waits for an empty private namespace (user namespaces on)
         if: always()
         env:
           BRIDLE_REQUIRE_LANDLOCK: "1"
           BRIDLE_REQUIRE_USERNS: "1"
-        run: |
-          cargo test -p agent-bridle-core --all-features --lib -- --exact execution::tests::real_process::reaper_refuses_completion_while_private_namespace_is_live --nocapture
-          cargo test -p agent-bridle-tool-shell --all-features --lib -- --exact brush_shell::cancel_tests::worker_termination_requires_an_empty_private_namespace --nocapture
+        run: >-
+          cargo test -p agent-bridle-core --all-features --lib -- --exact
+          execution::tests::real_process::reaper_refuses_completion_while_private_namespace_is_live --nocapture
+      # Explicit Brush worker termination returns only once the namespace is
+      # empty. A separate step, so a core failure cannot hide this result.
+      - name: Brush worker termination waits for an empty private namespace (user namespaces on)
+        if: always()
+        env:
+          BRIDLE_REQUIRE_LANDLOCK: "1"
+          BRIDLE_REQUIRE_USERNS: "1"
+        run: >-
+          cargo test -p agent-bridle-tool-shell --all-features --lib -- --exact
+          brush_shell::cancel_tests::worker_termination_requires_an_empty_private_namespace --nocapture
