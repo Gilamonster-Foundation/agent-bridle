@@ -142,7 +142,9 @@ fn client_preflights_literal_payload_limit_before_delegating() {
         matches!(receive_control_endpoint(&host), Err(ToolError::Exec(e)) if e.kind() == ErrorKind::WouldBlock)
     );
     host.set_nonblocking(false).unwrap();
-    // A boundary-sized payload proceeds to delegation.
+    // A boundary-sized payload proceeds to delegation. Shut the peer down
+    // first: a concurrent test's fork can hold a copy of `host` until it execs.
+    host.shutdown(std::net::Shutdown::Both).unwrap();
     drop(host);
     let error = broker.request(&vec![0; 524_288]).unwrap_err().to_string();
     assert!(error.contains("send RPC endpoint"), "{error}");
