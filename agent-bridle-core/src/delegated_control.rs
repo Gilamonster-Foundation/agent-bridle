@@ -4,7 +4,6 @@
 //! authenticate the enclosing private channel before accepting an endpoint and
 //! apply their own protocol policy to every request carried by it.
 
-use rustix::event::PollFlags;
 use std::io::{self, Write};
 
 mod channel;
@@ -227,14 +226,9 @@ impl ControlSocket<'_> {
         descriptor: BorrowedFd<'_>,
         check: impl Fn() -> io::Result<()>,
     ) -> ToolResult<()> {
-        let sent = self.io(PollFlags::OUT, |socket, bounded| {
+        let sent = self.send(|socket, flags| {
             check()?;
-            let flags = if bounded {
-                SendFlags::DONTWAIT
-            } else {
-                SendFlags::empty()
-            };
-            send_marker(socket, descriptor, flags | SendFlags::NOSIGNAL)
+            send_marker(socket, descriptor, flags)
         })?;
         if sent == 0 || sent > MARKER.len() {
             return Err(ToolError::denied(
@@ -288,6 +282,19 @@ impl ControlSocket<'_> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    /// Sending a descriptor must suppress SIGPIPE on the channel carrying the marker.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn descriptor_send_sets_nosigpipe() {
+        use rustix::net::sockopt::{set_socket_nosigpipe, socket_nosigpipe};
+
+        let (sender, _peer) = UnixStream::pair().unwrap();
+        set_socket_nosigpipe(&sender, false).unwrap();
+        let (reader, _writer) = std::io::pipe().unwrap();
+        send_descriptor(&sender, reader.as_fd()).unwrap();
+        assert!(socket_nosigpipe(&sender).unwrap());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
