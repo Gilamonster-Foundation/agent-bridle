@@ -454,6 +454,48 @@ mod tests {
         );
     }
 
+    /// #567: a rejected pipe must collect the relay. Init's exit signals
+    /// that namespace cleanup has run, even when the owner reaps off-thread.
+    #[cfg(feature = "spawn-tokio")]
+    #[tokio::test]
+    async fn invalid_tokio_pipe_collects_relay_and_init() {
+        use rustix::process::{
+            pidfd_open, pidfd_send_signal, waitid, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions,
+        };
+        let (mut init, namespace) = sleeping();
+        let mut relay = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _keep_alive = relay.stdin.take().unwrap();
+        let relay_fd = pidfd_open(Pid::from_child(&relay), PidfdFlags::empty()).unwrap();
+        // Fail the first pipe conversion while the real stdin stays open.
+        relay.stdin = Some(OwnedFd::from(std::fs::File::open("/dev/null").unwrap()).into());
+        let result = super::super::tokio_spawn::register_pipes(
+            relay,
+            crate::SandboxKind::None,
+            None,
+            Some(namespace),
+        );
+        let status = init.0.wait().unwrap();
+        let relay_id = || WaitId::PidFd(relay_fd.as_fd());
+        let after_cleanup = waitid(relay_id(), WaitIdOptions::EXITED | WaitIdOptions::NOHANG);
+        // Collect the fixture ourselves if the registration path abandoned it.
+        if matches!(after_cleanup, Ok(None)) {
+            pidfd_send_signal(&relay_fd, Signal::KILL).unwrap();
+            waitid(relay_id(), WaitIdOptions::EXITED).unwrap();
+        }
+        assert!(
+            matches!(result, Err(crate::ToolError::Exec(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+        assert!(
+            matches!(after_cleanup, Err(rustix::io::Errno::CHILD)),
+            "pipe conversion abandoned the relay"
+        );
+    }
+
     #[test]
     fn dropping_the_namespace_kills_its_init() {
         let (mut child, namespace) = sleeping();
