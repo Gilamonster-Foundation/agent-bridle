@@ -100,6 +100,7 @@ pub struct BrushShellTool {
     private_build_scratch: Vec<std::path::PathBuf>,
     held_read_roots: Vec<agent_bridle_core::HeldReadRoot>,
     limits: agent_bridle_core::LimitsPolicy,
+    command_broker: Option<Arc<dyn crate::CommandBroker>>,
     /// Wall-clock ceiling for one run (FIX 3). A run that exceeds it is stopped
     /// and reported `timed_out:true` with exit 124.
     timeout: Duration,
@@ -131,6 +132,7 @@ impl BrushShellTool {
             private_build_scratch: Vec::new(),
             held_read_roots: Vec::new(),
             limits: agent_bridle_core::LimitsPolicy::default(),
+            command_broker: None,
             timeout: default_timeout(),
             sandbox_policy: Arc::new(SandboxPolicy::default()),
             named_host_roots: false,
@@ -194,6 +196,17 @@ impl BrushShellTool {
     #[must_use]
     pub fn with_private_build_scratch(mut self, paths: Vec<std::path::PathBuf>) -> Self {
         self.private_build_scratch = paths;
+        self
+    }
+
+    /// Prepare selected native commands through a private, scoped host broker.
+    ///
+    /// The command still executes under the original worker fence and stdio.
+    /// The Linux transport verifies the writer of each request fragment.
+    /// Other platforms refuse brokered invocations before running shell code.
+    #[must_use]
+    pub fn with_command_broker(mut self, broker: Arc<dyn crate::CommandBroker>) -> Self {
+        self.command_broker = Some(broker);
         self
     }
 
@@ -297,7 +310,7 @@ impl Tool for BrushShellTool {
             .or_insert_with(|| path_value.clone());
 
         if let Some((root, argv)) = crate::named_host_root::select_named_host_root(
-            self.named_host_roots,
+            self.named_host_roots && self.command_broker.is_none(),
             &cmd,
             cx.caveats(),
         )
@@ -329,18 +342,36 @@ impl Tool for BrushShellTool {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
+        #[cfg(not(target_os = "linux"))]
+        if self.command_broker.is_some() {
+            return Err(ToolError::denied(
+                "authenticated native command broker is unavailable on this platform",
+            ));
+        }
+        let resources = match &self.command_broker {
+            Some(broker) => broker.read_only_resources(cx)?,
+            None => Vec::new(),
+        };
         let worker = SandboxedWorker::brush()
             .sandbox_policy(Arc::clone(&self.sandbox_policy))
             .temporary_env(&env)
             .private_build_scratch(self.private_build_scratch.clone())
+            .read_only_resources(resources)
             .held_read_roots(self.held_read_roots.clone());
-        let payload = WorkerPayload::new(
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let worker = if self.command_broker.is_some() {
+            worker.allow_control_endpoint()
+        } else {
+            worker
+        };
+        let mut payload = WorkerPayload::new(
             cmd,
             Some(cwd.to_string_lossy().into_owned()),
             path_value,
             env,
             max_output,
         );
+        payload.broker = self.command_broker.is_some();
         let confined = worker.spawn(cx, &nonce, &cwd)?;
         // The mechanism the funnel admitted for the worker, stdio posture
         // included (#492). Rebuilding it here would drop that posture and
@@ -354,6 +385,8 @@ impl Tool for BrushShellTool {
             crate::named_host_root_execution::CancelOnDrop(Arc::new(AtomicBool::new(false)));
         let cancelled = Arc::clone(&cancellation.0);
         let execution_lease = self.execution_lease.clone();
+        let command_broker = self.command_broker.clone();
+        let context = cx.clone();
         let supervised = tokio::task::spawn_blocking(move || {
             // Keep resources in the process owner's lifetime, not just the
             // cancellable async waiter's stack.
@@ -365,6 +398,7 @@ impl Tool for BrushShellTool {
                 max_output,
                 worker_output,
                 &cancelled,
+                command_broker.map(|broker| (broker, context)),
             )
         })
         .await
@@ -423,8 +457,37 @@ fn supervise_worker(
     timeout: Duration,
     max_output: usize,
     output: OutputEmitter,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
+    command_broker: Option<(Arc<dyn crate::CommandBroker>, ToolContext)>,
 ) -> ToolResult<Supervised> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut broker_runtime = None;
+    let deadline = std::time::Instant::now() + timeout;
+    // No broker endpoint exists before the worker hello is verified.
+    // The blocking owner holds the broker argument until after its locals
+    // drop. The worker guard reaps first, then the runtime joins callbacks.
+    let delegate = |worker_pid| {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        match &command_broker {
+            Some((broker, context)) => {
+                let (runtime, endpoint) = crate::broker_runtime::BrokerRuntime::start(
+                    broker.clone(),
+                    context.clone(),
+                    worker_pid,
+                    cancelled.clone(),
+                    deadline,
+                )?;
+                broker_runtime = Some(runtime);
+                Ok(Some(endpoint))
+            }
+            None => Ok(None),
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (worker_pid, &command_broker, deadline);
+            Ok(None)
+        }
+    };
     let mut worker = OwnedWorker {
         confined,
         reaped: false,
@@ -433,7 +496,9 @@ fn supervise_worker(
         return Err(ToolError::denied("brush invocation cancelled"));
     }
     let auth_started = std::time::Instant::now();
-    if let Err(error) = authenticate_worker(&mut worker.confined, payload, timeout, cancelled) {
+    if let Err(error) =
+        authenticate_worker(&mut worker.confined, payload, timeout, cancelled, delegate)
+    {
         worker.terminate()?;
         let stdout = worker
             .confined
@@ -576,6 +641,7 @@ fn authenticate_worker(
     payload: &WorkerPayload,
     timeout: Duration,
     cancelled: &AtomicBool,
+    delegate: impl FnOnce(u32) -> ToolResult<Option<crate::brush_worker::WorkerEndpoint>>,
 ) -> ToolResult<()> {
     #[cfg(unix)]
     {
@@ -583,13 +649,23 @@ fn authenticate_worker(
             .ok()
             .and_then(rustix::process::Pid::from_raw)
             .ok_or_else(|| ToolError::denied("invalid brush worker PID"))?;
-        watch_worker_authentication(pid, cancelled, || confined.send_payload(payload, timeout))
+        watch_worker_authentication(pid, cancelled, || {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let endpoint = delegate(confined.authenticate(timeout)?)?;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let _ = delegate;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(endpoint) = endpoint {
+                return confined.send_payload_with_control_channel(payload, endpoint, timeout);
+            }
+            confined.send_payload(payload, timeout)
+        })
     }
     // Private worker authentication is currently supported only on macOS and
     // Linux. Preserve the existing refusal on other platforms.
     #[cfg(not(unix))]
     {
-        let _ = cancelled;
+        let _ = (cancelled, delegate);
         confined.send_payload(payload, timeout)
     }
 }
@@ -1086,6 +1162,63 @@ mod cancel_tests {
         assert!(result.is_ok());
         assert!(!status.success(), "cancellation must terminate the child");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// An early hello failure discards the delegate before the supervisor reaps.
+    /// Sample the child's pidfd at the actual last broker drop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_worker_hello_retains_broker_until_reap() {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        use std::os::fd::{AsFd, OwnedFd};
+
+        struct ObserveReap(OwnedFd, std::sync::mpsc::Sender<bool>);
+        impl Drop for ObserveReap {
+            fn drop(&mut self) {
+                let reaped = agent_bridle_core::process_handle_pid(self.0.as_fd()).is_err();
+                self.1.send(reaped).unwrap();
+            }
+        }
+        impl crate::CommandBroker for ObserveReap {
+            fn prepare(
+                &self,
+                _: &crate::BrokerCommand,
+                _: &ToolContext,
+                _: &crate::BrokerControl,
+            ) -> ToolResult<Option<crate::PreparedBrokerCommand>> {
+                unreachable!("authentication failed before preparation")
+            }
+        }
+
+        let context = ctx(Caveats::top());
+        // The libtest binary has no private worker dispatch. Its hello fails
+        // even with a valid spawn, exercising the ordinary authentication exit.
+        let confined = SandboxedWorker::brush()
+            .allow_control_endpoint()
+            .spawn(&context, "early-hello", std::path::Path::new("/"))
+            .unwrap();
+        let handle = pidfd_open(Pid::from_child(&confined.child), PidfdFlags::empty()).unwrap();
+        assert_eq!(
+            agent_bridle_core::process_handle_pid(handle.as_fd()).unwrap(),
+            confined.child.id()
+        );
+        let (observe, observed) = std::sync::mpsc::channel();
+        let result = supervise_worker(
+            confined,
+            &WorkerPayload::new(":".into(), None, String::new(), BTreeMap::new(), 128),
+            Duration::from_secs(5),
+            128,
+            OutputEmitter::default(),
+            &Arc::new(AtomicBool::new(false)),
+            Some((Arc::new(ObserveReap(handle, observe)), context)),
+        );
+        assert!(
+            matches!(result, Err(ref err) if err.to_string().contains("authentication handshake failed"))
+        );
+        assert!(
+            observed.try_recv().unwrap(),
+            "last broker owner dropped before worker reap"
+        );
     }
 
     /// Mint a `ToolContext` the only legitimate way — through the gate.

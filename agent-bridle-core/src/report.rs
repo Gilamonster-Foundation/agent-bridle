@@ -56,7 +56,7 @@ impl ExecBoundary {
 /// round-2 review, item 1: the ADR claimed the spawn mechanism "supplies only
 /// pipe/null stdio", but the builder defaulted to inherited stdio and accepted
 /// an arbitrary [`std::process::Stdio`]). Amendments E7 and E8 add the trusted
-/// worker's sockets: its control channel and, on Linux, its output sockets
+/// worker's sockets: its payload-only control channel and, on Linux, its output sockets
 /// (see [`crate::ConfinedStdio`]).
 ///
 /// The conservative default is [`Self::Unaudited`]: a mechanism built without

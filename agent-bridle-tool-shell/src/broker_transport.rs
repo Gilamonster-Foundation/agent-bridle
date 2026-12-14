@@ -36,7 +36,7 @@ pub(crate) struct RpcReply {
 /// by a message kind. The trusted launcher's endpoint selects the server.
 /// A zero Linux server credential PID in a nested namespace indicates that
 /// the server has no locally visible PID. It supplies no ancestry evidence.
-/// The staged host callback must apply its domain policy to the request.
+/// The host callback must apply its domain policy to the request.
 pub struct BrokerClient {
     endpoint: UnixStream,
 }
@@ -219,7 +219,7 @@ pub(crate) fn serve_request(
     stream: UnixStream,
     control: &BrokerControl,
     expected_peer: Option<u32>,
-    callback: impl FnOnce(&RequestPeer, &[u8], Option<OwnedFd>) -> ToolResult<RpcReply>,
+    callback: impl FnOnce(&RequestPeer, &[u8], Option<OwnedFd>, Instant) -> ToolResult<RpcReply>,
 ) -> ToolResult<()> {
     let now = Instant::now();
     with_request_timeout(
@@ -254,7 +254,7 @@ fn serve_request_inner(
     stream: UnixStream,
     control: &BrokerControl,
     expected_peer: Option<u32>,
-    callback: impl FnOnce(&RequestPeer, &[u8], Option<OwnedFd>) -> ToolResult<RpcReply>,
+    callback: impl FnOnce(&RequestPeer, &[u8], Option<OwnedFd>, Instant) -> ToolResult<RpcReply>,
     deadline: Instant,
 ) -> ToolResult<()> {
     control.check()?;
@@ -310,7 +310,7 @@ fn serve_request_inner(
     }
     control.check()?;
     rpc.check_deadline()?;
-    let result = callback(&peer, &request.node.payload().payload, process);
+    let result = callback(&peer, &request.node.payload().payload, process, deadline);
     control.check()?;
     let (payload, error, endpoint) = match result {
         Ok(reply) => (reply.payload, None, reply.endpoint),
@@ -365,7 +365,7 @@ pub(crate) enum RequestPeer {
     Helper(BrokerPeer),
 }
 
-fn request_identity(pid: u32, bound_worker: bool) -> ToolResult<RequestPeer> {
+pub(super) fn request_identity(pid: u32, bound_worker: bool) -> ToolResult<RequestPeer> {
     let (parent, process_birth) = process_parent_and_birth(pid)?;
     let (_, parent_birth) = process_parent_and_birth(parent)?;
     let executable = executable_path(pid)?;
@@ -762,7 +762,7 @@ mod tests {
                 deadline: std::time::Instant::now() + Duration::from_secs(10),
             };
             let called = std::cell::Cell::new(false);
-            let served = serve_request(socket, &control, Some(pid), |peer, bytes, process| {
+            let served = serve_request(socket, &control, Some(pid), |peer, bytes, process, _| {
                 assert!(process.is_none());
                 called.set(true);
                 let RequestPeer::Worker {

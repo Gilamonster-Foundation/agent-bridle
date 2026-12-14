@@ -28,7 +28,7 @@
 //!
 //! With `brush` enabled, Linux and macOS export `BrokerClient` for helpers
 //! with an explicitly delegated Unix socket. The host callback contracts are
-//! available with `brush`. Shell dispatch integration is staged. The server
+//! available with `brush`. Linux Brush workers can use a host command broker. The server
 //! accepts process-attributed requests on Linux and refuses them on macOS.
 
 #![forbid(unsafe_code)]
@@ -45,23 +45,11 @@ pub fn with_posix_command_discovery(command: &str) -> String {
     format!("which() {{ command -v -- \"$@\"; }}; {command}")
 }
 
-#[cfg(feature = "brush")]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the server-side codec awaits command broker integration; other targets have no transport"
-    )
-)]
+#[cfg(all(feature = "brush", any(test, target_os = "linux", target_os = "macos")))]
 mod broker_codec;
 #[cfg(all(feature = "brush", any(target_os = "linux", target_os = "macos")))]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the server half has no caller until the command broker runs it"
-    )
-)]
+mod broker_runtime;
+#[cfg(all(feature = "brush", any(target_os = "linux", target_os = "macos")))]
 mod broker_transport;
 #[cfg(feature = "brush")]
 mod command_broker;
