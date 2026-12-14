@@ -201,6 +201,7 @@ impl LocalExecutionBackend {
             sandbox_kind,
             fence_id,
             admitted,
+            build_banner,
             proxy,
             #[cfg(target_os = "linux")]
             build_namespace,
@@ -244,7 +245,7 @@ impl LocalExecutionBackend {
         }
         if let Some(err) = stderr {
             drainers.push(spawn_drainer(
-                err,
+                std::io::Cursor::new(build_banner).chain(err),
                 OutputStream::Stderr,
                 sink.clone(),
                 limits.max_output_chunk_bytes(),

@@ -275,7 +275,7 @@ fn fields(line: &str) -> BTreeMap<String, String> {
 }
 
 /// Spawn as [`spawn`] does and run the child to completion: the isolation
-/// the funnel reports, the child's stderr, its `PROBE` fields and, for a
+/// the funnel reports, the launcher’s diagnostic, its `PROBE` fields and, for a
 /// private build, whether its PID namespace was already gone.
 #[track_caller]
 fn run(
@@ -302,7 +302,12 @@ fn run(
         .lines()
         .find_map(|line| line.strip_prefix("PROBE "))
         .unwrap_or_else(|| panic!("the child did not report:\n{stdout}\n{stderr}"));
-    (isolation, stderr, fields(line), gone)
+    (
+        isolation,
+        String::from_utf8(confined.build_banner).unwrap(),
+        fields(line),
+        gone,
+    )
 }
 
 #[track_caller]
