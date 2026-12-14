@@ -491,7 +491,7 @@ fn supervise_worker(
         if cancelled.load(Ordering::Acquire) {
             break None;
         }
-        if let Some(status) = worker.try_reap()? {
+        if let Some(status) = worker.try_reap(deadline)? {
             break Some(status);
         }
         let now = std::time::Instant::now();
@@ -561,7 +561,26 @@ impl OwnedWorker {
         Ok(())
     }
 
-    fn try_reap(&mut self) -> ToolResult<Option<std::process::ExitStatus>> {
+    fn try_reap(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> ToolResult<Option<std::process::ExitStatus>> {
+        self.try_reap_with(deadline, |worker, bound| {
+            #[cfg(target_os = "linux")]
+            if let Some(namespace) = &worker.build_namespace {
+                namespace.wait_gone(bound)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (worker, bound);
+            Ok(())
+        })
+    }
+
+    fn try_reap_with(
+        &mut self,
+        _deadline: std::time::Instant,
+        _wait_namespace: impl FnOnce(&SandboxedWorkerChild, Duration) -> ToolResult<()>,
+    ) -> ToolResult<Option<std::process::ExitStatus>> {
         let status = reap_worker_tree_if_exited(&mut self.confined.child)?;
         self.reaped = status.is_some();
         Ok(status)
@@ -1117,6 +1136,51 @@ mod cancel_tests {
             .expect("authorize")
     }
 
+    /// #567: normal completion cannot authorize reader joins when a writer
+    /// is still open. An expired invocation has zero wait budget at this point.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exited_worker_checks_namespace_before_joining_readers() {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+        let confined = SandboxedWorker::brush()
+            .spawn(
+                &ctx(Caveats::top()),
+                "teardown-test",
+                std::path::Path::new("/"),
+            )
+            .unwrap();
+        let mut worker = OwnedWorker {
+            confined,
+            reaped: false,
+        };
+        worker.confined.child.kill().unwrap();
+        waitid(
+            WaitId::Pid(Pid::from_child(&worker.confined.child)),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut wait_for_eof = |_: &SandboxedWorkerChild, bound| {
+            assert_eq!(bound, Duration::ZERO, "wait exceeded invocation deadline");
+            match reader.read(&mut [0]) {
+                Ok(0) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+                }
+                other => panic!("unexpected read: {other:?}"),
+            }
+        };
+        let result = worker.try_reap_with(Instant::now(), &mut wait_for_eof);
+        drop(writer);
+        let drained = worker.try_reap_with(Instant::now(), wait_for_eof);
+        assert!(
+            matches!(&result, Err(ToolError::Exec(e)) if e.kind() == std::io::ErrorKind::TimedOut),
+            "live namespace permitted reader joins: {result:?}"
+        );
+        assert!(drained.unwrap().is_some(), "lost the reaped relay status");
+    }
+
     /// With a live namespace independent of the worker's relay, termination
     /// must report timeout. On the ordinary path success certifies that the
     /// same kernel handles are already gone.
@@ -1139,6 +1203,7 @@ mod cancel_tests {
         let mut build = ConfinedCommand::new("/bin/cat")
             .new_process_group()
             .stdin(ConfinedStdio::Piped)
+            .stdout(ConfinedStdio::Piped)
             .sandbox_policy(policy)
             .spawn(&grant)
             .unwrap();
@@ -1168,6 +1233,23 @@ mod cancel_tests {
             reaped: false,
         };
         worker.confined.build_namespace = Some(namespace);
+        worker.confined.child.stdout = build.child.stdout.take();
+        worker.confined.child.kill().unwrap();
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+        waitid(
+            WaitId::Pid(Pid::from_child(&worker.confined.child)),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        let completion = worker.try_reap(Instant::now());
+        // Use a fresh, live relay for the explicit termination leg.
+        use std::os::unix::process::CommandExt;
+        worker.confined.child = std::process::Command::new("/bin/cat")
+            .process_group(0)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        worker.reaped = false;
         let refused = worker.terminate();
         let still_live = worker
             .confined
@@ -1186,6 +1268,10 @@ mod cancel_tests {
             .unwrap()
             .wait_gone(Duration::ZERO)
             .expect("successful teardown returned with namespace members alive");
+        assert!(
+            matches!(&completion, Err(ToolError::Exec(error)) if error.kind() == std::io::ErrorKind::TimedOut),
+            "normal completion with a live namespace returned {completion:?}"
+        );
         assert_eq!(still_live.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
         assert!(
             matches!(&refused, Err(ToolError::Exec(error)) if error.kind() == std::io::ErrorKind::TimedOut),
