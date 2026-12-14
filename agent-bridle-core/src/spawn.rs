@@ -3340,10 +3340,8 @@ mod tests {
             42
         );
         for (payload_pid, reported, credentials, status, image) in [
-            // Another parent; one level or three; no parent at all.
+            // Another parent or no parent at all.
             (42, 2, (42, 1000), "PPid:\t41\nNSpid:\t42\t2\n", true),
-            (42, 42, (42, 1000), "PPid:\t40\nNSpid:\t42\n", true),
-            (42, 2, (42, 1000), "PPid:\t40\nNSpid:\t42\t3\t2\n", true),
             (42, 2, (42, 1000), "NSpid:\t42\t2\n", true),
             // The relay itself as sender, or a payload other than the sender.
             (42, 2, (40, 1000), payload, true),
@@ -3364,12 +3362,31 @@ mod tests {
         }
     }
 
-    /// A process handle's pid comes from the kernel's fdinfo, and only while
-    /// its process is live and visible: a reaped one reads -1, an invisible
-    /// one 0, and a descriptor that is not a pidfd has no `Pid:` line.
+    /// In the launcher's procfs view the private worker is one namespace down.
     #[cfg(target_os = "linux")]
     #[test]
-    fn pidns_process_handle_requires_live_kernel_pid_metadata() {
+    fn private_worker_hello_refuses_other_namespace_depths() {
+        for (placement, ids, reported) in [
+            ("same namespace as the launcher", "42", 42),
+            ("two levels below the launcher", "42 3 2", 2),
+        ] {
+            let status = format!("PPid: 40\nNSpid: {ids}\n");
+            let result = verify_worker_hello(40, Some(42), reported, (42, 1000), 1000, |_| {
+                Ok((status, true))
+            });
+            assert!(
+                matches!(result, Err(ToolError::Denied { .. })),
+                "{placement}: {result:?}"
+            );
+        }
+    }
+
+    /// A visible, unreaped child keeps its fdinfo PID even after exit. Once
+    /// reaped it reads -1. An invisible process reads 0 and a regular file
+    /// has no `Pid:` line.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidns_process_handle_identifies_the_child_until_reaped() {
         let live = "pos:\t0\nflags:\t02000002\nPid:\t43\nNSpid:\t43\t3\n";
         assert_eq!(live_pid_from_info(live).unwrap(), 43);
         for info in [
@@ -3381,7 +3398,8 @@ mod tests {
         ] {
             assert!(live_pid_from_info(info).is_err(), "{info:?}");
         }
-        // The same on a real kernel: a live child, then reaped, then a file.
+        // Observe exit without reaping so both sides of the reap are tested.
+        use rustix::process::{waitid, WaitId, WaitIdOptions};
         let mut child = std::process::Command::new("sleep")
             .arg("600")
             .spawn()
@@ -3391,8 +3409,16 @@ mod tests {
         let handle = handle.unwrap();
         let live = process_handle_pid(std::os::fd::AsFd::as_fd(&handle));
         child.kill().unwrap();
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap()
+        .expect("child exited");
+        let exited = process_handle_pid(std::os::fd::AsFd::as_fd(&handle));
         child.wait().unwrap();
         assert_eq!(live.unwrap(), child.id());
+        assert_eq!(exited.unwrap(), child.id());
         assert!(process_handle_pid(std::os::fd::AsFd::as_fd(&handle)).is_err());
         let file = std::fs::File::open("/proc/self/status").unwrap();
         assert!(process_handle_pid(std::os::fd::AsFd::as_fd(&file)).is_err());
