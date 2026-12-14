@@ -413,6 +413,9 @@ fn launcher_image(
     is_launcher: impl Fn(&Path) -> bool,
     permitted: impl Fn(&Path) -> bool,
 ) -> Option<std::path::PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
     let real = program.canonicalize().ok()?;
     if !is_launcher(&real) {
         return None;
@@ -669,7 +672,34 @@ mod tests {
         std::fs::create_dir_all(real.join("clang")).unwrap();
         assert_eq!(launcher_image(&alias, &real, is_stub, yes), None);
         // A path with no file name has no same-named tool.
-        assert_eq!(launcher_image(Path::new("/"), &real, |_| true, yes), None);
+        assert_eq!(
+            launcher_image(Path::new("/"), &real, |p| p == Path::new("/"), yes),
+            None
+        );
+        // The real directory's tool is a symlink: the substitute is the canonical
+        // file it points at, not the link. The stub is a symlink to the same stub
+        // so `is_stub` recognises it.
+        std::fs::write(real.join("tool-1"), b"real tool").unwrap();
+        std::os::unix::fs::symlink(real.join("tool-1"), real.join("tool")).unwrap();
+        let tool_stub = stubs.join("tool");
+        std::os::unix::fs::symlink(&stub, &tool_stub).unwrap();
+        assert_eq!(
+            launcher_image(&tool_stub, &real, is_stub, yes),
+            Some(real.join("tool-1").canonicalize().unwrap())
+        );
+        // A relative directory is refused: it would resolve against the worker's
+        // working directory, which the agent can often write. This one climbs
+        // from the working directory to `real`, so without the refusal it would
+        // give the substitute.
+        let up: std::path::PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        let relative = up.join(real.canonicalize().unwrap().strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+        assert_eq!(launcher_image(&stub, &relative, is_stub, yes), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
