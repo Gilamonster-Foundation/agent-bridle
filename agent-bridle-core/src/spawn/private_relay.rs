@@ -28,10 +28,16 @@ impl RelayCollector {
 
     pub(super) fn collect(&mut self, nonblocking: bool) -> io::Result<Option<ExitStatus>> {
         if self.collected.is_none() {
-            if self.relay.observe(nonblocking)?.is_none() {
+            let Some(observed) = self.relay.observe(nonblocking)? else {
                 return Ok(None);
-            }
-            self.collected = self.relay.status(WaitIdOptions::empty())?;
+            };
+            // An embedder's wait may reap the relay between that verified
+            // observation and this consuming wait; the observed status then
+            // completes the collection.
+            self.collected = match self.relay.status(WaitIdOptions::empty()) {
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Some(observed),
+                other => other?,
+            };
         }
         Ok(self.collected)
     }
@@ -135,5 +141,28 @@ impl PrivateRelay {
     #[cfg(test)]
     pub(crate) fn for_child(child: &std::process::Child) -> Self {
         Self::acquire(child).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PrivateRelay;
+    use std::process::Command;
+
+    /// PR #574 review finding 5: an embedder's wait can reap the relay between
+    /// the verified observation and the collector's consuming wait. The
+    /// collector must settle with the observed status, not fail with ECHILD.
+    #[test]
+    fn an_embedder_reap_after_observation_collects_the_observed_status() {
+        let mut child = Command::new("true").spawn().expect("spawn true");
+        let relay = PrivateRelay::for_child(&child);
+        let observed = relay.wait().expect("the relay's exit is observed");
+        child.wait().expect("the embedder reaps the relay first");
+
+        let collected = relay
+            .into_collector()
+            .collect(false)
+            .expect("the collector settles with the observed status, not ECHILD");
+        assert_eq!(collected, Some(observed));
     }
 }
