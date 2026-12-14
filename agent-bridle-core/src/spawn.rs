@@ -221,9 +221,9 @@ impl SandboxedWorkerChild {
 
     /// Authenticate the worker, send one authority-bearing request, and then
     /// delegate one separate Unix stream endpoint on the same take-once channel,
-    /// before the worker's ACK. The payload must tell the worker to expect it.
-    /// The control channel is still closed after that ACK: the worker never
-    /// sends requests on it. The captured caveats and strength floor are unchanged.
+    /// before reading the worker's ACK. The payload must instruct the worker
+    /// to receive the endpoint before acknowledging the frame. The bootstrap
+    /// channel closes after the ACK.
     ///
     /// `Ok` means the worker acknowledged the frame, not that it took the
     /// endpoint. On `Err` the worker may still hold a working endpoint (for
