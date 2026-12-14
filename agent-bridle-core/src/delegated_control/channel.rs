@@ -9,11 +9,14 @@ use std::time::{Duration, Instant};
 
 /// Descriptor-aware reader and writer for one private control exchange.
 /// A deadline applies to every fragment, including a descriptor marker.
+/// On macOS the first send enables `SO_NOSIGPIPE` on the borrowed stream.
 pub struct ControlSocket<'a> {
     stream: &'a UnixStream,
     deadline: Option<Instant>,
     #[cfg(target_os = "linux")]
     writer: Option<(i32, u32, u32)>,
+    #[cfg(target_os = "macos")]
+    nosigpipe_set: bool,
 }
 
 pub(super) fn remaining_until(deadline: Instant, now: Instant) -> io::Result<Duration> {
@@ -37,11 +40,13 @@ impl<'a> ControlSocket<'a> {
             deadline: None,
             #[cfg(target_os = "linux")]
             writer: None,
+            #[cfg(target_os = "macos")]
+            nosigpipe_set: false,
         }
     }
 
-    /// Bound all I/O by one absolute monotonic deadline, without modifying
-    /// any socket or descriptor flag shared with other holders.
+    /// Bound all I/O by one absolute monotonic deadline, preserving the
+    /// stream's blocking mode and timeouts.
     pub fn until(stream: &'a UnixStream, deadline: Instant) -> Self {
         Self {
             deadline: Some(deadline),
@@ -82,6 +87,28 @@ impl<'a> ControlSocket<'a> {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    pub(super) fn send(
+        &mut self,
+        mut operation: impl FnMut(&UnixStream, SendFlags) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        // The stream is borrowed and may have been created outside this library.
+        #[cfg(target_os = "macos")]
+        if !self.nosigpipe_set {
+            rustix::net::sockopt::set_socket_nosigpipe(self.stream, true)?;
+            self.nosigpipe_set = true;
+        }
+        self.io(PollFlags::OUT, |stream, bounded| {
+            let flags = if bounded {
+                SendFlags::DONTWAIT
+            } else {
+                SendFlags::empty()
+            };
+            #[cfg(target_os = "linux")]
+            let flags = flags | SendFlags::NOSIGNAL;
+            operation(stream, flags)
+        })
     }
 
     pub(super) fn fragment(&self, bytes: &mut [u8]) -> io::Result<Fragment> {
@@ -140,15 +167,7 @@ impl Read for ControlSocket<'_> {
 
 impl Write for ControlSocket<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.io(PollFlags::OUT, |stream, bounded| {
-            if bounded {
-                rustix::net::send(stream, bytes, SendFlags::DONTWAIT | SendFlags::NOSIGNAL)
-                    .map_err(Into::into)
-            } else {
-                let mut writer = stream;
-                writer.write(bytes)
-            }
-        })
+        self.send(|stream, flags| rustix::net::send(stream, bytes, flags).map_err(Into::into))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -159,6 +178,21 @@ impl Write for ControlSocket<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bounded byte write must suppress SIGPIPE even on a caller-supplied socket.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bounded_byte_write_sets_nosigpipe() {
+        use rustix::net::sockopt::{set_socket_nosigpipe, socket_nosigpipe};
+
+        let (sender, _peer) = UnixStream::pair().unwrap();
+        set_socket_nosigpipe(&sender, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        ControlSocket::until(&sender, deadline)
+            .write_all(b"x")
+            .unwrap();
+        assert!(socket_nosigpipe(&sender).unwrap());
+    }
 
     #[test]
     fn queued_fragment_after_timeout_cannot_restart_exchange() {
