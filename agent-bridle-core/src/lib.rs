@@ -124,6 +124,7 @@ pub use spawn::{
 pub use spawn::{
     nspid_innermost, process_handle_pid, BuildNamespace, PrivateRelay, BUILD_TEARDOWN_BOUND,
 };
+pub use xcselect::is_xcselect_stub;
 // The async-host confined spawn (tokio pipe handles). Unix-only, feature-gated,
 // so it re-exports only when built — mirroring the OS-sandbox re-exports above.
 #[cfg(all(unix, feature = "spawn-tokio"))]

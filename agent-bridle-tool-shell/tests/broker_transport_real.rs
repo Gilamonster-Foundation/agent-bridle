@@ -43,7 +43,7 @@ fn main() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn server_died_before_hello() {
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use agent_bridle_core::receive_control_endpoint;
     use broker_transport::BrokerClient;
@@ -57,18 +57,22 @@ fn server_died_before_hello() {
     std::thread::scope(|scope| {
         let server = scope.spawn(move || {
             drop(receive_control_endpoint(&receiver).unwrap());
+            Instant::now()
         });
+        let start = Instant::now();
+        let budget = Duration::from_secs(1);
         let error = BrokerClient::new(sender)
-            .request_inner(b"abandoned", Duration::from_millis(50))
+            .request_inner(b"abandoned", budget)
             .err()
             .expect("missing hello must time out");
-        server.join().unwrap();
+        let dropped_at = server.join().unwrap();
+        assert!(
+            dropped_at < start + budget,
+            "inconclusive: receiver kept its copy past the deadline"
+        );
         let message = error.to_string();
         assert!(message.contains("read peer handshake"), "{message}");
-        assert!(
-            message.contains("kind=WouldBlock") || message.contains("kind=TimedOut"),
-            "{message}"
-        );
+        assert!(message.contains("kind=TimedOut"), "{message}");
         println!("server_died_before_hello: finite read timeout, no EOF ... ok");
     });
 }
