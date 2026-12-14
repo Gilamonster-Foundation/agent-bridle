@@ -12,11 +12,17 @@ A capability-confined family of shell engines for agent-bridle:
 - `HostShellTool` (`host-shell`): full host-shell semantics when the OS sandbox
   can carry the confinement guarantee.
 
-The `brush` feature exports broker callback contracts as a foundation for later
-integration. No broker client or shell activation is available yet. The private
-codec checks canonical MerkleNode CIDs, causal response links, 32-byte challenges,
-1 MiB frames, and a 512 KiB receiver request limit. Responses retain the existing
-frame limit. Host callbacks remain responsible for policy; identity is not authority.
+The `brush` feature exports the command broker callback contracts. On Linux and
+macOS it also exports `BrokerClient`. A helper can open a client from an
+explicitly delegated Unix socket and exchange up to 512 KiB of request bytes
+for a reply linked to its request's canonical MerkleNode CID. One 30-second
+deadline bounds the public call, including socket delegation and receipt.
+
+The server transport is staged for command broker integration. On Linux it
+checks the helper's kernel PID, UID and GID on every request fragment and optional
+pidfd marker before invoking a callback. On macOS it refuses process-attributed
+callbacks because the socket peer lookup cannot identify each fragment's writer.
+Shell dispatch does not yet start a broker. The host owns callback policy.
 
 The `brush` feature consumes the `brush-ocap-*` prereleases based on the
 upstream static-filter API. Its final command policy checks the transformed
@@ -126,7 +132,12 @@ AST proves it is state-free: integer literals and operators are accepted, while
 variables, array references, assignments, and nested shell expansions fail
 closed. This matters because bash-like arithmetic recursively interprets shell
 state and array indices. The same state-free check covers parameter array
-subscripts and substring offsets/lengths. Indirect parameter expansion and the
+subscripts, substring offsets/lengths, and the index of an assigned array
+element, in a prefix assignment or an argument of `declare`, `typeset`,
+`local`, `readonly` or `export`. That index must also hold no `~`: Brush
+expands a prefix assignment's index twice, and the first expansion turns `~0`
+into the working directory, so the second runs any `$(…)` in the path.
+Indirect parameter expansion and the
 prompt-expanding `@P` transformation also fail closed because they can
 reinterpret a runtime value as expansion syntax. It cannot show a
 substitution's value: that value exists only after the inner command runs.

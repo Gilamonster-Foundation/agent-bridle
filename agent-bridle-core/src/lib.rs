@@ -28,8 +28,13 @@ pub use agent_mesh_protocol::{Caveats, CountBound, Scope};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod delegated_control;
+#[cfg(target_os = "linux")]
+pub use delegated_control::receive_process_handle;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use delegated_control::{receive_control_endpoint, send_control_endpoint, send_descriptor};
+pub use delegated_control::{
+    receive_bytes_refusing_rights, receive_control_endpoint, send_control_endpoint,
+    send_descriptor, ControlSocket,
+};
 
 mod config;
 mod context;
@@ -116,7 +121,7 @@ pub use spawn::{
     TRUSTED_WORKER_PROTOCOL_VERSION,
 };
 #[cfg(target_os = "linux")]
-pub use spawn::{process_handle_pid, BuildNamespace, BUILD_TEARDOWN_BOUND};
+pub use spawn::{nspid_innermost, process_handle_pid, BuildNamespace, BUILD_TEARDOWN_BOUND};
 // The async-host confined spawn (tokio pipe handles). Unix-only, feature-gated,
 // so it re-exports only when built — mirroring the OS-sandbox re-exports above.
 #[cfg(all(unix, feature = "spawn-tokio"))]

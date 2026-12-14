@@ -1,12 +1,14 @@
 # agent-bridle CI.
 #
-# HOOK PARITY: This pipeline is mirrored by .githooks/pre-push and the `check` /
-# `publish-check` / `py-test` recipes in justfile. When editing this file, update
+# HOOK PARITY: .githooks/pre-push skips deletion-only pushes. For other pushes
+# it runs the justfile recipes mirrored here, including `check`, `publish-check`
+# and `py-test`. When editing this file, update
 # the push hook to match — including the REQUIRE_* environment guards
 # (BRIDLE_REQUIRE_LANDLOCK / _SEATBELT / _FD_FIXTURES / _APPCONTAINER /
 # _NATIVE_GIT / _ELEVATED), not just the commands. A
 # flag armed here and not in the hook means the local gate silently tests a
-# weaker property than CI (agent-bridle#352).
+# weaker property than CI (agent-bridle#352). The Linux and macOS real-socket
+# broker steps are CI-only, as recorded in .githooks/pre-push.
 #
 # The `check` job (ubuntu) is the primary matrix. The `check-macos` job
 # (macos-latest, free for public repos) is the ONLY place the macOS-only
@@ -61,6 +63,33 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Test pre-push ref handling
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export GIT_CONFIG_GLOBAL="$tmp/global"
+          git config --global init.defaultBranch invalid..initial
+          git init --quiet --bare --template= --initial-branch=caller --object-format=sha256 "$tmp/caller.git"
+          export GIT_DIR="$tmp/caller.git" GIT_WORK_TREE="$PWD"
+          git config --global core.abbrev 48
+          old=$(git hash-object -w --stdin <<< before)
+          new=$(git hash-object -w --stdin <<< after)
+          printf 'refs/heads/topic %s refs/heads/topic %s\n' "$new" "$old" > "$tmp/update"
+
+          # Only the check recipe runs the real regression inside the caller's hook.
+          cat > "$tmp/just" <<'STUB'
+          #!/usr/bin/env bash
+          set -eu
+          if [[ $1 == check ]]; then
+              [[ $(git config --get core.abbrev) == 48 ]]
+              bash scripts/test-pre-push-deletions.sh
+              touch "$GIT_DIR/regression-passed"
+          fi
+          STUB
+          chmod +x "$tmp/just"
+          PATH="$tmp:$PATH" git -c core.hooksPath=.githooks hook run --to-stdin="$tmp/update" pre-push
+          test -f "$GIT_DIR/regression-passed"
+
       - name: Install just
         uses: taiki-e/install-action@v2
         with:
@@ -96,6 +125,12 @@ jobs:
           BRIDLE_REQUIRE_LANDLOCK: "1"
           BRIDLE_REQUIRE_FD_FIXTURES: "1"
         run: cargo test --workspace --all-features
+
+      - name: Test broker hello timeout and reply endpoint over real sockets
+        run: >-
+          env -u RUSTC_WRAPPER CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3
+          cargo test -p agent-bridle-tool-shell --all-features --test broker_transport_real
+          -- --broker-transport-real --iterations=1000
 
       - name: Test (no default features)
         run: cargo test --workspace --no-default-features
@@ -199,6 +234,12 @@ jobs:
           BRIDLE_REQUIRE_FD_FIXTURES: "1"
           BRIDLE_E4_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: cargo test --workspace --exclude agent-bridle-py --all-features
+
+      - name: Test broker hello timeout over real sockets
+        run: >-
+          env -u RUSTC_WRAPPER CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3
+          cargo test -p agent-bridle-tool-shell --all-features --test broker_transport_real
+          -- --broker-transport-real
 
   check-windows:
     name: Windows — AppContainer L3 backend (clippy + unbridle honesty leg)

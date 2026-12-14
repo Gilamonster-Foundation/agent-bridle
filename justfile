@@ -11,7 +11,8 @@ default:
     @just --list
 
 # Full local gate — fmt + clippy (zero warnings) + tests, across the feature
-# matrix. The hook runs this recipe. Linux CI runs its checks as separate steps.
+# matrix, plus the pre-push and publish-check regressions. The hook runs this
+# recipe. Linux CI runs its checks as separate steps.
 #
 # Landlock kernel-enforcement proofs (agent-bridle#74): a local run may
 # legitimately SKIP them when the kernel lacks Landlock. CI sets
@@ -25,6 +26,7 @@ default:
 # `seatbelt_impl` module only compiles on macOS, so run `just check` on a Mac to
 # exercise it.
 check:
+    bash scripts/test-pre-push-deletions.sh
     bash scripts/test-publish-check.sh
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --all-features -- -D warnings

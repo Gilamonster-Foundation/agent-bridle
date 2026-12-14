@@ -22,7 +22,7 @@ use std::sync::{
 };
 
 mod pid_namespace;
-pub use pid_namespace::STARTUP_REPORT_TAG;
+pub use pid_namespace::{StartupReport, STARTUP_REPORT_TAG};
 
 /// Private pre-exec signal: namespace setup failed before any program ran.
 pub const RETRY_DENY_ALL: i32 = libc::ENONET;
@@ -115,7 +115,7 @@ fn needs_fallback<'a, 'b>(
             })
 }
 
-/// Private mode's banner, written last before exec. Each bind the child
+/// Private mode's banner, returned to the launcher. Each bind the child
 /// attached adds a line after it:
 /// `Build isolation: <source> bound read-only over <target>.`
 pub const PRIVATE: &str = "Build isolation: private loopback only; private tmpfs /tmp (2 GiB) and /dev/shm (256 MiB); private devpts (64 PTYs); private account files; private process IDs and /proc (this build's processes only); external networking unavailable.\n";
@@ -181,7 +181,7 @@ impl SameObjectBind {
 
 /// Install the prepared filesystem fence after new user, network and mount
 /// namespaces, with private tmpfs/devpts grants bound after mounting, in a
-/// private PID namespace with its own read-only `/proc`. Setup errors
+/// private PID namespace with its own read-only `/proc`. Namespace setup errors
 /// return RETRY_DENY_ALL before exec; the caller sets the returned flag and
 /// spawns a fresh child under the `fallback` fences. Fence installation
 /// errors refuse exec entirely. Host terminals and non-AF_UNIX sockets on stdio
@@ -192,8 +192,17 @@ impl SameObjectBind {
 ///
 /// In private mode the spawned process is a relay: it stays in the caller's
 /// PID namespace under both `fallback` fences, never execs, and exits as the
-/// payload (PID 2, the process that execs the program) did. Before the spawn
-/// returns, the relay sends one record on the returned receiver, which carries
+/// payload (PID 2, the process released to exec the program) did. After hardening
+/// and closing its ambient descriptors, the relay sends one record, then lets
+/// the payload proceed toward exec. The caller must consume the returned
+/// [`StartupReport`] with the spawned relay before accepting the pidfds.
+/// Release grants permission to continue through pre-exec. Only the new image
+/// can witness entry. Validate the member record inside [`StartupReport::accept_release`].
+/// The relay confirms release on an independent socket. On startup failure
+/// it kills and collects the payload, collects init, and reports the refusal.
+/// The caller presents [`StartupReport::private_banner`] after the complete
+/// private handoff, or [`FALLBACK`] after a successful fallback spawn.
+/// The startup record on the confirmed receiver carries
 /// the relay's kernel credentials: [`STARTUP_REPORT_TAG`], init's and the
 /// payload's pids as native-endian `u32`s, and a pidfd for each. The receiver
 /// is `None` when the fallback is chosen here, before fork.
@@ -206,8 +215,8 @@ impl SameObjectBind {
 ///   a variable set later is not judged;
 /// - `private.filesystem` serves one command only: each private child adds its
 ///   private mounts' rules to it, so a reused ruleset carries them along;
-/// - the receiver stays open until the spawn returns: a relay that cannot send
-///   its record stops the build.
+/// - keep the receiver open through release confirmation. A private launch
+///   requires a waitable SIGCHLD disposition from preparation through spawn.
 ///
 /// The fallback choice is a heuristic over the working directory, the roots and
 /// the directory variables [`is_path_env`] names. A /tmp input named anywhere
@@ -218,7 +227,7 @@ pub fn confine<'a>(
     fences: BuildFences,
     (scratch_access, private_scratch): (u64, &[PathBuf]),
     roots: impl Iterator<Item = &'a Path>,
-) -> io::Result<(Arc<AtomicBool>, Option<OwnedFd>)> {
+) -> io::Result<(Arc<AtomicBool>, Option<StartupReport>)> {
     // Map to the same numeric identity so build tools do not suddenly run as
     // uid 0. Kernel credentials continue to name the original host identity.
     let uid = unsafe { libc::geteuid() };
@@ -253,30 +262,24 @@ pub fn confine<'a>(
     let (report, sender) = if use_fallback.load(Ordering::Relaxed) {
         (None, None)
     } else {
-        let (receiver, sender) = pid_namespace::report_channel()?;
+        let (mut receiver, sender) = pid_namespace::report_channel()?;
+        for bind in &fences.private_binds {
+            for part in [
+                b"Build isolation: ".as_slice(),
+                bind.source.0.as_bytes(),
+                b" bound read-only over ",
+                bind.target.0.as_bytes(),
+                b".\n",
+            ] {
+                receiver.banner.extend_from_slice(part);
+            }
+        }
         (Some(receiver), Some(sender))
     };
     let child_fallback = Arc::clone(&use_fallback);
     let uid_map = format!("{uid} {uid} 1\n").into_bytes();
     let gid_map = format!("{gid} {gid} 1\n").into_bytes();
-    // A line per bind, written only once every bind is attached.
-    let private_banner =
-        fences
-            .private_binds
-            .iter()
-            .fold(PRIVATE.as_bytes().to_vec(), |mut banner, bind| {
-                for part in [
-                    b"Build isolation: ".as_slice(),
-                    bind.source.0.as_bytes(),
-                    b" bound read-only over ",
-                    bind.target.0.as_bytes(),
-                    b".\n",
-                ] {
-                    banner.extend_from_slice(part);
-                }
-                banner
-            });
-    // SAFETY: the hook uses only raw syscalls, stack storage and preallocated
+    // SAFETY: the hook uses fork-safe operations, stack storage and preallocated
     // rules/maps. Owned rule fds outlive the hook and remain CLOEXEC. No locks,
     // allocation, environment mutation or Rust stdio occur after fork.
     unsafe {
@@ -314,8 +317,8 @@ pub fn confine<'a>(
             }
             let private_mode = !child_fallback.load(Ordering::Relaxed);
             let ruleset = fences.private.filesystem.as_raw_fd();
-            if private_mode
-                && namespace(&uid_map, &gid_map)
+            if private_mode {
+                namespace(&uid_map, &gid_map)
                     .and_then(|()| private_filesystems(ruleset, scratch_access, &empty_dirs))
                     .and_then(|()| {
                         let files = identity
@@ -324,20 +327,13 @@ pub fn confine<'a>(
                         private_identity(ruleset, scratch_access, files)
                     })
                     .and_then(|()| fences.private_binds.iter().try_for_each(bind_same_object))
-                    .and_then(|()| {
-                        // `Ok` only in the payload. An error before the payload
-                        // exists leaves no namespace; a payload error ends it.
-                        let missing = || io::Error::from_raw_os_error(libc::EINVAL);
-                        let sender = sender.as_ref().ok_or_else(missing)?;
-                        let argv = argv.as_ref().ok_or_else(missing)?;
-                        pid_namespace::private_pids(&fences.fallback, sender.as_raw_fd(), argv)?;
-                        pid_namespace::private_proc(ruleset, scratch_access)
-                    })
-                    .is_err()
-            {
-                // A partial user namespace cannot be undone. Exit before exec;
-                // the parent retries with a fresh child under deny-all.
-                return Err(io::Error::from_raw_os_error(RETRY_DENY_ALL));
+                    .map_err(|_| io::Error::from_raw_os_error(RETRY_DENY_ALL))?;
+                let missing = || io::Error::from_raw_os_error(RETRY_DENY_ALL);
+                let sender = sender.as_ref().ok_or_else(missing)?;
+                let argv = argv.as_ref().ok_or_else(missing)?;
+                pid_namespace::private_pids(&fences.fallback, sender.raw(), argv)?;
+                pid_namespace::private_proc(ruleset, scratch_access)
+                    .map_err(|_| io::Error::from_raw_os_error(RETRY_DENY_ALL))?;
             }
             let fences = if private_mode {
                 &fences.private
@@ -346,14 +342,7 @@ pub fn confine<'a>(
             };
             seccompiler::apply_filter(&fences.network)
                 .map_err(|_| io::Error::from_raw_os_error(libc::EACCES))?;
-            restrict(fences.filesystem.as_raw_fd())?;
-            let message = if private_mode {
-                private_banner.as_slice()
-            } else {
-                FALLBACK.as_bytes()
-            };
-            libc::write(2, message.as_ptr().cast(), message.len());
-            Ok(())
+            restrict(fences.filesystem.as_raw_fd())
         });
     }
     Ok((use_fallback, report))

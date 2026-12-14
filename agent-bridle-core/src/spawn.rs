@@ -72,7 +72,7 @@ use crate::Scope;
 /// imitate; a caller that decides anything on the mode reads this instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildIsolation {
-    /// Every private mechanism was installed before the program ran.
+    /// The relay released the payload and the launcher validated its member handles.
     Private,
     /// Private setup was declined or failed before exec; the child ran under both
     /// deny-all floors and never entered a namespace.
@@ -117,6 +117,8 @@ pub struct ConfinedChild {
     /// The effective build isolation; `None` unless the child was spawned
     /// under `ChildNetworkPolicy::PrivateBuild` on Linux.
     pub build_isolation: Option<BuildIsolation>,
+    /// Build-mode diagnostic, including attached binds, for the caller to present.
+    pub build_banner: Vec<u8>,
     /// The private build's PID namespace, `Some` exactly when
     /// `build_isolation` is `Private`. `child` is then the relay, outside the
     /// namespace. Dropping this kills every process in the namespace, so keep
@@ -148,6 +150,8 @@ pub struct ManagedSpawn {
     /// engaged one. The receiver owns it and **must** finalize it with
     /// [`crate::ProxyHandle::shutdown_and_join`] before publishing a terminal.
     pub proxy: Option<crate::net_proxy::ProxyHandle>,
+    /// Build-mode diagnostic, including attached binds, for the caller to present.
+    pub build_banner: Vec<u8>,
     /// The private build's PID namespace, as on [`ConfinedChild`]. The
     /// receiver keeps it until the execution is quiescent.
     #[cfg(target_os = "linux")]
@@ -172,6 +176,8 @@ pub struct SandboxedWorkerChild {
     pub mechanism: ConfinementMechanism,
     /// The worker's effective build isolation, as on [`ConfinedChild`].
     pub build_isolation: Option<BuildIsolation>,
+    /// Build-mode diagnostic, including attached binds, for the caller to present.
+    pub build_banner: Vec<u8>,
     /// The worker's PID namespace, as on [`ConfinedChild`]. In a private build
     /// the worker is the namespace's payload, which authentication checks.
     #[cfg(target_os = "linux")]
@@ -496,10 +502,21 @@ fn pid_namespace_ids(status: &str) -> ToolResult<Vec<u32>> {
     Ok(ids)
 }
 
-/// A live process handle's pid in this process's namespace, from its
-/// `/proc/self/fdinfo`. A descriptor that is not a pidfd, a process this
-/// namespace cannot see and a reaped one are refused. A pid read here stays
-/// that process's only while the handle is live: check again after using it.
+/// Parse the innermost PID from kernel status read in the caller's namespace.
+/// This translates a kernel-attested process; it does not authenticate a report.
+#[cfg(target_os = "linux")]
+pub fn nspid_innermost(status: &str) -> ToolResult<u32> {
+    pid_namespace_ids(status)?
+        .last()
+        .copied()
+        .ok_or_else(|| ToolError::denied("empty PID namespace translation"))
+}
+
+/// Read the PID of a visible, unreaped process from its pidfd's
+/// `/proc/self/fdinfo` entry. After a numeric PID lookup, recheck that the
+/// handle still identifies the same unreaped process. An exited child keeps
+/// its PID until reaped. Callers requiring a running process must also check
+/// the pidfd for exit readiness.
 #[cfg(target_os = "linux")]
 pub fn process_handle_pid(handle: std::os::fd::BorrowedFd<'_>) -> ToolResult<u32> {
     use std::os::fd::AsRawFd;
@@ -519,7 +536,7 @@ fn live_pid_from_info(info: &str) -> ToolResult<u32> {
     Ok(pid)
 }
 
-/// The private build's worker: its payload, live, under the reported pid.
+/// The private build's payload must still have the PID in its startup report.
 #[cfg(target_os = "linux")]
 fn live_worker_payload(namespace: &BuildNamespace) -> ToolResult<u32> {
     let pid = process_handle_pid(namespace.payload_handle())?;
@@ -532,7 +549,7 @@ fn live_worker_payload(namespace: &BuildNamespace) -> ToolResult<u32> {
 }
 
 /// The relay can reap its payload during inspection. Its pidfd must still
-/// identify the reported process on both sides of the numeric procfs lookup.
+/// identify the same unreaped process on both sides of the numeric procfs lookup.
 #[cfg(target_os = "linux")]
 fn verify_live_worker_hello(
     child_pid: u32,
@@ -561,8 +578,10 @@ fn verify_live_worker_hello(
 /// Check the kernel's record of who wrote the hello, then, for the spawned
 /// worker only, the procfs facts `inspect` reads: its `/proc/<pid>/status`, and
 /// whether `/proc/<pid>/exe` is this executable. In a private build the worker
-/// is `payload_pid`, the payload its relay reported, not the spawned child:
-/// it must be the child's own child, exactly one PID namespace down.
+/// must be the relay's child and have the PID the relay reported. The depth
+/// check assumes `/proc` was mounted for the launcher's PID namespace. It
+/// requires exactly two `NSpid` entries in the worker's status, one for the
+/// namespace of that mount and one for the worker's own namespace.
 #[cfg(target_os = "linux")]
 fn verify_worker_hello(
     child_pid: u32,
@@ -1436,33 +1455,19 @@ impl ConfinedCommand {
             };
 
             after_apply();
-            let spawned = cmd.spawn();
             #[cfg(target_os = "linux")]
-            let (child, build_isolation, build_namespace) = match preparation {
+            let (child, build_isolation, build_namespace, build_banner) = match preparation {
                 Some(prepared) => {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    // The first child failed in namespace setup BEFORE exec.
-                    // Retry only that failure, once, with both deny-all floors.
-                    let retry = matches!(&spawned, Err(error) if error.raw_os_error()
-                        == Some(agent_bridle_fdguard::build_isolation::RETRY_DENY_ALL));
-                    let mut child = if retry {
-                        prepared.fallback.store(true, Relaxed);
-                        cmd.spawn()
-                    } else {
-                        spawned
-                    }?;
-                    // The hook holds this process's copy of the report sender.
-                    drop(cmd);
-                    let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
-                    let namespace = BuildNamespace::from_spawn(&mut child, isolation, prepared.report)?;
-                    (child, Some(isolation), namespace)
+                    let (child, namespace, banner) = BuildNamespace::spawn(cmd, prepared, BuildNamespace::receive)?;
+                    let isolation = BuildIsolation::from_fallback(namespace.is_none());
+                    (child, Some(isolation), namespace, banner)
                 }
-                None => (spawned?, None, None),
+                None => (cmd.spawn()?, None, None, Vec::new()),
             };
             #[cfg(not(target_os = "linux"))]
-            let (child, build_isolation) = {
+            let (child, build_isolation, build_banner) = {
                 let _ = preparation;
-                (spawned?, None)
+                (cmd.spawn()?, None, Vec::new())
             };
             Ok(ConfinedChild {
                 child,
@@ -1473,6 +1478,7 @@ impl ConfinedCommand {
                 admitted: apply_admitted.admitted_body().cloned(),
                 mechanism: apply_admitted.mechanism(),
                 build_isolation,
+                build_banner,
                 #[cfg(target_os = "linux")]
                 build_namespace,
             })
@@ -1540,6 +1546,7 @@ impl ConfinedCommand {
             sandbox_kind,
             fence_id,
             admitted,
+            build_banner,
             #[cfg(target_os = "linux")]
             build_namespace,
             ..
@@ -1550,6 +1557,7 @@ impl ConfinedCommand {
             sandbox_kind,
             fence_id,
             admitted,
+            build_banner,
             proxy,
             #[cfg(target_os = "linux")]
             build_namespace,
@@ -1819,6 +1827,7 @@ impl SandboxedWorker {
             sandbox_kind: confined.sandbox_kind,
             mechanism: confined.mechanism,
             build_isolation: confined.build_isolation,
+            build_banner: confined.build_banner,
             #[cfg(target_os = "linux")]
             build_namespace: confined.build_namespace,
             control: Ok(TrustedWorkerControl {
@@ -2660,6 +2669,8 @@ mod tokio_spawn {
         /// The OS-level sandbox actually applied to the child — the honest record
         /// (mirrors [`ConfinedChild::sandbox_kind`](super::ConfinedChild)).
         pub sandbox_kind: SandboxKind,
+        /// Build-mode diagnostic for presentation beside the stderr stream.
+        pub build_banner: Vec<u8>,
         stdin: Option<pipe::Sender>,
         stdout: Option<pipe::Receiver>,
         stderr: Option<pipe::Receiver>,
@@ -2821,6 +2832,7 @@ mod tokio_spawn {
 
             let ConfinedChild {
                 mut child,
+                build_banner,
                 sandbox_kind,
                 #[cfg(target_os = "linux")]
                 build_namespace,
@@ -2851,6 +2863,7 @@ mod tokio_spawn {
 
             Ok(ConfinedTokioChild {
                 sandbox_kind,
+                build_banner,
                 stdin,
                 stdout,
                 stderr,
@@ -3196,17 +3209,20 @@ mod tests {
     }
 
     /// Real socket grounding for the sealed output handle's one-way contract.
-    /// Nonblocking I/O makes a missing half-close fail instead of hanging.
+    /// The child's nonblocking read checks that the parent has already half-closed.
     #[cfg(target_os = "linux")]
     #[test]
     fn worker_output_pair_is_one_way() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
 
+        const EOF_HANG_GUARD: Duration = Duration::from_secs(30);
         let (parent, child) = WorkerOutputHandle::pair().expect("worker output pair");
         let mut parent = UnixStream::from(parent);
         let mut child = UnixStream::from(child.0);
-        parent.set_nonblocking(true).unwrap();
+        // A sibling test can fork with a copy of the writer. Wait for EOF
+        // when exec or exit closes that copy, even after our child is dropped.
+        parent.set_read_timeout(Some(EOF_HANG_GUARD)).unwrap();
         child.set_nonblocking(true).unwrap();
 
         assert!(parent.write(b"forbidden").is_err(), "parent cannot send");
@@ -3340,10 +3356,8 @@ mod tests {
             42
         );
         for (payload_pid, reported, credentials, status, image) in [
-            // Another parent; one level or three; no parent at all.
+            // Another parent or no parent at all.
             (42, 2, (42, 1000), "PPid:\t41\nNSpid:\t42\t2\n", true),
-            (42, 42, (42, 1000), "PPid:\t40\nNSpid:\t42\n", true),
-            (42, 2, (42, 1000), "PPid:\t40\nNSpid:\t42\t3\t2\n", true),
             (42, 2, (42, 1000), "NSpid:\t42\t2\n", true),
             // The relay itself as sender, or a payload other than the sender.
             (42, 2, (40, 1000), payload, true),
@@ -3364,12 +3378,49 @@ mod tests {
         }
     }
 
-    /// A process handle's pid comes from the kernel's fdinfo, and only while
-    /// its process is live and visible: a reaped one reads -1, an invisible
-    /// one 0, and a descriptor that is not a pidfd has no `Pid:` line.
     #[cfg(target_os = "linux")]
     #[test]
-    fn pidns_process_handle_requires_live_kernel_pid_metadata() {
+    fn pidns_translation_parses_only_complete_positive_coordinates() {
+        assert_eq!(nspid_innermost("NSpid: 42\n").unwrap(), 42);
+        assert_eq!(nspid_innermost("Name: worker\nNSpid:\t42\t2\n").unwrap(), 2);
+        for status in [
+            "",
+            "NSpid:",
+            "NSpid: 42 0",
+            "NSpid: 0 2",
+            "NSpid: -1",
+            "NSpid: wrong 2",
+            "NSpid: 42\nNSpid: 2",
+        ] {
+            assert!(nspid_innermost(status).is_err(), "{status:?}");
+        }
+    }
+
+    /// Model a procfs mount for the launcher's PID namespace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_worker_hello_refuses_other_namespace_depths() {
+        for (placement, ids, reported) in [
+            ("same namespace as the launcher", "42", 42),
+            ("two levels below the launcher", "42 3 2", 2),
+        ] {
+            let status = format!("PPid: 40\nNSpid: {ids}\n");
+            let result = verify_worker_hello(40, Some(42), reported, (42, 1000), 1000, |_| {
+                Ok((status, true))
+            });
+            assert!(
+                matches!(result, Err(ToolError::Denied { .. })),
+                "{placement}: {result:?}"
+            );
+        }
+    }
+
+    /// A visible, unreaped child keeps its fdinfo PID even after exit. Once
+    /// reaped it reads -1. An invisible process reads 0 and a regular file
+    /// has no `Pid:` line.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidns_process_handle_identifies_the_child_until_reaped() {
         let live = "pos:\t0\nflags:\t02000002\nPid:\t43\nNSpid:\t43\t3\n";
         assert_eq!(live_pid_from_info(live).unwrap(), 43);
         for info in [
@@ -3381,7 +3432,8 @@ mod tests {
         ] {
             assert!(live_pid_from_info(info).is_err(), "{info:?}");
         }
-        // The same on a real kernel: a live child, then reaped, then a file.
+        // Observe exit without reaping so both sides of the reap are tested.
+        use rustix::process::{waitid, WaitId, WaitIdOptions};
         let mut child = std::process::Command::new("sleep")
             .arg("600")
             .spawn()
@@ -3391,8 +3443,16 @@ mod tests {
         let handle = handle.unwrap();
         let live = process_handle_pid(std::os::fd::AsFd::as_fd(&handle));
         child.kill().unwrap();
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap()
+        .expect("child exited");
+        let exited = process_handle_pid(std::os::fd::AsFd::as_fd(&handle));
         child.wait().unwrap();
         assert_eq!(live.unwrap(), child.id());
+        assert_eq!(exited.unwrap(), child.id());
         assert!(process_handle_pid(std::os::fd::AsFd::as_fd(&handle)).is_err());
         let file = std::fs::File::open("/proc/self/status").unwrap();
         assert!(process_handle_pid(std::os::fd::AsFd::as_fd(&file)).is_err());
@@ -3622,6 +3682,7 @@ mod tests {
                     crate::ChildNetworkPolicy::LandlockOnly,
                 ),
                 build_isolation: None,
+                build_banner: Vec::new(),
                 #[cfg(target_os = "linux")]
                 build_namespace: None,
                 control: Ok(hello_control(host)),
@@ -3687,6 +3748,7 @@ mod tests {
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
             build_isolation: None,
+            build_banner: Vec::new(),
             #[cfg(target_os = "linux")]
             build_namespace: None,
             control: Ok(control),
@@ -3969,6 +4031,7 @@ mod tests {
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
             build_isolation: None,
+            build_banner: Vec::new(),
             #[cfg(target_os = "linux")]
             build_namespace: None,
             control: Ok(control),

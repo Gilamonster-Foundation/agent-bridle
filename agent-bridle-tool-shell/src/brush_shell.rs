@@ -528,15 +528,10 @@ fn supervise_worker(
             String::from_utf8_lossy(&stderr)
         );
     }
-    // The build network hook reports its actual mode before the worker starts
-    // its authenticated stream. Preserve that bounded diagnostic in the result
-    // so a fallback mock-server failure cannot look like an ordinary test bug.
-    for line in String::from_utf8_lossy(&stderr).lines() {
-        if line.starts_with("Build isolation: ") {
-            outcome.stderr.extend_from_slice(line.as_bytes());
-            outcome.stderr.push(b'\n');
-        }
-    }
+    // The launcher supplies this diagnostic after the complete spawn handoff.
+    outcome
+        .stderr
+        .extend_from_slice(&worker.confined.build_banner);
     Ok(Supervised::Complete(outcome))
 }
 

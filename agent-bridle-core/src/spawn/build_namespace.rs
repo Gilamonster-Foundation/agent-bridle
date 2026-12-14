@@ -41,43 +41,46 @@ impl Drop for BuildNamespace {
 }
 
 impl BuildNamespace {
-    /// Finish a private spawn only with a validated report. On error the
-    /// caller must regain control only after its relay has been reaped.
-    pub(super) fn from_spawn(
-        child: &mut std::process::Child,
-        isolation: super::BuildIsolation,
-        report: Option<OwnedFd>,
-    ) -> io::Result<Option<Self>> {
-        let namespace = match (isolation, report) {
-            (super::BuildIsolation::Private, Some(report)) => {
-                Self::receive(report, child.id()).map(Some)
-            }
-            (super::BuildIsolation::Private, None) => {
-                Err(io::Error::other("private build has no startup report"))
-            }
-            (super::BuildIsolation::DenyAllFallback, _) => Ok(None),
-        };
-        match namespace {
-            Ok(namespace) => Ok(namespace),
-            Err(error) => {
-                // The relay's death ends its namespace.
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(error)
+    /// Resolve the startup channel before spawning. A private attempt keeps
+    /// cancellation and its relay through the caller's member validation.
+    pub(super) fn spawn(
+        mut cmd: std::process::Command,
+        prepared: crate::sandbox::BuildPreparation,
+        validate: impl FnOnce(OwnedFd, u32) -> io::Result<Self>,
+    ) -> io::Result<(std::process::Child, Option<Self>, Vec<u8>)> {
+        use agent_bridle_fdguard::build_isolation::{FALLBACK, RETRY_DENY_ALL};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        if !prepared.fallback.load(Relaxed) {
+            let report = prepared
+                .report
+                .ok_or_else(|| io::Error::other("private build has no startup report"))?;
+            match cmd.spawn() {
+                Ok(child) => {
+                    drop(cmd); // Close the launcher's relay endpoints before validation.
+                    let banner = report.private_banner().to_vec();
+                    let (child, members) = report.accept_release(child, validate)?;
+                    return Ok((child, Some(members), banner));
+                }
+                Err(e) if e.raw_os_error() == Some(RETRY_DENY_ALL) => {
+                    prepared.fallback.store(true, Relaxed)
+                }
+                Err(e) => return Err(e),
             }
         }
+        Ok((cmd.spawn()?, None, FALLBACK.as_bytes().to_vec()))
     }
 
     /// Read the relay's one record, after the spawn returned. `relay` is the
     /// spawned child's pid. The record was sent before the spawn could return,
-    /// so nothing here waits: a missing record is refused, and so is a second
-    /// one. A sender still open in a concurrent fork of this process is not.
+    /// so the nonblocking reads reject a missing record or an extra packet
+    /// queued at inspection time. A concurrently forked sender may remain open.
     pub(super) fn receive(channel: OwnedFd, relay: u32) -> io::Result<Self> {
         rustix::io::ioctl_fionbio(&channel, true)?;
         let mut bytes = [0u8; 17];
         let record = agent_bridle_fdguard::receive_message(channel.as_fd(), &mut bytes)?;
         let another = match agent_bridle_fdguard::receive_message(channel.as_fd(), &mut [0; 1]) {
-            Ok(next) => next.len > 0 || !next.rights.is_empty(),
+            Ok(next) => next.len > 0 || !next.rights.is_empty() || next.credentials.is_some(),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
             Err(error) => return Err(error),
         };
@@ -142,7 +145,7 @@ impl BuildNamespace {
         }
     }
 
-    /// The payload's pidfd, for checks that must see whether it still lives.
+    /// The payload's pidfd, for identity checks and polling for exit.
     pub fn payload_handle(&self) -> BorrowedFd<'_> {
         self.payload.as_fd()
     }
@@ -216,8 +219,8 @@ fn validate_report(
             }
         } else if pid <= 0
             || pid as u32 != pids[index]
-            || nspids.as_ref().is_some_and(|ids| {
-                // Init is 1 and the payload 2 in their own namespace.
+            || nspids.as_ref().is_none_or(|ids| {
+                // An unreaped handle must identify init (1) or the payload (2).
                 ids.first() != Some(&pid) || ids.last() != Some(&(index as i32 + 1))
             })
         {
@@ -227,6 +230,9 @@ fn validate_report(
     Ok(pids)
 }
 
+#[cfg(all(test, feature = "linux-landlock"))]
+mod validation_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,9 +241,13 @@ mod tests {
     const LIVE: [&str; 2] = ["Pid:\t41\nNSpid:\t41\t1\n", "Pid:\t42\nNSpid:\t42\t2\n"];
 
     fn report() -> Vec<u8> {
+        report_for(41, 42)
+    }
+
+    fn report_for(init: u32, payload: u32) -> Vec<u8> {
         let mut bytes = STARTUP_REPORT_TAG.to_vec();
-        bytes.extend(41u32.to_ne_bytes());
-        bytes.extend(42u32.to_ne_bytes());
+        bytes.extend(init.to_ne_bytes());
+        bytes.extend(payload.to_ne_bytes());
         bytes
     }
 
@@ -251,11 +261,15 @@ mod tests {
 
     #[test]
     fn accepts_reaped_handles_on_creator_provenance() {
-        let reaped = ["Pid:\t-1\nNSpid:\t-1\n", LIVE[1]];
-        assert_eq!(
-            validate_report(&report(), SENDER, RELAY, &reaped, false).unwrap(),
-            [41, 42]
-        );
+        for reaped in [
+            ["Pid:\t-1\nNSpid:\t-1\n", LIVE[1]],
+            ["Pid:\t-1\n", "Pid:\t-1\n"],
+        ] {
+            assert_eq!(
+                validate_report(&report(), SENDER, RELAY, &reaped, false).unwrap(),
+                [41, 42]
+            );
+        }
     }
 
     #[test]
@@ -282,6 +296,87 @@ mod tests {
             pid(i32::MAX as u32 + 1),
         ] {
             assert!(validate_report(&invalid, SENDER, RELAY, &LIVE, false).is_err());
+        }
+    }
+
+    /// An empty credentialed packet is still queued data on the report socket.
+    /// EOF and a sender that stays open after the first report are both valid.
+    #[test]
+    fn receive_distinguishes_empty_second_packet_from_eof_and_idle_sender() {
+        use rustix::net::{
+            send, sendmsg, shutdown, socketpair, AddressFamily, SendAncillaryBuffer,
+            SendAncillaryMessage, SendFlags, Shutdown, SocketFlags, SocketType,
+        };
+
+        let child_with_pidfd = || {
+            let child = std::process::Command::new("true").spawn().unwrap();
+            let fd = rustix::process::pidfd_open(
+                rustix::process::Pid::from_child(&child),
+                rustix::process::PidfdFlags::empty(),
+            );
+            (child, fd)
+        };
+        // Keep both PIDs allocated until the two handles and report are ready.
+        let (init_child, init) = child_with_pidfd();
+        let (payload_child, payload) = child_with_pidfd();
+        let payload_pid = payload_child.id();
+        let bytes = report_for(init_child.id(), payload_pid);
+        for mut child in [init_child, payload_child] {
+            assert!(child.wait().unwrap().success());
+        }
+        let (init, payload) = (init.unwrap(), payload.unwrap());
+        let rights = [init.as_fd(), payload.as_fd()];
+
+        for (close_sender, extra_packet) in [(false, false), (true, false), (true, true)] {
+            let (sender, receiver) = socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            rustix::net::sockopt::set_socket_passcred(&receiver, true).unwrap();
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+            assert_eq!(
+                sendmsg(
+                    &sender,
+                    &[io::IoSlice::new(&bytes)],
+                    &mut control,
+                    SendFlags::empty()
+                )
+                .unwrap(),
+                bytes.len()
+            );
+            if extra_packet {
+                assert_eq!(send(&sender, &[], SendFlags::empty()).unwrap(), 0);
+            }
+            if close_sender {
+                shutdown(&sender, Shutdown::Write).unwrap();
+            }
+            let received = BuildNamespace::receive(receiver, std::process::id());
+            if extra_packet {
+                assert_eq!(
+                    received
+                        .expect_err("accepted an empty second packet")
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+            } else {
+                assert_eq!(received.unwrap().payload_pid, payload_pid);
+            }
+        }
+    }
+
+    /// A matching host PID alone cannot establish the init or payload role.
+    #[test]
+    fn refuses_unreaped_handle_without_namespace_role() {
+        for infos in [["Pid: 41\n", LIVE[1]], [LIVE[0], "Pid: 42\n"]] {
+            assert!(
+                validate_report(&report(), SENDER, RELAY, &infos, false).is_err(),
+                "accepted a handle without NSpid: {infos:?}"
+            );
         }
     }
 
@@ -400,44 +495,24 @@ mod tests {
         );
     }
 
-    /// Private startup must refuse a missing or invalid record and reap its
-    /// relay before returning. An open stdin keeps this stand-in relay live.
-    fn assert_report_refusal(report: Option<OwnedFd>, kind: io::ErrorKind) {
-        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
-        let mut relay = Owned(
-            std::process::Command::new("cat")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let _input = relay.0.stdin.take().unwrap();
-        let pid = Pid::from_child(&relay.0);
-        let result =
-            BuildNamespace::from_spawn(&mut relay.0, super::super::BuildIsolation::Private, report);
-        assert_eq!(result.unwrap_err().kind(), kind);
-        // Using the kernel here distinguishes a reaped relay from a zombie.
-        assert!(
-            matches!(
-                waitid(
-                    WaitId::Pid(pid),
-                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT
-                ),
-                Err(rustix::io::Errno::CHILD)
-            ),
-            "the refused relay was not reaped"
-        );
+    #[test]
+    fn private_spawn_without_report_refuses_before_starting_the_command() {
+        let prepared = crate::sandbox::BuildPreparation {
+            fallback: std::sync::Arc::new(AtomicBool::new(false)),
+            report: None,
+        };
+        // An attempted spawn would fail with NotFound.
+        let cmd = std::process::Command::new("/absent-private-build-command");
+        let error = BuildNamespace::spawn(cmd, prepared, BuildNamespace::receive).unwrap_err();
+        assert_eq!(error.to_string(), "private build has no startup report");
     }
 
     #[test]
-    fn private_spawn_without_report_reaps_relay() {
-        assert_report_refusal(None, io::ErrorKind::Other);
-    }
-
-    #[test]
-    fn private_spawn_with_malformed_report_reaps_relay() {
+    fn private_spawn_refuses_a_malformed_member_report() {
         let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
         sender.send(b"invalid").unwrap();
-        assert_report_refusal(Some(receiver.into()), io::ErrorKind::InvalidData);
+        let error = BuildNamespace::receive(receiver.into(), std::process::id()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     /// The wait reports a live init as an expired bound, never as gone, and
