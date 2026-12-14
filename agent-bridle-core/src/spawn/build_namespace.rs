@@ -302,19 +302,23 @@ mod tests {
             SendAncillaryMessage, SendFlags, Shutdown, SocketFlags, SocketType,
         };
 
-        // Reaped children have stable pidfds and need no private PID namespace.
-        let reaped_handle = || {
-            let mut child = std::process::Command::new("true").spawn().unwrap();
+        let child_with_pidfd = || {
+            let child = std::process::Command::new("true").spawn().unwrap();
             let fd = rustix::process::pidfd_open(
                 rustix::process::Pid::from_child(&child),
                 rustix::process::PidfdFlags::empty(),
             );
-            assert!(child.wait().unwrap().success());
-            (child.id(), fd.unwrap())
+            (child, fd)
         };
-        let (init_pid, init) = reaped_handle();
-        let (payload_pid, payload) = reaped_handle();
-        let bytes = report_for(init_pid, payload_pid);
+        // Keep both PIDs allocated until the two handles and report are ready.
+        let (init_child, init) = child_with_pidfd();
+        let (payload_child, payload) = child_with_pidfd();
+        let payload_pid = payload_child.id();
+        let bytes = report_for(init_child.id(), payload_pid);
+        for mut child in [init_child, payload_child] {
+            assert!(child.wait().unwrap().success());
+        }
+        let (init, payload) = (init.unwrap(), payload.unwrap());
         let rights = [init.as_fd(), payload.as_fd()];
 
         for (close_sender, extra_packet) in [(false, false), (true, false), (true, true)] {
