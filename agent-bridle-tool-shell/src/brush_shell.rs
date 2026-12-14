@@ -101,6 +101,7 @@ pub struct BrushShellTool {
     held_read_roots: Vec<agent_bridle_core::HeldReadRoot>,
     limits: agent_bridle_core::LimitsPolicy,
     command_broker: Option<Arc<dyn crate::CommandBroker>>,
+    launcher_image_dir: Option<std::path::PathBuf>,
     /// Wall-clock ceiling for one run (FIX 3). A run that exceeds it is stopped
     /// and reported `timed_out:true` with exit 124.
     timeout: Duration,
@@ -133,6 +134,7 @@ impl BrushShellTool {
             held_read_roots: Vec::new(),
             limits: agent_bridle_core::LimitsPolicy::default(),
             command_broker: None,
+            launcher_image_dir: None,
             timeout: default_timeout(),
             sandbox_policy: Arc::new(SandboxPolicy::default()),
             named_host_roots: false,
@@ -207,6 +209,25 @@ impl BrushShellTool {
     #[must_use]
     pub fn with_command_broker(mut self, broker: Arc<dyn crate::CommandBroker>) -> Self {
         self.command_broker = Some(broker);
+        self
+    }
+
+    /// Start the real developer tool instead of a platform locator stub.
+    ///
+    /// `dir` is the host's directory of real developer tools: on macOS, the
+    /// `usr/bin` of the selected developer directory that `xcode-select -p`
+    /// prints. It must be absolute; with a relative `dir` nothing changes. When a
+    /// command's program resolves to a locator stub (`/usr/bin/git` typed out, or
+    /// a bare `git` that PATH finds there), the worker starts the same-named tool
+    /// from `dir` instead, if the exec grant admits it. The stub forwards to the
+    /// selected toolchain's tool, which for `git` and `python3` is the one in
+    /// `dir`, and often cannot do so inside the fence: it needs a per-user cache,
+    /// and sometimes `xcodebuild`, that the fence may hide. The engine never
+    /// discovers the directory itself; the host supplies it, and without one
+    /// every command is unchanged.
+    #[must_use]
+    pub fn with_launcher_image_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.launcher_image_dir = Some(dir);
         self
     }
 
@@ -370,7 +391,8 @@ impl Tool for BrushShellTool {
             path_value,
             env,
             max_output,
-        );
+        )
+        .with_launcher_image_dir(self.launcher_image_dir.clone());
         payload.broker = self.command_broker.is_some();
         let confined = worker.spawn(cx, &nonce, &cwd)?;
         // The mechanism the funnel admitted for the worker, stdio posture

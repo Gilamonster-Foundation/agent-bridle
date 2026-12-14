@@ -145,6 +145,10 @@ pub struct CaveatInterceptor {
     allow_cache: Option<AllowCache>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     broker: Option<Arc<crate::broker_runtime::WorkerBroker>>,
+    /// Host-supplied directory of the real developer tools, for starting the
+    /// tool a platform locator stub would only forward to. `None` leaves
+    /// every command unchanged.
+    launcher_image_dir: Option<std::path::PathBuf>,
 }
 
 impl CaveatInterceptor {
@@ -163,6 +167,7 @@ impl CaveatInterceptor {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             broker: None,
             allow_cache: Some(Arc::new(Mutex::new(HashSet::new()))),
+            launcher_image_dir: None,
         }
     }
 
@@ -191,6 +196,14 @@ impl CaveatInterceptor {
     #[must_use]
     pub(crate) fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// Start the real tool instead of a platform locator stub: see
+    /// `launcher_image`. The directory is host policy, never learned here.
+    #[must_use]
+    pub(crate) fn with_launcher_image_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.launcher_image_dir = dir;
         self
     }
 
@@ -304,6 +317,26 @@ impl CaveatInterceptor {
         }
     }
 
+    /// The real tool to start in place of `params`' program, when that program is
+    /// a platform locator stub and the exec grant already admits the real one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn launcher_substitute<SE: ShellExtensions>(
+        &self,
+        params: &ExternalCmdParams<'_, SE>,
+    ) -> Option<std::path::PathBuf> {
+        let dir = self.launcher_image_dir.as_deref()?;
+        let cx = self.cx.as_ref()?;
+        let program = Path::new(params.command.program());
+        if !program.is_absolute() {
+            return None;
+        }
+        launcher_image(program, dir, agent_bridle_core::is_xcselect_stub, |image| {
+            image
+                .to_str()
+                .is_some_and(|image| cx.check_exec(image).is_ok())
+        })
+    }
+
     /// Deny unless the effective `fs_read`/`fs_write` caveat allows `path`.
     ///
     /// `write` selects the axis. Both checks canonicalize first (realpath) and
@@ -361,6 +394,36 @@ impl CaveatInterceptor {
     }
 }
 
+/// The real tool to start instead of `program`, when `program` is a platform
+/// locator stub (Apple's `/usr/bin/git`, `python3`, ...): the same-named tool in
+/// `dir`, the host's directory of real developer tools (on macOS, the `usr/bin`
+/// of the selected developer directory). A relative `dir` gives no tool.
+///
+/// A stub only locates and re-execs the selected toolchain's tool, and inside the
+/// kernel fence it often cannot: it needs a per-user cache, and sometimes
+/// `xcodebuild`, that the fence may hide. Nothing here is a fixed path: the
+/// stub is recognised by `is_launcher` (its Mach-O imports), the directory is
+/// host policy, and the image must be a regular file that is neither the stub nor
+/// another launcher. `permitted` is the exec grant, so a session that did not
+/// admit the real tool keeps the stub and the ordinary denial, never a wider run.
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+fn launcher_image(
+    program: &Path,
+    dir: &Path,
+    is_launcher: impl Fn(&Path) -> bool,
+    permitted: impl Fn(&Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let real = program.canonicalize().ok()?;
+    if !is_launcher(&real) {
+        return None;
+    }
+    let image = dir.join(program.file_name()?).canonicalize().ok()?;
+    (image != real && image.is_file() && !is_launcher(&image) && permitted(&image)).then_some(image)
+}
+
 fn permission_error(reason: String) -> brush_core::Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason).into()
 }
@@ -398,6 +461,20 @@ impl CmdExecFilter for CaveatInterceptor {
     ) -> PreFilterResult<ExternalCmdParams<'a, SE>, brush_core::filter::ExternalCmdOutput> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut params = params;
+        // Before the broker sees the command: it must describe the image that
+        // will actually run. Admission of the final program still follows in
+        // `authorize_external_cmd`.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(image) = self.launcher_substitute(&params) {
+            match crate::broker_runtime::rebuild_command(&params.command, image, None) {
+                Ok(command) => params.command = command,
+                Err(error) => {
+                    return PreFilterResult::Return(Err(
+                        permission_error(error.to_string()).into_terminating()
+                    ));
+                }
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(broker) = &self.broker {
             if let Err(error) = broker.prepare(&mut params) {
@@ -535,6 +612,99 @@ impl FileOpenFilter for CaveatInterceptor {
 mod tests {
     use super::*;
     use agent_bridle_core::{Caveats, Gate, Scope, Tool, ToolResult};
+
+    /// A launcher stub is replaced by the same-named real tool in the host's
+    /// directory, only when every condition holds; anything else keeps the stub.
+    #[cfg(unix)]
+    #[test]
+    fn launcher_image_replaces_only_a_recognised_stub_with_a_permitted_real_tool() {
+        let root = std::env::temp_dir().join(format!("bridle-launcher-{}", std::process::id()));
+        // A failed run leaves its tree behind, and a later run that gets the same
+        // process id would trip over its files and links: start from nothing.
+        let _ = std::fs::remove_dir_all(&root);
+        let (stubs, real) = (root.join("stubs"), root.join("real"));
+        std::fs::create_dir_all(&stubs).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        let stub = stubs.join("git");
+        std::fs::write(&stub, b"stub").unwrap();
+        std::fs::write(real.join("git"), b"real").unwrap();
+        std::fs::write(stubs.join("plain"), b"x").unwrap();
+        std::fs::write(real.join("plain"), b"y").unwrap();
+        let stub_real = stub.canonicalize().unwrap();
+        let real_git = real.join("git").canonicalize().unwrap();
+        let is_stub = |p: &Path| p == stub_real;
+        let yes = |_: &Path| true;
+
+        assert_eq!(
+            launcher_image(&stub, &real, is_stub, yes),
+            Some(real_git.clone())
+        );
+        // Not a launcher: left alone, whatever sits in the directory.
+        assert_eq!(
+            launcher_image(&stubs.join("plain"), &real, is_stub, yes),
+            None
+        );
+        // No same-named tool in the directory.
+        assert_eq!(
+            launcher_image(&stub, &stubs.join("absent"), is_stub, yes),
+            None
+        );
+        // The directory holds the stub itself, or another launcher: no loop.
+        assert_eq!(launcher_image(&stub, &stubs, is_stub, yes), None);
+        assert_eq!(launcher_image(&stub, &real, |_| true, yes), None);
+        // The exec grant does not admit the real tool: keep the stub and its denial.
+        assert_eq!(launcher_image(&stub, &real, is_stub, |_| false), None);
+        // The admission is asked about the real image, not the stub.
+        assert_eq!(
+            launcher_image(&stub, &real, is_stub, |image| image == real_git),
+            Some(real_git)
+        );
+        // A symlink to the stub under another name is still the stub, and runs the
+        // same-named real tool: the multi-call stub would have forwarded by that
+        // name too. With no such tool in the directory the stub is kept.
+        std::fs::write(real.join("clang"), b"real clang").unwrap();
+        let alias = stubs.join("clang");
+        std::os::unix::fs::symlink(&stub, &alias).unwrap();
+        assert_eq!(
+            launcher_image(&alias, &real, is_stub, yes),
+            Some(real.join("clang").canonicalize().unwrap())
+        );
+        std::fs::remove_file(real.join("clang")).unwrap();
+        assert_eq!(launcher_image(&alias, &real, is_stub, yes), None);
+        // A directory named like the tool is not a tool: the stub is kept.
+        std::fs::create_dir_all(real.join("clang")).unwrap();
+        assert_eq!(launcher_image(&alias, &real, is_stub, yes), None);
+        // A path with no file name has no same-named tool.
+        assert_eq!(
+            launcher_image(Path::new("/"), &real, |p| p == Path::new("/"), yes),
+            None
+        );
+        // The real directory's tool is a symlink: the substitute is the canonical
+        // file it points at, not the link. The stub is a symlink to the same stub
+        // so `is_stub` recognises it.
+        std::fs::write(real.join("tool-1"), b"real tool").unwrap();
+        std::os::unix::fs::symlink(real.join("tool-1"), real.join("tool")).unwrap();
+        let tool_stub = stubs.join("tool");
+        std::os::unix::fs::symlink(&stub, &tool_stub).unwrap();
+        assert_eq!(
+            launcher_image(&tool_stub, &real, is_stub, yes),
+            Some(real.join("tool-1").canonicalize().unwrap())
+        );
+        // A relative directory is refused: it would resolve against the worker's
+        // working directory, which the agent can often write. This one climbs
+        // from the working directory to `real`, so without the refusal it would
+        // give the substitute.
+        let up: std::path::PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        let relative = up.join(real.canonicalize().unwrap().strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+        assert_eq!(launcher_image(&stub, &relative, is_stub, yes), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// Mint a `ToolContext` the only legitimate way — through the gate — using a
     /// trivial tool with default (`top`) requirements so `effective == granted`.
