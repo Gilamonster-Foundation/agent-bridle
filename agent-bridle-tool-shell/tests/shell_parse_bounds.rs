@@ -258,8 +258,9 @@ fn open_groups_are_refused_before_parsing() {
 }
 
 /// brush-parser parses a `case` item's body twice when the item ends in
-/// nothing (no `;;`, legal sh), so each nesting level doubles the work: the
-/// shape below at depth 24 took 42.7 s in a release build, inside every bound.
+/// nothing (no `;;`, legal sh) or anything inside it fails, so each nesting
+/// level doubles the work: the shape below at depth 24 took 42.7 s in a
+/// release build, inside every bound.
 #[test]
 fn nested_cases_are_refused_before_parsing() {
     let open = |count: usize| format!("{}x", "case x in x) ".repeat(count));
@@ -273,6 +274,12 @@ fn nested_cases_are_refused_before_parsing() {
     refused(
         &format!("{}{}", "( ".repeat(5), "case x in x) ".repeat(4)),
         "nests `case` and `(`",
+    );
+    // The joint bound holds when the cases open first: four cases, then
+    // five open `(`, refuse at the `(`.
+    refused(
+        &format!("{}{}:", "case x in x) ".repeat(4), "( ".repeat(5)),
+        "nests",
     );
     // The `(x)` pattern spelling counts.
     refused(
@@ -294,16 +301,17 @@ fn nested_cases_are_refused_before_parsing() {
     assert!(error.message().contains("malformed"), "{error}");
     // Cases closed before the next opens never pile up: the source parses
     // past the bound and fails only later, on the unclosed group, as a
-    // malformed source, never with a case refusal.
-    let source = "case x in x) : ;; esac; case x in x) : ;; esac; ( x";
-    let error = inspect_shell(source).expect_err("unclosed group");
+    // malformed source, never with a case refusal. Six sequential cases
+    // reach the bound of four only if `esac` closes no case.
+    let source = "case x in x) : ;; esac; ".repeat(6) + "( x";
+    let error = inspect_shell(&source).expect_err("unclosed group");
     assert!(
         !error.message().contains("nested `case`"),
         "{source:?}: {error}"
     );
 }
 
-/// Only a case's `in` or a `;;` starts a pattern, every `(` counts, and a
+/// Only a case's `in`, `;;`, `;&` or `;;&` starts a pattern, every `(` counts, and a
 /// pattern's `)` closes only the pattern's own leading `(`. So no `in` and no
 /// pattern can hide an open group from the `(` bound: when an argument `in`
 /// stopped `(` being counted, `case x in x) echo in; ` and `( ` ×24 took
@@ -316,17 +324,19 @@ fn case_patterns_hide_no_open_group() {
     };
     let groups = "( ".repeat(9);
     // An argument `in`, or a loop's `in`, starts no pattern.
-    refused(&format!("case x in x) echo in; {groups}:"), "nests `(`");
-    refused(
-        &format!("case x in x) for i in a; do {groups}:"),
-        "nests `(`",
-    );
+    refused(&format!("case x in x) echo in; {groups}:"), "nests");
+    refused(&format!("case x in x) for i in a; do {groups}:"), "nests");
     // Each `(` in a pattern counts.
-    refused(&format!("case x in {groups}x) : ;; esac"), "nests `(`");
+    refused(&format!("case x in {groups}x) : ;; esac"), "nests");
     // A later pattern's `)` closes no group opened before the case.
     refused(
         &format!("{}case x in a) ;; b) ;; c) ( ( :", "( ".repeat(7)),
-        "nests `(`",
+        "nests",
+    );
+    // The same, after a fall-through: only `;;`, `;&` and `;;&` start one.
+    refused(
+        &format!("{}case x in a) ;& b) ;;& c) ( ( :", "( ".repeat(7)),
+        "nests",
     );
     // `case WORD`, newlines, then `in` opens a case too.
     refused(
@@ -353,17 +363,18 @@ fn case_patterns_hide_no_open_group() {
 #[test]
 fn esac_read_as_a_word_closes_no_case() {
     for item in [
-        "esac) ",                // a pattern
-        "x|esac) ",              // a later pattern alternative
-        "(esac) ",               // a pattern after its `(`
-        "a) ;; esac) ",          // a pattern after `;;`
-        "x) : > esac; ",         // a redirection target
-        "x) : <(:) esac; ",      // an argument after a process substitution
-        "x) a=(x\nesac); ",      // an array element
-        "x) (( 1 & esac )); ",   // arithmetic
-        "x) [[ x &&\nesac ]]; ", // a test operand
-        "x) [[\nesac ]]; ",      // a test operand after `[[`
-        "x) [[ !\nesac ]]; ",    // a test operand after `!`
+        "esac) ",                    // a pattern
+        "x|esac) ",                  // a later pattern alternative
+        "(esac) ",                   // a pattern after its `(`
+        "a) ;; esac) ",              // a pattern after `;;`
+        "x) : > esac; ",             // a redirection target
+        "x) : <(:) esac; ",          // an argument after a process substitution
+        "x) a=(x\nesac); ",          // an array element
+        "x) (( 1 & esac )); ",       // arithmetic
+        "x) [[ x &&\nesac ]]; ",     // a test operand
+        "x) [[\nesac ]]; ",          // a test operand after `[[`
+        "x) [[ !\nesac ]]; ",        // a test operand after `!`
+        "x) coproc\nesac\n{ :; }; ", // a coprocess name after a newline
     ] {
         let source = format!("{}x", format!("case x in {item}").repeat(5));
         let error = inspect_shell(&source).expect_err("past the case bound");
