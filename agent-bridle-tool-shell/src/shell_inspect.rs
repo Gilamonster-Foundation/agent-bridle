@@ -53,12 +53,24 @@ const MAX_NESTING_DRIVERS: usize = 1024;
 /// and 69 ms in a release build.
 const MAX_OPEN_GROUPS: usize = 8;
 
+/// brush-parser parses a `case` item's body twice when the item does not end
+/// in `;;` (legal sh), so each nesting level doubles the parse of the source:
+/// `case x in x) ` ×18 closed by `; esac` took 0.66 s in a release build and
+/// ×26 over 60 s, far inside the size bound. At that bound, four nested cases
+/// took up to 187 ms (1.5 s in a debug build), and each one more doubles it.
+/// A `case` word opens a case where a case command can start — a word, then
+/// `in`, with newlines allowed between — and [`esac_closes_case`] says which
+/// `esac` closes one. A source holding more than this many open cases is
+/// refused before it is parsed, and open cases plus open `(` stay within
+/// [`MAX_OPEN_GROUPS`].
+const MAX_OPEN_CASES: usize = 4;
+
 /// Each parse runs on a thread of its own with this much stack. A stack
 /// overflow aborts the process, which no `catch_unwind` can stop, so the
 /// stack is sized for the deepest parse the bounds allow. On x86-64 Linux
-/// the deepest measured needs 19 MiB in a debug build (1,024 nested `case`
-/// commands) and 5.3 MiB in a release build; the rest is headroom for other
-/// targets and compilers, and stays untouched address space.
+/// the deepest measured needs 18.3 MiB in a debug build (1,024 nested
+/// `if … else`) and 5.3 MiB in a release build; the rest is headroom for
+/// other targets and compilers, and stays untouched address space.
 const PARSER_STACK_BYTES: usize = 64 << 20;
 
 /// A stable, serializable, flattened inventory of a shell command's source.
@@ -402,7 +414,8 @@ pub(crate) fn ensure_parse_is_bounded(source: &str) -> Result<(), ShellInspectio
 /// Parse `source` as a program. While doing so brush-parser parses one kind
 /// of word further, an assignment to an array element, whose index it reads
 /// as arithmetic; that index's nesting is bounded first, and so is the
-/// nesting of `(` tokens (see [`MAX_OPEN_GROUPS`]).
+/// nesting of `(` tokens (see [`MAX_OPEN_GROUPS`]), and the number of `case`
+/// commands open at once (see [`MAX_OPEN_CASES`]).
 pub(crate) fn parse_shell_program(
     source: &str,
     options: &ParserOptions,
@@ -410,9 +423,21 @@ pub(crate) fn parse_shell_program(
     let tokens = brush_parser::tokenize_str_with_options(source, &options.tokenizer_options())
         .unwrap_or_default();
     let mut groups = 0_usize;
+    // The `(` depth at which each open case began. An `esac` closes a case
+    // only at that depth: inside a later `(`, `((` or `a=(`, brush-parser
+    // reads `esac` as a word.
+    let mut cases = Vec::new();
+    // A pattern starts right after a counted case's `in`, and right after
+    // `;;`, `;&` or `;;&` while a case is open. Every `(` counts, a pattern's
+    // leading `(` included, and the pattern's `)` closes only that `(`, so
+    // neither a pattern nor a stray `in` can hide an open group.
+    let mut pattern = false;
+    let mut pattern_paren = false;
+    let mut case_in = None;
     for (position, token) in tokens.iter().enumerate() {
         match token {
             Token::Operator(operator, _) if operator == "(" => {
+                pattern_paren |= pattern;
                 groups += 1;
                 if groups > MAX_OPEN_GROUPS {
                     return Err(ShellInspectionError::new(format!(
@@ -422,10 +447,60 @@ pub(crate) fn parse_shell_program(
                 }
             }
             Token::Operator(operator, _) if operator == ")" => {
-                groups = groups.saturating_sub(1);
+                if !pattern || pattern_paren {
+                    groups = groups.saturating_sub(1);
+                }
+                pattern = false;
+                pattern_paren = false;
+            }
+            Token::Operator(operator, _)
+                if !cases.is_empty() && matches!(operator.as_str(), ";;" | ";&" | ";;&") =>
+            {
+                pattern = true;
+                pattern_paren = false;
             }
             Token::Word(text, _) if !is_here_document_body(&tokens, position) => {
                 ensure_index_nesting_is_bounded(text)?;
+                // A `case` word opens a case command only where one can start:
+                // a word follows it, then `in`, after any newlines. Argument-
+                // position `case` words (as `echo case` or a driver-budget
+                // probe) open nothing.
+                if text == "case" && matches!(tokens.get(position + 1), Some(Token::Word(_, _))) {
+                    let keyword = tokens[position + 2..]
+                        .iter()
+                        .position(|token| !matches!(token, Token::Operator(o, _) if o == "\n"))
+                        .map(|offset| position + 2 + offset)
+                        .filter(|&at| matches!(&tokens[at], Token::Word(w, _) if w == "in"));
+                    if keyword.is_some() {
+                        cases.push(groups);
+                        case_in = keyword;
+                        if cases.len() > MAX_OPEN_CASES {
+                            return Err(ShellInspectionError::new(format!(
+                                "shell source holds more than {MAX_OPEN_CASES} nested `case`, \
+                                 too many to parse in bounded time"
+                            )));
+                        }
+                        if cases.len() + groups > MAX_OPEN_GROUPS {
+                            return Err(ShellInspectionError::new(format!(
+                                "shell source nests `case` and `(` more than {MAX_OPEN_GROUPS} \
+                                 deep, too deep to parse in bounded time"
+                            )));
+                        }
+                    }
+                }
+                if text == "esac"
+                    && cases.last() == Some(&groups)
+                    && esac_closes_case(&tokens, position, pattern)
+                {
+                    cases.pop();
+                    pattern = false;
+                    pattern_paren = false;
+                }
+                if case_in == Some(position) {
+                    pattern = true;
+                    pattern_paren = false;
+                    case_in = None;
+                }
             }
             _ => {}
         }
@@ -433,6 +508,32 @@ pub(crate) fn parse_shell_program(
     Parser::new(std::io::Cursor::new(source.as_bytes()), options)
         .parse_program()
         .map_err(|error| ShellInspectionError::new(format!("malformed shell syntax: {error}")))
+}
+
+/// Whether the `esac` at `position` ends the innermost open case, at the `(`
+/// depth that case began. brush-parser reads `esac` as a plain word wherever
+/// a word fits: as a pattern (`esac)`, `x|esac)`), as an argument after a
+/// process substitution (`: <(x) esac`), as a redirection target, or as a
+/// `[[` operand after a newline. So in a pattern an `esac` ends the case only
+/// with no `)` or `|` after it, and elsewhere only right after `;` or `&`, or
+/// after newlines that follow `;`, `&`, `)` or a word other than `!` and
+/// `[[`. A case that ends some other way, as in `fi esac`, stays counted as
+/// open, which can only refuse more.
+fn esac_closes_case(tokens: &[Token], position: usize, pattern: bool) -> bool {
+    let operator = |token: Option<&Token>, set: &[&str]| matches!(token, Some(Token::Operator(o, _)) if set.contains(&o.as_str()));
+    if pattern {
+        return !operator(tokens.get(position + 1), &[")", "|"]);
+    }
+    let previous = tokens[..position].last();
+    let before_newlines = tokens[..position]
+        .iter()
+        .rfind(|token| !operator(Some(token), &["\n"]));
+    operator(previous, &[";", "&"])
+        || (operator(previous, &["\n"])
+            && match before_newlines {
+                Some(Token::Word(word, _)) => !matches!(word.as_str(), "!" | "[["),
+                other => operator(other, &[";", "&", ")"]),
+            })
 }
 
 /// Bound the nesting of the array index that `text` starts with, as in
