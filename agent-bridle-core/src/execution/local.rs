@@ -377,7 +377,6 @@ fn reap(child: &mut Child, mut ctx: Reaping) {
         sink: ctx.sink.clone(),
         control: Arc::clone(&ctx.control),
     };
-    let status = child.wait();
     #[cfg(target_os = "linux")]
     let private_namespace = ctx.build_namespace.is_some();
     #[cfg(not(target_os = "linux"))]
@@ -385,13 +384,16 @@ fn reap(child: &mut Child, mut ctx: Reaping) {
     // The leader is reaped: no later signal may target this pid as a group id.
     // A private build's members may outlive its relay for a moment; they are
     // gone only once init is.
-    let quiescence = ctx.control.leader_reaped(private_namespace, || {
+    let status = ctx
+        .control
+        .wait_for_leader(child, private_namespace, Child::wait);
+    let quiescence = (|| {
         #[cfg(target_os = "linux")]
         if let Some(namespace) = &ctx.build_namespace {
             return namespace.wait_gone(ctx.limits.reap_grace());
         }
         Ok::<_, std::io::Error>(())
-    });
+    })();
     if let Err(error) = quiescence {
         let _ = ctx.control.publish(
             &ctx.sink,
@@ -585,6 +587,16 @@ impl LocalControl {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
     }
 
+    fn wait_for_leader(
+        &self,
+        child: &mut Child,
+        private_namespace: bool,
+        reap: impl FnOnce(&mut Child) -> std::io::Result<std::process::ExitStatus>,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let status = reap(child);
+        self.leader_reaped(private_namespace, || status)
+    }
+
     /// Mark the direct child reaped, under the same lock a signal takes — so a
     /// concurrent `kill` can never deliver to a pid that has just been recycled
     /// — then run `teardown`. A private build's group number is retired too:
@@ -607,6 +619,18 @@ impl LocalControl {
         if let Some(pid) = tree.pid {
             signal_tree(pid, TreeSignal::Forced);
         }
+    }
+
+    fn kill_with(&self, signal: impl FnOnce(u32, TreeSignal)) -> ToolResult<()> {
+        let mut tree = self.lock_tree();
+        if !tree.leader_alive {
+            return Ok(());
+        }
+        tree.requested = Some(ExitDisposition::Killed);
+        if let Some(pid) = tree.pid {
+            signal(pid, TreeSignal::Forced);
+        }
+        Ok(())
     }
 
     fn disposition(&self, descendants_reaped: bool) -> ExitDisposition {
@@ -722,15 +746,7 @@ impl ExecutionControl for LocalControl {
     }
 
     fn kill(&self) -> ToolResult<()> {
-        let mut tree = self.lock_tree();
-        if !tree.leader_alive {
-            return Ok(());
-        }
-        tree.requested = Some(ExitDisposition::Killed);
-        if let Some(pid) = tree.pid {
-            signal_tree(pid, TreeSignal::Forced);
-        }
-        Ok(())
+        self.kill_with(signal_tree)
     }
 
     fn abandon(&self) {
@@ -782,6 +798,25 @@ pub enum LocalTreeContainment {
 #[cfg(test)]
 mod reaping_tests {
     use super::*;
+
+    /// #567: a signal request at the actual reap boundary must find the
+    /// private relay's numeric authority retired. Only the recorder is called.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_relay_retires_group_before_reap() {
+        let mut relay = std::process::Command::new("/bin/true").spawn().unwrap();
+        let control = LocalControl::for_test();
+        control.arm(relay.id());
+        let mut signals = Vec::new();
+        control
+            .wait_for_leader(&mut relay, true, |child| {
+                let status = child.wait()?;
+                control.kill_with(|pid, _| signals.push(pid)).unwrap();
+                Ok(status)
+            })
+            .unwrap();
+        assert!(signals.is_empty(), "group signal accepted after relay reap");
+    }
 
     #[test]
     fn namespace_wait_retires_group_number_only_for_private_builds() {
