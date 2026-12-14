@@ -15,6 +15,51 @@ fn teardown_worker(lease: Option<crate::ExecutionLease>) -> OwnedWorker {
     )
 }
 
+/// #574 r7 finding 2: a wait error that is not ECHILD leaves ownership
+/// uncertain. The collector must be retained for recovery (the relay is still
+/// collected), but numeric signaling is disarmed so no later cleanup signals a
+/// PID whose ownership is unknown.
+#[test]
+fn wait_error_keeps_collector_and_disarms_numeric_signaling() {
+    let mut worker = teardown_worker(None);
+    worker.confined.child.kill().unwrap();
+    // Inject one non-ECHILD wait failure at the relay boundary.
+    worker.injected_wait_error = Some(std::io::Error::other("injected wait failure").into());
+    let first = worker.try_reap_with(Instant::now(), wait_worker_namespace);
+    assert!(
+        matches!(first, Err(ToolError::Exec(_))),
+        "injected wait error must surface"
+    );
+    assert!(
+        !worker.signaling,
+        "a wait error left numeric signaling armed"
+    );
+    // The obligation is not discarded: polling recovers the status once the
+    // killed worker is reaped.
+    let mut recovered = None;
+    for _ in 0..200 {
+        recovered = worker
+            .poll_relay()
+            .expect("wait error discarded the collection obligation");
+        if recovered.is_some() {
+            break;
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    assert!(
+        recovered.is_some(),
+        "wait error discarded the collection obligation"
+    );
+    let mut signals = Vec::new();
+    let _ = worker.terminate_with(Some(Instant::now()), |w| {
+        signals.push(w.confined.child.id())
+    });
+    assert!(
+        signals.is_empty(),
+        "signaling re-armed after an uncertain wait"
+    );
+}
+
 /// #574: losing our child at the wait boundary must disarm every later
 /// termination request. The recorder never delivers a signal.
 #[test]
@@ -24,12 +69,20 @@ fn lost_child_wait_error_retires_brush_signaling() {
     let pid = rustix::process::Pid::from_raw(worker.confined.child.id() as i32).unwrap();
     rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()).unwrap();
     let observed = worker.try_reap_with(Instant::now(), wait_worker_namespace);
+    // ECHILD settles the obligation: signaling retires automatically and the
+    // state stays Running (no Uncertain, no blocking retry).
+    assert!(
+        !worker.signaling,
+        "an ECHILD wait error left numeric signaling armed"
+    );
+    assert!(
+        matches!(worker.state, RelayState::Running),
+        "ECHILD should settle, not mark ownership uncertain"
+    );
     let mut signals = Vec::new();
     let _ = worker.terminate_with(Some(Instant::now()), |w| {
         signals.push(w.confined.child.id())
     });
-
-    worker.state = RelayState::Lost; // The recorder owns this failure-path fixture.
     assert!(
         signals.is_empty(),
         "wait error left numeric signaling armed"
@@ -215,6 +268,51 @@ fn collector_retries_confirmation_after_reader_eof() {
     assert!(worker.stdout.is_none() && worker.stderr.is_none());
     drop(worker);
     assert!(held.upgrade().is_none());
+}
+
+/// #574 r7 finding 3: a confirmation failure that persists past the bounded
+/// retries is recorded in tracked state instead of looping forever. The
+/// owner releases its blocking-pool thread and the lease even when init's
+/// state never confirms.
+#[test]
+fn persistent_confirmation_failure_records_tracked_state_and_releases_owner() {
+    let lease = Arc::new(());
+    let held = Arc::downgrade(&lease);
+    let mut worker = teardown_worker(Some(lease));
+    worker.confined.child.kill().unwrap();
+    worker.state = RelayState::Reaped(worker.confined.child.wait().unwrap());
+    let started = Instant::now();
+    let mut observations = 0_u32;
+    worker.finish_collection(|_| {
+        observations += 1;
+        Err(std::io::Error::other(
+            "injected permanent confirmation failure",
+        ))
+    });
+    let elapsed = started.elapsed();
+    assert_eq!(
+        observations, CONFIRMATION_RETRY_LIMIT as u32,
+        "a persistent failure must retry a bounded number of times, not forever"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "a persistent failure held its owner for {elapsed:?}"
+    );
+    let failure = worker
+        .confirmation_failure
+        .as_deref()
+        .expect("a permanent confirmation failure was not tracked");
+    assert!(
+        failure.contains("injected permanent confirmation failure"),
+        "tracked failure lost its cause: {failure}"
+    );
+    // The owner is released: the lease goes with it even though confirmation
+    // never succeeded.
+    drop(worker);
+    assert!(
+        held.upgrade().is_none(),
+        "a permanent failure retained the lease"
+    );
 }
 
 /// Merging #581: once the worker is reaped, its broker stops and joins its
