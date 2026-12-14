@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # agent-bridle pre-push hook — the local equivalent of CI gates.
+# A push consisting entirely of ref deletions skips the gates.
 #
 # PIPELINE PARITY: this hook mirrors .github/workflows/ci.yml AND
 # .github/workflows/security-audit.yml, via the `check-security` / `check` /
@@ -40,6 +41,20 @@ set -euo pipefail
 # pipeline parity is untouched. MUST precede every `echo` below, including the
 # security gate's (agent-bridle#352 + #350).
 exec 1>&2
+
+saw_deletion=false
+saw_update=false
+while read -r _ local_sha _ _; do
+    if [[ $local_sha =~ ^0+$ ]]; then
+        saw_deletion=true
+    else
+        saw_update=true
+    fi
+done
+if [[ $saw_deletion == true && $saw_update == false ]]; then
+    echo "[pre-push] only ref deletions; skipping gates"
+    exit 0
+fi
 
 # HOOK PARITY (agent-bridle#352): ci.yml arms BRIDLE_REQUIRE_FD_FIXTURES on its
 # test steps, so this hook must too. Without it the local gate runs the SKIP path
