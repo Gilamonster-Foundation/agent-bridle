@@ -9,8 +9,7 @@ pub(super) const CANCELED: u8 = b'C';
 
 pub(in super::super) struct RelayChannels<F> {
     pub(super) handles: F,
-    pub(super) status: F,
-    pub(super) decision: F,
+    pub(super) control: F,
     pub(super) identity: F,
 }
 
@@ -18,8 +17,7 @@ impl RelayChannels<OwnedFd> {
     pub(in super::super) fn raw(&self) -> RelayChannels<i32> {
         RelayChannels {
             handles: self.handles.as_raw_fd(),
-            status: self.status.as_raw_fd(),
-            decision: self.decision.as_raw_fd(),
+            control: self.control.as_raw_fd(),
             identity: self.identity.as_raw_fd(),
         }
     }
@@ -29,7 +27,7 @@ impl RelayChannels<i32> {
     pub(super) unsafe fn close_senders(&self) {
         unsafe {
             libc::close(self.handles);
-            libc::close(self.status);
+            libc::close(self.control);
         }
     }
 }
@@ -37,7 +35,7 @@ impl RelayChannels<i32> {
 /// The launcher's startup channels for one private build attempt.
 pub struct StartupReport {
     pub(super) handles: OwnedFd,
-    status: OwnedFd,
+    control: OwnedFd,
     identity: OwnedFd,
     pub(in super::super) banner: Vec<u8>,
 }
@@ -59,22 +57,20 @@ pub(in super::super) fn report_channel() -> io::Result<(StartupReport, RelayChan
         return Err(io::Error::from_raw_os_error(libc::ECHILD));
     }
     let (handles, sender) = credentialed_pair()?;
-    let (status, receipt) = credentialed_pair()?;
-    let decision = status.try_clone()?;
+    let (control, requests) = credentialed_pair()?;
     let (identity, relay_identity) = credentialed_pair()?;
     let on: libc::c_int = 1;
     check(unsafe { libc::ioctl(identity.as_raw_fd(), libc::FIONBIO, &on) })?;
     Ok((
         StartupReport {
             handles,
-            status,
+            control,
             identity,
             banner: super::super::PRIVATE.as_bytes().to_vec(),
         },
         RelayChannels {
             handles: sender,
-            status: receipt,
-            decision,
+            control: requests,
             identity: relay_identity,
         },
     ))
@@ -99,8 +95,8 @@ impl StartupReport {
                 && byte == *b"I"
                 && packet.credentials == Some((pid as i32, unsafe { libc::getuid() }))
             {
-                if let Ok([fd]) = <[OwnedFd; 1]>::try_from(packet.rights) {
-                    return Ok(fd);
+                if let Ok(pair) = <[OwnedFd; 2]>::try_from(packet.rights) {
+                    return Ok(pair);
                 }
             }
             Err(io::Error::other("missing relay identity"))
@@ -110,22 +106,22 @@ impl StartupReport {
     pub(super) fn released_with(
         self,
         relay: &mut std::process::Child,
-        open: impl FnOnce(&Self, u32) -> io::Result<OwnedFd>,
+        open: impl FnOnce(&Self, u32) -> io::Result<[OwnedFd; 2]>,
     ) -> io::Result<OwnedFd> {
         let pid = relay.id();
-        let fd = match open(&self, pid) {
-            Ok(fd) => fd,
+        let [fd, receipt] = match open(&self, pid) {
+            Ok(pair) => pair,
             // No descriptor could be received (for example EMFILE). Only the
             // just-spawned child of this thread may be waited for by number.
             Err(error) => return self.cancel_and_collect(libc::P_PID, pid, error),
         };
-        let observed = with_waitable_relay(&fd, || self.receive_status(pid, &fd));
+        let observed = with_waitable_relay(&fd, || Self::receive_status(pid, &fd, &receipt));
         let relay_fd = fd.as_raw_fd() as u32;
         match observed {
             Ok(Decision::Released) => {
                 // A fast payload exit permits the relay to finish both waits
                 // before the launcher acknowledges the release.
-                match unsafe { send_byte(self.status.as_raw_fd(), ACCEPTED) } {
+                match unsafe { send_byte(self.control.as_raw_fd(), ACCEPTED) } {
                     Ok(()) => Ok(self.handles),
                     Err(e) if matches!(e.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) => {
                         Ok(self.handles)
@@ -149,18 +145,18 @@ impl StartupReport {
     ) -> io::Result<OwnedFd> {
         // Cancellation addresses the per-attempt channel. Shutdown also
         // reaches the relay past fork aliases and needs no free descriptors.
-        unsafe { libc::shutdown(self.status.as_raw_fd(), libc::SHUT_WR) };
+        unsafe { libc::shutdown(self.control.as_raw_fd(), libc::SHUT_WR) };
         collect(kind, id)?;
         Err(error)
     }
 
-    fn receive_status(&self, relay: u32, pidfd: &OwnedFd) -> io::Result<Decision> {
+    fn receive_status(relay: u32, pidfd: &OwnedFd, receipt: &OwnedFd) -> io::Result<Decision> {
         let pollfd = |fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        let mut fds = [pollfd(self.status.as_raw_fd()), pollfd(pidfd.as_raw_fd())];
+        let mut fds = [pollfd(receipt.as_raw_fd()), pollfd(pidfd.as_raw_fd())];
         loop {
             // SAFETY: both descriptors and their poll slots live across poll.
             if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
@@ -174,9 +170,9 @@ impl StartupReport {
         // If the relay exited just after poll inspected the socket, its
         // receipt may already be queued. Always try that final read.
         let on: libc::c_int = 1;
-        check(unsafe { libc::ioctl(self.status.as_raw_fd(), libc::FIONBIO, &on) })?;
+        check(unsafe { libc::ioctl(receipt.as_raw_fd(), libc::FIONBIO, &on) })?;
         let mut byte = [0];
-        let packet = crate::receive_message(self.status.as_fd(), &mut byte)?;
+        let packet = crate::receive_message(receipt.as_fd(), &mut byte)?;
         let uid = unsafe { libc::getuid() };
         if packet.len == 1
             && packet.rights.is_empty()
@@ -259,7 +255,7 @@ pub(super) unsafe fn payload_released(fd: i32) -> bool {
                 fd,
                 (&mut byte as *mut u8).cast(),
                 1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT | libc::MSG_TRUNC,
             )
         };
         if n >= 0 {

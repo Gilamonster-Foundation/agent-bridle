@@ -344,7 +344,7 @@ fn fixture() {
                     }
                     check(disposition(libc::SIGCHLD, libc::SIG_DFL))?;
                     // Keep the fixture's wait journal alongside the relay handles.
-                    let mut fds = [-1; 7];
+                    let mut fds = [-1; 8];
                     fds[..keep.len()].copy_from_slice(keep);
                     fds[keep.len()] = writer.as_raw_fd();
                     close_all_except(&mut fds[..=keep.len()])?;

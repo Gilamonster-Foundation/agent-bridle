@@ -8,7 +8,7 @@ use super::{check, grant_private_mount, restrict, Fences};
 use std::ffi::CStr;
 use std::io;
 use std::ops::Range;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 /// The first 8 bytes of the startup report. The init and payload pids follow
 /// as native-endian `u32`s, and the record carries a pidfd for each.
@@ -207,7 +207,12 @@ unsafe fn spawn_members(
         // The launcher never opens a pidfd by a potentially recycled PID.
         let me = libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0u32) as i32;
         check(me)?;
-        send_rights(report.identity, b"I", &[me])?;
+        // Only this relay can publish. Concurrent launcher forks inherit
+        // neither the publisher nor an endpoint that can impersonate it.
+        let (decision, publisher) = credentialed_pair()?;
+        send_rights(report.identity, b"I", &[me, decision.as_raw_fd()])?;
+        let decision = decision.into_raw_fd();
+        let publisher = publisher.into_raw_fd();
         libc::close(me);
         libc::close(report.identity);
         // An explicit ignore or SA_NOCLDWAIT can discard a child's status
@@ -242,7 +247,8 @@ unsafe fn spawn_members(
         let init = fork_raw(&mut initfd).map_err(retry)?;
         if init == 0 {
             report.close_senders();
-            libc::close(report.decision);
+            libc::close(decision);
+            libc::close(publisher);
             run_init(lifeline[0], ready[1]);
             libc::_exit(1);
         }
@@ -259,15 +265,16 @@ unsafe fn spawn_members(
         };
         match payload {
             Ok(0) => {
-                report.close_senders(); // Neither endpoint reaches payload setup.
+                report.close_senders();
+                libc::close(publisher);
                 libc::close(initfd);
                 libc::close(lifeline[1]);
                 libc::close(gate[1]);
                 // The gate closes after publication or on relay death.
                 let permitted = matches!(read_byte(gate[0]), Ok(Some(b'G')))
                     && matches!(read_byte(gate[0]), Ok(None))
-                    && startup::payload_released(report.decision);
-                libc::close(report.decision);
+                    && startup::payload_released(decision);
+                libc::close(decision);
                 libc::close(gate[0]);
                 if !permitted {
                     return Err(io::Error::from_raw_os_error(libc::ECANCELED));
@@ -276,6 +283,7 @@ unsafe fn spawn_members(
                     .map_err(retry)?;
             }
             Ok(payload) => {
+                libc::close(decision);
                 libc::close(gate[0]);
                 let mut startup = setup_relay(&mut [
                     report.handles,
@@ -283,13 +291,14 @@ unsafe fn spawn_members(
                     payloadfd,
                     gate[1],
                     lifeline[1],
-                    report.status,
+                    report.control,
+                    publisher,
                 ])
                 .map_err(|_| startup::SETUP_FAILED)
                 .and_then(|()| {
                     send_startup(report.handles, [init, payload], [initfd, payloadfd])
                         .and_then(|()| send_byte(gate[1], b'G'))
-                        .and_then(|()| confirm(report.status))
+                        .and_then(|()| confirm(publisher))
                         .map_err(|_| startup::CANCELED)
                 });
                 libc::close(report.handles);
@@ -302,10 +311,12 @@ unsafe fn spawn_members(
                 let published = startup.is_ok();
                 if published {
                     libc::close(gate[1]);
-                    if !startup::await_acceptance(report.status, payloadfd) {
+                    libc::close(publisher);
+                    if !startup::await_acceptance(report.control, payloadfd) {
                         startup = Err(startup::CANCELED);
                     }
                 }
+                libc::close(report.control);
                 if startup.is_err() {
                     // Cancellation also works for a stopped payload.
                     if signal(payloadfd, libc::SIGKILL)
@@ -314,8 +325,6 @@ unsafe fn spawn_members(
                     {
                         teardown();
                     }
-                } else {
-                    libc::close(report.status);
                 }
                 let outcome = wait(payload, payloadfd, &mut teardown);
                 libc::close(payloadfd);
@@ -325,9 +334,9 @@ unsafe fn spawn_members(
                 if let Err(reason) = startup {
                     if !published {
                         libc::close(gate[1]);
+                        let _ = send_byte(publisher, reason);
+                        libc::close(publisher);
                     }
-                    let _ = send_byte(report.status, reason);
-                    libc::close(report.status);
                     libc::_exit(1);
                 }
                 finish(outcome);
