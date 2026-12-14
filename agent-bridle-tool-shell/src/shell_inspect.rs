@@ -740,7 +740,13 @@ fn inspect_simple_command(
                 CommandPrefixOrSuffixItem::Word(word)
                 | CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
                     inspect_word_constructs(word, true, options, depth, constructs, warnings)?;
-                    if let CommandPrefixOrSuffixItem::AssignmentWord(assignment, _) = item {
+                    // Brush reads a suffix word as an assignment only for a
+                    // declaration builtin; any other command gets an argument.
+                    if let (
+                        CommandPrefixOrSuffixItem::AssignmentWord(assignment, _),
+                        Some("declare" | "typeset" | "local" | "readonly" | "export"),
+                    ) = (item, resolved_program.as_deref())
+                    {
                         ensure_assignment_index_is_static(&assignment.name)?;
                     }
                     argv.push(word.value.clone());
@@ -825,8 +831,7 @@ fn inspect_non_argv_item(
 /// result as arithmetic, which expands it again, braces included. So the
 /// index must be static arithmetic, as a `${a[…]}` subscript must, and hold
 /// no `~`: the first expansion turns `~0`, `~+0` or `~-0` into the working
-/// directory, and the second runs any `$(…)` in its name. For simplicity a
-/// suffix word gets the check whatever its command.
+/// directory, and the second runs any `$(…)` in its name.
 fn ensure_assignment_index_is_static(name: &AssignmentName) -> Result<(), ShellInspectionError> {
     match name {
         AssignmentName::ArrayElementName(_, index) if index.contains('~') => {
@@ -3072,8 +3077,8 @@ mod tests {
     /// and in the four tilde rows in such a directory; `tests/brush_real.rs`
     /// runs rows 1, 3, 4 and 7 and a tilde row. So an index must be static
     /// arithmetic, as a `${a[…]}` subscript must, and hold no `~`; the last
-    /// two rows read runtime state. Before these fixes the inspector
-    /// approved every refused row.
+    /// row reads runtime state. Before these fixes the inspector approved
+    /// every refused row.
     #[test]
     fn assignment_indexes_must_be_static_arithmetic() {
         assert_index_verdicts(
@@ -3090,9 +3095,34 @@ mod tests {
                 "a[~-0]=1",
                 "a[~0/1]=1",
                 "a[i]=1",
-                "declare a[$i]=1",
             ],
-            &["a[0]=1", "a[1+2*3]=x", "a[0]+=$x", "declare a[2]=b"],
+            &["a[0]=1", "a[1+2*3]=x", "a[0]+=$x"],
+        );
+    }
+
+    /// A suffix word shaped like `name[i]=v` is an assignment only for a
+    /// declaration builtin. Any other command, in Brush and in bash, gets it
+    /// as a plain argument, as HTTPie's nested JSON and curl's form arrays
+    /// expect. Brush expands a declared index once and reads it as an
+    /// integer, but bash evaluates it as arithmetic, so a declared index
+    /// still gets the check.
+    #[test]
+    fn only_declaration_builtins_take_suffix_assignments() {
+        assert_index_verdicts(
+            &[
+                "declare a[$i]=1",
+                "typeset a[$i]=1",
+                "local a[$i]=1",
+                "readonly a[$i]=1",
+                "export a[$i]=1",
+                "declare a[~0]=1",
+            ],
+            &[
+                "declare a[2]=b",
+                "echo a[i]=1",
+                "http POST example.org/users user[name]=bob",
+                "curl -d user[name]=bob -d user[email]=b@example.org https://example.org/u",
+            ],
         );
     }
 
