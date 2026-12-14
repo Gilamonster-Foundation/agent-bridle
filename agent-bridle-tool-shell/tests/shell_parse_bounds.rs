@@ -1,9 +1,7 @@
-//! Parse bounds: no source within the shell inspector's bounds overflows a
-//! stack or runs the parser for seconds.
-//!
-//! A stack overflow aborts the whole process, so each deep source runs in a
-//! child process (this test binary again), and the parent asserts that the
-//! child exits.
+//! Parse bounds: every source within the shell inspector's bounds finishes
+//! without an abort. A stack overflow aborts the whole process, so each deep
+//! source runs in a child process (this test binary again), and the parent
+//! asserts that the child exits.
 #![cfg(feature = "brush")]
 
 use std::process::Command;
@@ -18,6 +16,9 @@ const BUDGET_REFUSAL: &str = "groups, expansions or compound commands";
 const SHAPE_ENV: &str = "SHELL_INSPECT_BOUNDS_SHAPE";
 const COUNT_ENV: &str = "SHELL_INSPECT_BOUNDS_COUNT";
 const CHILD: &str = "bounds_child";
+/// The hang guard: a child that has not printed its verdict after this long
+/// is killed and fails the test by the shape's name.
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// One shape per way brush-parser recurses, repeated `n` times.
 fn shape(name: &str, n: usize) -> String {
@@ -41,6 +42,9 @@ fn shape(name: &str, n: usize) -> String {
         "whiles" => format!("{}:{}", r("while :; do ", n), r("; done", n)),
         "fors" => format!("{}:{}", r("for x do ", n), r("; done", n)),
         "cases" => format!("{}:{}", r("case x in x) ", n), r(" ;; esac", n)),
+        // The P1 shape: the last item's body has no `;;`, so brush-parser
+        // parses every level's body twice.
+        "cases-no-semicolons" => format!("{}:{}{}", r("case x in x) ", n), ":", r("; esac", n)),
         "functions" => format!("{}:{}", r("f() { ", n), r("; }", n)),
         "coprocs" => format!("{}:", r("coproc ", n)),
         "test-negations" => format!("[[ {}x ]]", r("! ", n)),
@@ -57,7 +61,7 @@ fn shape(name: &str, n: usize) -> String {
     }
 }
 
-const SHAPES: [&str; 26] = [
+const SHAPES: [&str; 27] = [
     "substitutions",
     "parameters",
     "legacy-arithmetic",
@@ -73,6 +77,7 @@ const SHAPES: [&str; 26] = [
     "whiles",
     "fors",
     "cases",
+    "cases-no-semicolons",
     "functions",
     "coprocs",
     "test-negations",
@@ -144,25 +149,40 @@ fn bounds_child() {
     println!("verdict: {verdict}");
 }
 
-/// Runs `bounds_child` on `name` ×`count` and returns its verdict.
+/// Runs `bounds_child` on `name` ×`count` and returns its verdict. A child
+/// still running after [`HANG_GUARD`] is killed and fails the test with the
+/// shape's name, so a hang fails CI instead of hanging it.
 fn verdict_in_child(name: &str, count: usize) -> String {
-    let output = Command::new(std::env::current_exe().expect("this test binary"))
+    let mut child = Command::new(std::env::current_exe().expect("this test binary"))
         .args(["--ignored", "--exact", CHILD, "--nocapture"])
         .env(SHAPE_ENV, name)
         .env(COUNT_ENV, count.to_string())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .expect("run the child");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait().expect("poll the child") {
+            Some(status) => break status,
+            None if started.elapsed() >= HANG_GUARD => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("`{name}` ×{count} hung: no verdict within {HANG_GUARD:?}");
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        use std::io::Read;
+        let _ = pipe.read_to_string(&mut stdout);
+    }
     let verdict = stdout
         .lines()
         .find_map(|line| line.strip_prefix("verdict: "));
     match verdict {
-        Some(verdict) if output.status.success() => verdict.to_owned(),
-        _ => panic!(
-            "`{name}` ×{count} did not finish: {}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        ),
+        Some(verdict) if status.success() => verdict.to_owned(),
+        _ => panic!("`{name}` ×{count} did not finish: {status}\n{stdout}"),
     }
 }
 
@@ -235,6 +255,149 @@ fn open_groups_are_refused_before_parsing() {
     }
     let error = inspect_shell(&open(8)).expect_err("unclosed groups");
     assert!(error.message().contains("malformed"), "{error}");
+}
+
+/// brush-parser parses a `case` item's body twice when the item ends in
+/// nothing (no `;;`, legal sh), so each nesting level doubles the work: the
+/// shape below at depth 24 took 42.7 s in a release build, inside every bound.
+#[test]
+fn nested_cases_are_refused_before_parsing() {
+    let open = |count: usize| format!("{}x", "case x in x) ".repeat(count));
+    let refused = |source: &str, needle: &str| {
+        let error = inspect_shell(source).expect_err("past the case bound");
+        assert!(error.message().contains(needle), "{source:?}: {error}");
+    };
+    // Five nested cases pass the case bound itself.
+    refused(&open(5), "more than 4 nested `case`");
+    // Four cases inside five open `(` pass the joint bound.
+    refused(
+        &format!("{}{}", "( ".repeat(5), "case x in x) ".repeat(4)),
+        "nests `case` and `(`",
+    );
+    // The `(x)` pattern spelling counts.
+    refused(
+        &format!("{}x", "case x in (x) ".repeat(5)),
+        "more than 4 nested `case`",
+    );
+    // `: esac` is not command position and closes nothing, so a counter that
+    // closed on it would wrongly accept the source below.
+    refused(
+        &format!(
+            "{}{}",
+            "case x in x) : esac ".repeat(5),
+            "case x in x) : esac ".repeat(4)
+        ),
+        "more than 4 nested `case`",
+    );
+    // Four nested cases are merely malformed, not refused by the bound.
+    let error = inspect_shell(&open(4)).expect_err("unclosed cases");
+    assert!(error.message().contains("malformed"), "{error}");
+    // Cases closed before the next opens never pile up: the source parses
+    // past the bound and fails only later, on the unclosed group, as a
+    // malformed source, never with a case refusal.
+    let source = "case x in x) : ;; esac; case x in x) : ;; esac; ( x";
+    let error = inspect_shell(source).expect_err("unclosed group");
+    assert!(
+        !error.message().contains("nested `case`"),
+        "{source:?}: {error}"
+    );
+}
+
+/// Only a case's `in` or a `;;` starts a pattern, every `(` counts, and a
+/// pattern's `)` closes only the pattern's own leading `(`. So no `in` and no
+/// pattern can hide an open group from the `(` bound: when an argument `in`
+/// stopped `(` being counted, `case x in x) echo in; ` and `( ` ×24 took
+/// 1.6 s to parse in a release build, doubling with each `(`.
+#[test]
+fn case_patterns_hide_no_open_group() {
+    let refused = |source: &str, needle: &str| {
+        let error = inspect_shell(source).expect_err("past a bound");
+        assert!(error.message().contains(needle), "{source:?}: {error}");
+    };
+    let groups = "( ".repeat(9);
+    // An argument `in`, or a loop's `in`, starts no pattern.
+    refused(&format!("case x in x) echo in; {groups}:"), "nests `(`");
+    refused(
+        &format!("case x in x) for i in a; do {groups}:"),
+        "nests `(`",
+    );
+    // Each `(` in a pattern counts.
+    refused(&format!("case x in {groups}x) : ;; esac"), "nests `(`");
+    // A later pattern's `)` closes no group opened before the case.
+    refused(
+        &format!("{}case x in a) ;; b) ;; c) ( ( :", "( ".repeat(7)),
+        "nests `(`",
+    );
+    // `case WORD`, newlines, then `in` opens a case too.
+    refused(
+        &format!("{}x", "case x\nin x) ".repeat(5)),
+        "more than 4 nested `case`",
+    );
+    // Patterns with a leading `(` and subshell bodies pile nothing up, and an
+    // `esac` in pattern position closes its case.
+    let bound = |source: &str| {
+        inspect_shell(source)
+            .err()
+            .map(|error| error.message().to_owned())
+            .filter(|message| message.contains("nests") || message.contains("nested `case`"))
+    };
+    let items = "(a) ( : ) ;; ".repeat(20);
+    assert_eq!(bound(&format!("case x in {items}esac")), None);
+    assert_eq!(bound(&"case x in esac; ".repeat(6)), None);
+}
+
+/// brush-parser reads `esac` as a plain word wherever a word fits, and such
+/// an `esac` closes no case. When the scan closed a case on each shape
+/// below, twenty nested cases took 4.0 to 11.3 s to parse in a release
+/// build, the time doubling with each case.
+#[test]
+fn esac_read_as_a_word_closes_no_case() {
+    for item in [
+        "esac) ",                // a pattern
+        "x|esac) ",              // a later pattern alternative
+        "(esac) ",               // a pattern after its `(`
+        "a) ;; esac) ",          // a pattern after `;;`
+        "x) : > esac; ",         // a redirection target
+        "x) : <(:) esac; ",      // an argument after a process substitution
+        "x) a=(x\nesac); ",      // an array element
+        "x) (( 1 & esac )); ",   // arithmetic
+        "x) [[ x &&\nesac ]]; ", // a test operand
+        "x) [[\nesac ]]; ",      // a test operand after `[[`
+        "x) [[ !\nesac ]]; ",    // a test operand after `!`
+    ] {
+        let source = format!("{}x", format!("case x in {item}").repeat(5));
+        let error = inspect_shell(&source).expect_err("past the case bound");
+        assert!(
+            error.message().contains("more than 4 nested `case`"),
+            "{source:?}: {error}"
+        );
+    }
+    // The usual ways to end a case still close it, so six in a row pass the
+    // case bound.
+    for closed in [
+        "case x in a) :\nesac\n",
+        "case x in a) : ;; esac; ",
+        "case x in a) :; esac; ",
+        "case x in a) : & esac; ",
+        "case x in a) :;\nesac\n",
+        "case x in a) : &\nesac\n",
+        "case x in a) ( : )\nesac\n",
+        "case x in a) [[ x ]]\nesac\n",
+        "case x in\nesac\n",
+        "( case x in a) :; esac )\n",
+    ] {
+        let source = closed.repeat(6);
+        let verdict = inspect_shell(&source)
+            .err()
+            .map(|error| error.message().to_owned());
+        assert!(
+            !verdict
+                .as_deref()
+                .unwrap_or_default()
+                .contains("nested `case`"),
+            "{source:?}: {verdict:?}"
+        );
+    }
 }
 
 /// Inside `$(`, a comment or a here-document hides a `)` from brush-parser,
