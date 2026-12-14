@@ -47,7 +47,7 @@ chmod +x "$tmp/read-error/tr"
 
 for format in sha1 sha256; do
     repo="$tmp/$format.git"
-    git init --quiet --bare --template= --object-format="$format" "$repo"
+    git init --quiet --bare --template= --initial-branch=fixture --object-format="$format" "$repo"
     width=40 other_width=64
     if [[ $format == sha256 ]]; then
         width=64 other_width=40
