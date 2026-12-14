@@ -162,6 +162,26 @@ pub(super) fn private_pids(fallback: &Fences, report: i32, argv: &Range<usize>) 
         // A separate call from the combined unshare, so a kernel or filter
         // that refuses only PID namespaces fails here and nowhere else.
         check(libc::unshare(libc::CLONE_NEWPID))?;
+        spawn_members(
+            report,
+            |lifeline, ready| init_main(lifeline, ready, fallback, argv),
+            |keep| {
+                harden(fallback)?;
+                close_all_except(keep)
+            },
+        )
+    }
+}
+
+/// Start and supervise the two children. Only init runs `run_init`; only
+/// the relay installs its own fences and sweeps its descriptor table.
+unsafe fn spawn_members(
+    report: i32,
+    run_init: impl FnOnce(i32, i32),
+    setup_relay: impl FnOnce(&mut [i32]) -> io::Result<()>,
+) -> io::Result<()> {
+    // SAFETY: called in the single-threaded pre-exec child.
+    unsafe {
         let mut lifeline = [0; 2];
         let mut ready = [0; 2];
         check(libc::pipe2(lifeline.as_mut_ptr(), libc::O_CLOEXEC))?;
@@ -170,7 +190,8 @@ pub(super) fn private_pids(fallback: &Fences, report: i32, argv: &Range<usize>) 
         let init = fork_raw(&mut initfd)?;
         if init == 0 {
             libc::close(report); // First syscall after clone: init can never report.
-            init_main(lifeline[0], ready[1], fallback, argv);
+            run_init(lifeline[0], ready[1]);
+            libc::_exit(1);
         }
         libc::close(lifeline[0]);
         libc::close(ready[1]);
@@ -209,7 +230,7 @@ pub(super) fn private_pids(fallback: &Fences, report: i32, argv: &Range<usize>) 
                     reap(init);
                     libc::_exit(1);
                 }
-                relay_main(init, payload, lifeline[1], fallback)
+                relay_main(init, payload, lifeline[1], setup_relay)
             }
             Err(error) => {
                 libc::close(initfd);
@@ -300,7 +321,7 @@ unsafe fn init_main(lifeline: i32, ready: i32, fallback: &Fences, argv: &Range<u
             std::ptr::write_bytes(argv.start as *mut u8, 0, argv.end - argv.start);
             // The kernel reaps init's children, adopted orphans included.
             check(disposition(libc::SIGCHLD, libc::SIG_IGN))?;
-            close_all_except(lifeline.min(ready), lifeline.max(ready))
+            close_all_except(&mut [lifeline, ready])
         })();
         if hardened.is_err() || libc::write(ready, b"R".as_ptr().cast(), 1) != 1 {
             libc::_exit(1);
@@ -325,19 +346,13 @@ unsafe fn relay_main(
     init: libc::pid_t,
     payload: libc::pid_t,
     lifeline: i32,
-    fallback: &Fences,
+    setup_relay: impl FnOnce(&mut [i32]) -> io::Result<()>,
 ) -> ! {
     const UNCONFINED: &[u8] = b"Build supervisor could not be confined; build stopped.\n";
     // SAFETY: raw syscalls only; the fences were prepared before fork.
     unsafe {
-        if harden(fallback).is_err() {
-            // Exiting closes the lifeline: init exits and the payload with it.
+        if setup_relay(&mut [lifeline]).is_err() {
             libc::write(2, UNCONFINED.as_ptr().cast(), UNCONFINED.len());
-            libc::_exit(1);
-        }
-        // Drops std's exec-status pipe, so `spawn` returns at the payload's
-        // exec, and this process's copies of the delegated stdio.
-        if close_all_except(lifeline, lifeline).is_err() {
             libc::_exit(1);
         }
         let mut status = 0;
@@ -443,8 +458,8 @@ unsafe fn disposition(signal: i32, handler: libc::sighandler_t) -> i32 {
     }
 }
 
-/// Close every descriptor except `low` and `high` (`low <= high`).
-unsafe fn close_all_except(low: i32, high: i32) -> io::Result<()> {
+/// Close the gaps between the descriptors this supervisor still owns.
+unsafe fn close_all_except(keep: &mut [i32]) -> io::Result<()> {
     let close = |first: i64, last: i64| {
         if first > last {
             return Ok(());
@@ -454,9 +469,13 @@ unsafe fn close_all_except(low: i32, high: i32) -> io::Result<()> {
             unsafe { libc::syscall(libc::SYS_close_range, first as u32, last as u32, 0u32) } as i32,
         )
     };
-    close(0, i64::from(low) - 1)?;
-    close(i64::from(low) + 1, i64::from(high) - 1)?;
-    close(i64::from(high) + 1, i64::from(u32::MAX))
+    keep.sort_unstable();
+    let mut first = 0;
+    for &mut fd in keep {
+        close(first, i64::from(fd) - 1)?;
+        first = i64::from(fd) + 1;
+    }
+    close(first, i64::from(u32::MAX))
 }
 
 unsafe fn reap(pid: libc::pid_t) {
@@ -542,3 +561,6 @@ mod tests {
         assert_eq!(words.iter().filter(|word| **word != 0).count(), 1);
     }
 }
+
+#[cfg(test)]
+mod startup_tests;
