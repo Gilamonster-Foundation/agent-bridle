@@ -25,7 +25,7 @@ pub struct BrokerCommand {
     pub original_command: OsString,
     /// Argument zero presented to the native program.
     pub argv0: OsString,
-    /// Exact argument boundaries, excluding argv[0].
+    /// Exact argument boundaries, excluding `argv[0]`.
     pub args: Vec<OsString>,
     /// Explicit exported environment; the embedder MUST NOT inherit ambient
     /// environment entries.
@@ -127,7 +127,7 @@ pub trait BrokerSession: Send + Sync {
 
 /// Host preparation for a selected native command.
 ///
-/// The embedder MUST preserve program, cwd, argv[0], and stdio, and recheck the
+/// The embedder MUST preserve program, cwd, `argv[0]`, and stdio, and recheck the
 /// resulting command and explicit descriptor delegation against the final
 /// execution policy before spawn. It MUST retain the callback session through
 /// owner cleanup. These obligations are not implemented by this data type.
