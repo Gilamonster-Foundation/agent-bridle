@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
+#[path = "common/probe_report.rs"]
+mod probe_report;
+
+use probe_report::parse_probe_report;
+
 use agent_bridle_fdguard as guard;
 
 /// Every errno from 0 to 4095, plus errors without an OS code, pins the exact refusal set.
@@ -278,6 +283,15 @@ fn install(cmd: &mut Command, guard: Guard) {
 
 /// Re-run this binary on the entrypoint under `guard`; `true` if the child saw `fd` open.
 fn child_sees(fd: libc::c_int, guard: Guard) -> bool {
+    child_sees_report(fd, child_sees_reported(fd, guard))
+}
+
+/// The child's stdout, exit status, and stderr after its exit status and
+/// completion marker passed.
+fn child_sees_reported(
+    fd: libc::c_int,
+    guard: Guard,
+) -> (String, std::process::ExitStatus, String) {
     let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
     cmd.args([
         "--exact",
@@ -291,14 +305,36 @@ fn child_sees(fd: libc::c_int, guard: Guard) -> bool {
     .stderr(Stdio::piped());
     install(&mut cmd, guard);
     let out = cmd.output().expect("run the probe child");
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
         out.status.success() && text.contains("PROBE_DONE"),
         "{guard:?}: expected a successful probe and PROBE_DONE ({}).\nstdout:\n{text}\nstderr:\n{}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    text.contains(&format!("FDPROBE {fd} open"))
+    (
+        text,
+        out.status,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Parse the child's report for the requested `fd`; `true` if the child saw it open.
+/// A report the parser rejects fails the test with the child's exit status and
+/// both streams, never passes silently.
+fn child_sees_report(
+    fd: libc::c_int,
+    reported: (String, std::process::ExitStatus, String),
+) -> bool {
+    let (text, status, stderr) = reported;
+    parse_probe_report(&text, &[fd])
+        .unwrap_or_else(|err| {
+            panic!(
+                "incomplete probe report ({err}) ({status}).\nstdout:\n{text}\nstderr:\n{stderr}"
+            )
+        })
+        .get(&fd)
+        .is_some_and(Option::is_some)
 }
 
 /// An inheritable duplicate of `file`, placed at least 32 above the sampled maximum so that the
