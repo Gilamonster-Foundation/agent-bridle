@@ -219,11 +219,12 @@ impl BrushShellTool {
     /// prints. It must be absolute; with a relative `dir` nothing changes. When a
     /// command's program resolves to a locator stub (`/usr/bin/git` typed out, or
     /// a bare `git` that PATH finds there), the worker starts the same-named tool
-    /// from `dir` instead, if the exec grant admits it. The stub only forwards to
-    /// that tool, and often cannot do so inside the fence: it needs a per-user
-    /// cache, and sometimes `xcodebuild`, that the fence may hide. The engine
-    /// never discovers the directory itself; the host supplies it, and without
-    /// one every command is unchanged.
+    /// from `dir` instead, if the exec grant admits it. The stub forwards to the
+    /// selected toolchain's tool, which for `git` and `python3` is the one in
+    /// `dir`, and often cannot do so inside the fence: it needs a per-user cache,
+    /// and sometimes `xcodebuild`, that the fence may hide. The engine never
+    /// discovers the directory itself; the host supplies it, and without one
+    /// every command is unchanged.
     #[must_use]
     pub fn with_launcher_image_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.launcher_image_dir = Some(dir);
