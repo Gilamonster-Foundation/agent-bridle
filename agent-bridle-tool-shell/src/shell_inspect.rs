@@ -1665,8 +1665,17 @@ pub(crate) fn static_shell_word(
     word: &Word,
     options: &ParserOptions,
 ) -> Result<String, ShellInspectionError> {
-    ensure_nesting_is_bounded(&word.value, Reading::Braces)?;
-    if may_contain_brace_expansion(&word.value)
+    // `{` nests only where brace expansion reads the word.
+    let braces = may_contain_brace_expansion(&word.value);
+    ensure_nesting_is_bounded(
+        &word.value,
+        if braces {
+            Reading::Braces
+        } else {
+            Reading::Word
+        },
+    )?;
+    if braces
         && word::parse_brace_expansions(&word.value, options)
             .map_err(|error| {
                 ShellInspectionError::new(format!(
@@ -3278,10 +3287,11 @@ mod tests {
         assert!(error.message().contains("nests too deeply"), "{error}");
     }
 
-    /// The scan counts only the nesting brush-parser parses. It takes a
-    /// here-document body whole and reads an assignment's index only up to
-    /// its `]`, and its word grammar never nests `{`. #557 refused each of
-    /// these as nesting too deeply.
+    /// The scan skips three kinds of nesting that brush-parser does not
+    /// parse: it takes a here-document body whole, reads an assignment's
+    /// index only up to its `]`, and weighs `{` only where brace expansion
+    /// can read the word, since the word grammar never nests `{`. #557
+    /// refused each of these, the last as a dynamic `printf` format.
     #[test]
     fn nesting_that_brush_parser_does_not_parse_is_admitted() {
         let refused: Vec<_> = [
@@ -3292,6 +3302,7 @@ mod tests {
             r#"kubectl patch deployment web -p '{"spec":{"template":{"spec":{"containers":[{"name":"web","resources":{"limits":{"memory":"1Gi"}}}]}}}}'"#,
             "jq '{a:{b:{c:{d:{e:{f:{g:1}}}}}}}' data.json",
             r#"p='{"a":{"b":{"c":{"d":{"e":{"f":{"g":1}}}}}}}'"#,
+            r#"printf '{"a":{"b":{"c":{"d":{"e":{"f":{"g":"%s"}}}}}}}\n' v"#,
         ]
         .into_iter()
         .filter_map(|source| inspect_shell(source).err().map(|e| format!("{source:?}: {e}")))
