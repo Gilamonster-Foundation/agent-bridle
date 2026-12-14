@@ -45,7 +45,7 @@ pub struct BuildPreparation {
     /// The private PID namespace's startup report; `None` when the fallback
     /// was chosen before fork.
     #[cfg(target_os = "linux")]
-    pub(crate) report: Option<std::os::fd::OwnedFd>,
+    pub(crate) report: Option<agent_bridle_fdguard::build_isolation::StartupReport>,
     #[cfg(target_os = "linux")]
     pub(crate) shutdown: std::os::unix::net::UnixStream,
 }

@@ -45,54 +45,66 @@ impl Drop for BuildNamespace {
 }
 
 impl BuildNamespace {
-    /// Finish a private spawn only with a validated report. On error the
-    /// caller must regain control only after its relay has been reaped.
-    pub(super) fn from_spawn(
-        child: &std::process::Child,
-        isolation: super::BuildIsolation,
-        report: Option<OwnedFd>,
-        shutdown: std::os::unix::net::UnixStream,
-    ) -> io::Result<Option<Self>> {
-        if isolation != super::BuildIsolation::Private {
-            return Ok(None);
+    /// Resolve the startup channel before spawning. A private attempt keeps
+    /// cancellation and its relay through the caller's member validation.
+    pub(super) fn spawn(
+        mut cmd: std::process::Command,
+        prepared: crate::sandbox::BuildPreparation,
+        validate: impl FnOnce(OwnedFd, u32) -> io::Result<(OwnedFd, OwnedFd, u32)>,
+    ) -> io::Result<(std::process::Child, Option<Self>, Vec<u8>)> {
+        use agent_bridle_fdguard::build_isolation::{FALLBACK, RETRY_DENY_ALL};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        if !prepared.fallback.load(Relaxed) {
+            let report = prepared
+                .report
+                .ok_or_else(|| io::Error::other("private build has no startup report"))?;
+            match cmd.spawn() {
+                Ok(child) => {
+                    drop(cmd); // Close the launcher's relay endpoints before validation.
+                    let banner = report.private_banner().to_vec();
+                    let (child, members) = report.accept_release(child, validate)?;
+                    let namespace = Self::finish_startup(
+                        &child,
+                        members,
+                        prepared.shutdown,
+                        PrivateRelay::acquire,
+                    )?;
+                    return Ok((child, Some(namespace), banner));
+                }
+                Err(e) if e.raw_os_error() == Some(RETRY_DENY_ALL) => {
+                    prepared.fallback.store(true, Relaxed)
+                }
+                Err(e) => return Err(e),
+            }
         }
-        Self::finish_startup(child, report, shutdown, PrivateRelay::acquire)
+        Ok((cmd.spawn()?, None, FALLBACK.as_bytes().to_vec()))
     }
 
+    /// Attach the spawning thread's relay handle to the accepted members. If
+    /// none can be acquired, end the namespace and collect the relay first.
     fn finish_startup(
         child: &std::process::Child,
-        report: Option<OwnedFd>,
+        (init, payload, payload_pid): (OwnedFd, OwnedFd, u32),
         shutdown: std::os::unix::net::UnixStream,
         acquire: impl FnOnce(&std::process::Child) -> io::Result<PrivateRelay>,
-    ) -> io::Result<Option<Self>> {
-        let members = report
-            .ok_or_else(|| io::Error::other("private build has no startup report"))
-            .and_then(|report| Self::receive(report, child.id()));
-        match (acquire(child), members) {
-            (Ok(relay), Ok((init, payload, payload_pid))) => Ok(Some(Self {
+    ) -> io::Result<Self> {
+        match acquire(child) {
+            Ok(relay) => Ok(Self {
                 relay,
                 _shutdown: shutdown,
                 init,
                 payload,
                 payload_pid,
                 waited: AtomicBool::new(false),
-            })),
-            (Ok(relay), Err(error)) => {
-                let _ = relay.signal(Signal::KILL);
-                let _ = relay.into_collector().collect(false);
-                Err(error)
-            }
-            (Err(error), members) => {
+            }),
+            Err(error) => {
                 // The socket was paired before spawn. EOF at init ends the
                 // namespace and releases the relay's payload wait, even if
-                // neither the report nor the relay descriptor is usable.
+                // the relay descriptor is unusable.
                 let _ = shutdown.shutdown(std::net::Shutdown::Write);
-                // Collection may already have happened. If the descriptor
-                // could not be opened, the authenticated init still owns
-                // teardown. Only collect children of this spawning thread.
-                if let Ok((init, _, _)) = members {
-                    let _ = rustix::process::pidfd_send_signal(init, Signal::KILL);
-                }
+                let _ = rustix::process::pidfd_send_signal(&init, Signal::KILL);
+                // Only collect children of this spawning thread.
                 let _ = rustix::io::retry_on_intr(|| {
                     waitid(
                         WaitId::Pid(rustix::process::Pid::from_child(child)),
@@ -113,7 +125,7 @@ impl BuildNamespace {
     /// spawned child's pid. The record was sent before the spawn could return,
     /// so the nonblocking reads reject a missing record or an extra packet
     /// queued at inspection time. A concurrently forked sender may remain open.
-    fn receive(channel: OwnedFd, relay: u32) -> io::Result<(OwnedFd, OwnedFd, u32)> {
+    pub(super) fn receive(channel: OwnedFd, relay: u32) -> io::Result<(OwnedFd, OwnedFd, u32)> {
         rustix::io::ioctl_fionbio(&channel, true)?;
         let mut bytes = [0u8; 17];
         let record = agent_bridle_fdguard::receive_message(channel.as_fd(), &mut bytes)?;
@@ -283,6 +295,9 @@ fn validate_report(
     }
     Ok(pids)
 }
+
+#[cfg(all(test, feature = "linux-landlock"))]
+mod validation_tests;
 
 #[cfg(test)]
 mod tests {
@@ -614,13 +629,25 @@ mod tests {
         assert_eq!(observer.try_wait().unwrap(), Some(status));
     }
 
-    /// #574: simultaneous report and pidfd refusal must stop a pending relay
-    /// before waiting. The independent writer releases it on regression.
+    /// #574: a relay handle refused after acceptance must end the namespace
+    /// and collect the relay before returning. The independent writer
+    /// releases the stand-in relay on regression.
     #[test]
-    fn joint_startup_refusal_stops_the_pending_relay() {
+    fn relay_handle_refusal_stops_the_accepted_relay() {
         use std::os::unix::net::UnixStream;
+        use std::os::unix::process::ExitStatusExt;
         let (input, stop) = UnixStream::pair().unwrap();
         let rescue = stop.try_clone().unwrap();
+        // A stand-in init, whose handle must receive the kill.
+        let mut init = Owned(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let pid = rustix::process::Pid::from_child(&init.0);
+        let handle = || rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty());
+        let members = (handle().unwrap(), handle().unwrap(), init.0.id());
         let (done, result) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
@@ -628,7 +655,7 @@ mod tests {
                     .stdin(OwnedFd::from(input))
                     .spawn()
                     .unwrap();
-                let failure = BuildNamespace::finish_startup(&child, None, stop, |_| {
+                let failure = BuildNamespace::finish_startup(&child, members, stop, |_| {
                     Err(io::Error::from_raw_os_error(libc::EMFILE))
                 })
                 .unwrap_err();
@@ -648,6 +675,12 @@ mod tests {
                 "refusal waited for an independent release"
             );
         });
+        let status = init.0.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(rustix::process::Signal::KILL.as_raw()),
+            "the accepted namespace's init was not killed"
+        );
     }
 
     fn killed(child: &mut Owned) -> bool {
@@ -696,39 +729,25 @@ mod tests {
         );
     }
 
-    /// Private startup must refuse a missing or invalid record and reap its
-    /// relay before returning. An open stdin keeps this stand-in relay live.
-    fn assert_report_refusal(report: Option<OwnedFd>, kind: io::ErrorKind) {
-        let (input, shutdown) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut relay = std::process::Command::new("cat")
-            .stdin(OwnedFd::from(input))
-            .spawn()
-            .unwrap();
-        let result = BuildNamespace::from_spawn(
-            &relay,
-            super::super::BuildIsolation::Private,
-            report,
-            shutdown.try_clone().unwrap(),
-        );
-        let reaped = matches!(relay.try_wait(), Err(e) if e.raw_os_error() == Some(libc::ECHILD));
-        if !reaped {
-            shutdown.shutdown(std::net::Shutdown::Write).unwrap();
-            let _ = relay.wait();
-        }
-        assert_eq!(result.unwrap_err().kind(), kind);
-        assert!(reaped, "the refused relay was not reaped");
+    #[test]
+    fn private_spawn_without_report_refuses_before_starting_the_command() {
+        let prepared = crate::sandbox::BuildPreparation {
+            fallback: std::sync::Arc::new(AtomicBool::new(false)),
+            report: None,
+            shutdown: std::os::unix::net::UnixStream::pair().unwrap().0,
+        };
+        // An attempted spawn would fail with NotFound.
+        let cmd = std::process::Command::new("/absent-private-build-command");
+        let error = BuildNamespace::spawn(cmd, prepared, BuildNamespace::receive).unwrap_err();
+        assert_eq!(error.to_string(), "private build has no startup report");
     }
 
     #[test]
-    fn private_spawn_without_report_reaps_relay() {
-        assert_report_refusal(None, io::ErrorKind::Other);
-    }
-
-    #[test]
-    fn private_spawn_with_malformed_report_reaps_relay() {
+    fn private_spawn_refuses_a_malformed_member_report() {
         let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
         sender.send(b"invalid").unwrap();
-        assert_report_refusal(Some(receiver.into()), io::ErrorKind::InvalidData);
+        let error = BuildNamespace::receive(receiver.into(), std::process::id()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     /// The wait reports a live init as an expired bound, never as gone, and
@@ -823,11 +842,18 @@ mod tests {
                 Some(start) => register_pipes_with(
                     relay,
                     crate::SandboxKind::None,
+                    Vec::new(),
                     None,
                     Some(namespace),
                     start,
                 ),
-                None => register_pipes(relay, crate::SandboxKind::None, None, Some(namespace)),
+                None => register_pipes(
+                    relay,
+                    crate::SandboxKind::None,
+                    Vec::new(),
+                    None,
+                    Some(namespace),
+                ),
             }
         })
         .expect("pipe registration exceeded the fixture hang guard");
