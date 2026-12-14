@@ -1,41 +1,46 @@
 #!/usr/bin/env bash
-# At a single unpublished version, core must see the second fdguard tarball.
-# Run the actual package verifier. Stub only the crates.io lookup so the test
-# also runs offline with an empty Cargo home.
+# Core must compile against this invocation's packaged fdguard, including when
+# a file-backed registry offers another compatible copy. No network is needed.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-justfile=$PWD/justfile
-tmp=$(mktemp -d)
+TMPDIR=$(CDPATH='' cd -P -- "${TMPDIR:-/tmp}" >/dev/null && pwd -P)
+export TMPDIR
+repo=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." >/dev/null && pwd -P)
+tmp=$(mktemp -d "$TMPDIR/bridle-publish-test.XXXXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-tmp=$(cd "$tmp" && pwd)
-export CARGO_NET_OFFLINE=true CARGO_TERM_COLOR=never
-REAL_CARGO=$(command -v cargo)
-export REAL_CARGO
-mkdir -p "$tmp/bin"
-cat > "$tmp/bin/cargo" <<'CARGO'
-#!/usr/bin/env bash
-if [[ $1 == publish ]]; then
-    [[ " $* " == *" --dry-run "* ]] || exit 2
-    echo 'no matching package named agent-bridle-fdguard' >&2
-    exit 101
-fi
-exec "${REAL_CARGO:?}" "$@"
-CARGO
-chmod +x "$tmp/bin/cargo"
-export PATH="$tmp/bin:$PATH"
+export CARGO_TERM_COLOR=never
 
-if (( $# == 0 )); then set -- env config split; fi
+if (( $# == 0 )); then
+    # Invoke the public script from outside the checkout with a relative TMPDIR.
+    mkdir "$tmp/caller temp"
+    (cd "$tmp" && TMPDIR='caller temp' CDPATH=. bash "$repo/scripts/test-publish-check.sh" env)
+    rmdir "$tmp/caller temp"
+    set -- config split
+fi
+
+# Keep the production version operator when mapping the dependency to the tiny
+# fixture. A change from exact to caret must exercise Cargo's real resolver.
+requirement=$(sed -n 's/^agent-bridle-fdguard = { version = "\([^"]*\)".*/\1/p' "$repo/Cargo.toml")
+[[ -n $requirement ]]
+fixture_requirement=${requirement%%[0-9]*}0.1.1
+
 for layout in "$@"; do
     fixture=$(mktemp -d "$tmp/fixture.XXXXXXXXXX")
     cd "$fixture"
-    mkdir -p .cargo {core,fdguard}/src
-    cp "$justfile" justfile
+    mkdir -p .cargo {core,fdguard}/src registry/index/ag/en 'recipe temp'
+    cp "$repo/justfile" justfile
     export CARGO_HOME="$PWD/cargo home"
     unset CARGO_BUILD_TARGET_DIR CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
+    package_tmp="$PWD/recipe temp"
     case "$layout" in
-        env) export CARGO_TARGET_DIR="$PWD/caller target" ;;
-        config) printf '[build]\ntarget-dir = "caller target"\n' > .cargo/config.toml ;;
+        env)
+            published=0.1.2
+            export CARGO_TARGET_DIR="$PWD/caller target" ;;
+        config)
+            published=0.1.1
+            printf '[build]\ntarget-dir = "caller target"\n' > .cargo/config.toml ;;
         split)
+            package_tmp='recipe temp'
+            published=''
             export CARGO_BUILD_TARGET_DIR="$PWD/caller target"
             printf '[build]\nbuild-dir = "caller build"\n' > .cargo/config.toml ;;
         *) echo "unknown target layout: $layout" >&2; exit 2 ;;
@@ -49,28 +54,72 @@ TOML
         cat > "$crate/Cargo.toml" <<TOML
 [package]
 name = "agent-bridle-$crate"
-version = "0.0.1"
+version = "0.1.1"
 edition = "2021"
 description = "Package verification fixture"
 license = "MIT"
 TOML
     done
-    cat >> core/Cargo.toml <<'TOML'
-[dependencies]
-agent-bridle-fdguard = { version = "=0.0.1", path = "../fdguard" }
-TOML
     echo 'pub const REVISION: usize = 1;' > fdguard/src/lib.rs
+    touch core/src/lib.rs
+
+    # Model three registry states: a newer compatible release, the workspace
+    # release, or no release. Only the file-backed index and archive are read.
+    if [[ -n $published ]]; then
+        cp core/Cargo.toml core-local.toml
+        printf '\n[dependencies]\nagent-bridle-fdguard = { version = "=%s", path = "../fdguard" }\n' \
+            "$published" >> core/Cargo.toml
+        cp fdguard/Cargo.toml fdguard-local.toml
+        sed "s/^version = .*/version = \"$published\"/" fdguard-local.toml > fdguard/Cargo.toml
+        if ! cargo package --workspace --offline --allow-dirty --target-dir "$PWD/seed-target" > seed.log 2>&1; then
+            cat seed.log >&2
+            exit 1
+        fi
+        mv fdguard-local.toml fdguard/Cargo.toml
+        mv core-local.toml core/Cargo.toml
+        seed="$PWD/seed-target/package/tmp-registry"
+        cp "$seed/agent-bridle-fdguard-$published.crate" registry/
+        cp "$seed/index/ag/en/agent-bridle-fdguard" registry/index/ag/en/
+    fi
+    # Cargo's file URL includes native drive letters and escapes path bytes.
+    cargo generate-lockfile --offline
+    fdguard_id=$(cargo pkgid --offline -p agent-bridle-fdguard)
+    fixture_url=${fdguard_id%/fdguard#*}
+    registry_url="${fixture_url#path+}/registry"
+    printf '{"dl":"%s/{crate}-{version}.crate","api":"%s"}\n' "$registry_url" "$registry_url" > registry/index/config.json
+    (
+        cd ./registry/index
+        while IFS= read -r var; do unset "$var"; done < <(git rev-parse --local-env-vars)
+        git -c init.defaultBranch=fixture init -q
+        git add .
+        git -c core.hooksPath=/dev/null -c commit.gpgSign=false -c user.name=Fixture \
+            -c user.email=user@example.com commit -qm fixture
+    )
+    cat >> .cargo/config.toml <<TOML
+[registry]
+default = "fixture"
+[registries.fixture]
+index = "$registry_url/index"
+TOML
+    cat >> core/Cargo.toml <<TOML
+[dependencies]
+agent-bridle-fdguard = { version = "$fixture_requirement", path = "../fdguard", registry = "fixture" }
+TOML
     echo 'const _: () = assert!(agent_bridle_fdguard::REVISION == 1, "core requires revision 1");' > core/src/lib.rs
+    export CARGO_NET_OFFLINE=false
     cargo generate-lockfile
 
-    # A different invocation may still be building from this extraction.
-    other_source="$CARGO_HOME/registry/src/-other/agent-bridle-fdguard-0.0.1"
+    other_source="$CARGO_HOME/registry/src/-other/agent-bridle-fdguard-0.1.1"
     mkdir -p "$other_source"
     echo original > "$other_source/marker"
 
-    just publish-check > first.log 2>&1 || { cat first.log >&2; exit 1; }
+    # Both successful and failed verification must clean their own directory.
+    if ! TMPDIR="$package_tmp" CDPATH=. just publish-check > first.log 2>&1; then
+        cat first.log >&2
+        exit 1
+    fi
     echo 'pub const REVISION: usize = 2;' > fdguard/src/lib.rs
-    if just publish-check > second.log 2>&1; then
+    if TMPDIR="$package_tmp" CDPATH=. just publish-check > second.log 2>&1; then
         cat second.log >&2
         echo "$layout: accepted incompatible fdguard at the same version" >&2
         exit 1
@@ -80,6 +129,7 @@ TOML
         echo "$layout: expected core's revision check to fail" >&2
         exit 1
     fi
+    rmdir 'recipe temp'
     if [[ ! -f "$other_source/marker" ]] || [[ $(cat "$other_source/marker") != original ]]; then
         echo "$layout: verification changed another registry's source" >&2
         exit 1
@@ -88,5 +138,5 @@ TOML
         echo "$layout: verification wrote into the caller's build directories" >&2
         exit 1
     fi
-    echo "$layout: rejected incompatible fdguard and preserved shared state"
+    echo "$layout: rejected incompatible fdguard (registry: ${published:-empty}) and preserved shared state"
 done
