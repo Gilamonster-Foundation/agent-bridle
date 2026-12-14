@@ -395,6 +395,23 @@ fn exited_native_child_is_acknowledged_not_registered() {
         "live child registration failed: {:?}",
         registered.err()
     );
+    // Registration uses the invocation, so the same child cannot register again.
+    let again = client.request_with_process(
+        &encode(&Request::Spawn {
+            invocation: id,
+            pid: live.id(),
+        })
+        .unwrap(),
+        Duration::from_secs(3),
+        Some(handle.as_fd()),
+    );
+    assert!(
+        again
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("already used")),
+        "second Spawn after a registration should be refused: {:?}",
+        again.map(|_| ())
+    );
     let _ = live.kill();
     live.wait().unwrap();
 
@@ -460,4 +477,46 @@ fn exited_native_child_is_acknowledged_not_registered() {
     let _ = child.kill();
     child.wait().unwrap();
     drop(runtime);
+}
+
+/// An exit that completes after the image read is still seen within the bound,
+/// and a child that keeps running is never seen as exited.
+#[test]
+fn exit_wait_sees_a_late_exit_and_not_a_live_child() {
+    use agent_bridle_core::ConfinedCommand;
+    use rustix::process::{pidfd_open, Pid, PidfdFlags};
+    let (_, context, _, _) = fixture();
+
+    // `cat` exits when its stdin closes, which the closer does after a delay.
+    let mut late = ConfinedCommand::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn(&context)
+        .unwrap()
+        .child;
+    let handle = pidfd_open(Pid::from_child(&late), PidfdFlags::empty()).unwrap();
+    let stdin = late.stdin.take().unwrap();
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(stdin);
+    });
+    // The bound is a hang guard only: the exit is seen whenever it lands.
+    assert!(
+        handle_exits_within(&handle.as_fd(), Duration::from_secs(30)),
+        "an exit that completed within the bound was missed"
+    );
+    closer.join().unwrap();
+    late.wait().unwrap();
+
+    let mut live = ConfinedCommand::new("/bin/sleep")
+        .args(["5"])
+        .spawn(&context)
+        .unwrap()
+        .child;
+    let handle = pidfd_open(Pid::from_child(&live), PidfdFlags::empty()).unwrap();
+    assert!(
+        !handle_exits_within(&handle.as_fd(), Duration::from_millis(100)),
+        "a running child was seen as exited"
+    );
+    let _ = live.kill();
+    live.wait().unwrap();
 }

@@ -85,9 +85,9 @@ struct Session {
     // Serialize registrations without holding the helper wait lock across on_spawn.
     registration: Mutex<()>,
     registered: Mutex<Option<RegisteredProcess>>,
-    // Single-use: set once any Spawn outcome (registered or exited-child
-    // ack) has been observed, so a second Spawn for the same invocation is
-    // refused even when the first child exited before registration.
+    // Single-use: set by the first Spawn outcome, a registration or an
+    // exited-child acknowledgement, under the `registered` lock so a waiting
+    // helper cannot miss it. A second Spawn is then refused.
     used: AtomicBool,
     ready: Condvar,
 }
@@ -402,9 +402,7 @@ impl State {
                     .cloned()
                     .ok_or_else(|| error("unknown broker invocation"))?;
                 let _registration = session.registration.lock().unwrap();
-                if session.registered.lock().unwrap().is_some()
-                    || session.used.load(Ordering::Acquire)
-                {
+                if session.used.load(Ordering::Acquire) {
                     return Err(error("broker invocation already used"));
                 }
                 #[cfg(target_os = "linux")]
@@ -419,37 +417,33 @@ impl State {
                 // The declared inside PID is only compared with translation;
                 // every host lookup starts from the received kernel handle.
                 let (parent, birth) = broker_transport::process_parent_and_birth(kernel_pid)?;
-                // A child that exits before registration stays a zombie: its
-                // stat, NSpid and pidfd Pid still work, but its image read
-                // fails. Judge exit from the received pidfd, never the PID.
+                let translated = broker_transport::process_innermost_pid(kernel_pid)?;
+                // An exiting child loses its image before its pidfd turns
+                // readable, and a zombie keeps its stat, NSpid and pidfd Pid
+                // but never its image. Judge exit from the received pidfd,
+                // never the PID, and let a started exit finish first.
                 let executable = match broker_transport::executable_path(kernel_pid) {
-                    Ok(executable) => executable,
+                    Ok(executable) => Some(executable),
                     #[cfg(target_os = "linux")]
                     Err(_)
-                        if process_handle
-                            .as_ref()
-                            .is_some_and(|handle| handle_pidfd_readable(&handle.as_fd())) =>
+                        if process_handle.as_ref().is_some_and(|handle| {
+                            handle_exits_within(&handle.as_fd(), EXIT_SETTLE_BOUND)
+                        }) =>
                     {
-                        // Nothing remains to describe: acknowledge the exited
-                        // child without registering it, and keep the
-                        // invocation single-use.
-                        session.used.store(true, Ordering::Release);
-                        session.ready.notify_all();
-                        return Ok(RpcReply {
-                            payload: encode(&Reply::Spawned)?,
-                            endpoint: None,
-                        });
+                        None
                     }
                     Err(err) => return Err(err),
                 };
-                let translated = broker_transport::process_innermost_pid(kernel_pid)?;
                 let pid = verify_spawn_identity(
                     self.worker_pid,
                     pid,
                     process_handle.as_ref().map(|_| kernel_pid),
                     parent,
                     translated,
-                    executable == session.program || executable == session.expected_image,
+                    // An exited child has no image left to compare.
+                    executable.as_ref().is_none_or(|executable| {
+                        *executable == session.program || *executable == session.expected_image
+                    }),
                 )?;
                 #[cfg(target_os = "linux")]
                 if agent_bridle_core::process_handle_pid(process_handle.as_ref().unwrap().as_fd())?
@@ -457,6 +451,19 @@ impl State {
                 {
                     return Err(error("native process changed during registration"));
                 }
+                let Some(executable) = executable else {
+                    // Nothing remains to describe: acknowledge the exited child
+                    // without registering it or calling on_spawn.
+                    {
+                        let _registered = session.registered.lock().unwrap();
+                        session.used.store(true, Ordering::Release);
+                    }
+                    session.ready.notify_all();
+                    return Ok(RpcReply {
+                        payload: encode(&Reply::Spawned)?,
+                        endpoint: None,
+                    });
+                };
                 let process = BrokerProcess {
                     process_id: pid,
                     executable,
@@ -464,11 +471,15 @@ impl State {
                 };
                 session.policy.on_spawn(&process, &self.control)?;
                 self.control.check()?;
-                *session.registered.lock().unwrap() = Some(RegisteredProcess {
-                    process,
-                    #[cfg(target_os = "linux")]
-                    handle: process_handle.expect("validated native process handle"),
-                });
+                {
+                    let mut registered = session.registered.lock().unwrap();
+                    *registered = Some(RegisteredProcess {
+                        process,
+                        #[cfg(target_os = "linux")]
+                        handle: process_handle.expect("validated native process handle"),
+                    });
+                    session.used.store(true, Ordering::Release);
+                }
                 session.ready.notify_all();
                 Ok(RpcReply {
                     payload: encode(&Reply::Spawned)?,
@@ -509,16 +520,34 @@ fn verify_spawn_identity(
     Ok(pid)
 }
 
+/// How long a child whose image is already gone may take to finish exiting.
+/// The gap is microseconds to a few milliseconds; the bound only caps the
+/// wait when the image read failed for a child that is still running.
 #[cfg(target_os = "linux")]
-fn handle_pidfd_readable(fd: &std::os::fd::BorrowedFd) -> bool {
+const EXIT_SETTLE_BOUND: Duration = Duration::from_secs(1);
+
+/// Whether the pidfd reports the process exited within `bound`.
+#[cfg(target_os = "linux")]
+fn handle_exits_within(fd: &std::os::fd::BorrowedFd, bound: Duration) -> bool {
     use rustix::event::{poll, PollFd, PollFlags};
-    let mut fds = [PollFd::new(fd, PollFlags::IN)];
-    // A zero timeout is enough; the kernel sets POLLIN on exit.
-    match poll(&mut fds, Some(&Duration::ZERO.try_into().unwrap())) {
-        Ok(_) => fds[0]
-            .revents()
-            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
-        Err(_) => false,
+    let deadline = Instant::now() + bound;
+    loop {
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        let Ok(timeout) = deadline
+            .saturating_duration_since(Instant::now())
+            .try_into()
+        else {
+            return false;
+        };
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_) => {
+                return fds[0]
+                    .revents()
+                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return false,
+        }
     }
 }
 
