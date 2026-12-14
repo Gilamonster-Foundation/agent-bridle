@@ -217,7 +217,6 @@ impl LocalExecutionBackend {
         let stderr = child.stderr.take();
         let stdin = child.stdin.take();
 
-        control.arm(pid);
         // `Started` means a real process tree exists — it is emitted here,
         // after the spawn returned a live child, never before.
         //
@@ -230,6 +229,7 @@ impl LocalExecutionBackend {
             return Err(error);
         }
 
+        control.arm(pid);
         let limits = request.limits;
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let mut drainers = Vec::new();
@@ -381,20 +381,14 @@ fn reap(child: &mut Child, mut ctx: Reaping) {
     let private_namespace = ctx.build_namespace.is_some();
     #[cfg(not(target_os = "linux"))]
     let private_namespace = false;
-    // The leader is reaped: no later signal may target this pid as a group id.
-    // A private build's members may outlive its relay for a moment; they are
-    // gone only once init is.
     let status = ctx
         .control
         .wait_for_leader(child, private_namespace, Child::wait);
-    let quiescence = (|| {
-        #[cfg(target_os = "linux")]
-        if let Some(namespace) = &ctx.build_namespace {
-            return namespace.wait_gone(ctx.limits.reap_grace());
-        }
-        Ok::<_, std::io::Error>(())
-    })();
-    if let Err(error) = quiescence {
+    // A private build's members are gone only once init exits.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = ctx.build_namespace.as_ref().map_or(Ok(()), |namespace| {
+        namespace.wait_gone(ctx.limits.reap_grace())
+    }) {
         let _ = ctx.control.publish(
             &ctx.sink,
             ExecutionTerminal::Failed {
@@ -532,7 +526,7 @@ struct TreeState {
     /// The direct child's pid, and on Unix its process-group id. `None` until a
     /// child actually exists, so a denied execution can never signal anything.
     pid: Option<u32>,
-    /// Cleared once the direct child has been reaped.
+    /// Cleared when the reaper retires signaling authority.
     leader_alive: bool,
     /// How termination was requested, if it was.
     requested: Option<ExitDisposition>,
@@ -543,7 +537,7 @@ struct TreeState {
 pub(super) struct LocalControl {
     limits: ExecutionLimits,
     /// Shared so the bounded cancel-escalation timer can re-check liveness
-    /// *under the same lock* that gates `leader_reaped` before it signals.
+    /// *under the same lock* that gates `retire_leader` before it signals.
     tree: Arc<Mutex<TreeState>>,
     terminal: Mutex<Option<ExecutionTerminal>>,
     terminal_ready: Condvar,
@@ -593,23 +587,43 @@ impl LocalControl {
         private_namespace: bool,
         reap: impl FnOnce(&mut Child) -> std::io::Result<std::process::ExitStatus>,
     ) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(target_os = "linux")]
+        if private_namespace {
+            use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+
+            // A waitable relay pins its group number. Leave it waitable
+            // until every in-flight group signal has released the tree lock.
+            let observed = rustix::io::retry_on_intr(|| {
+                waitid(
+                    WaitId::Pid(Pid::from_child(child)),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                )
+            });
+            self.retire_leader(true);
+            if let Err(error) = observed {
+                // ECHILD means we no longer own a child at this number.
+                // On other observation errors collect our child fail-closed.
+                if error != rustix::io::Errno::CHILD {
+                    let _ = child.kill();
+                    let _ = reap(child);
+                }
+                return Err(error.into());
+            }
+            return reap(child);
+        }
         let status = reap(child);
-        self.leader_reaped(private_namespace, || status)
+        self.retire_leader(private_namespace);
+        status
     }
 
-    /// Mark the direct child reaped, under the same lock a signal takes — so a
-    /// concurrent `kill` can never deliver to a pid that has just been recycled
-    /// — then run `teardown`. A private build's group number is retired too:
-    /// its namespace is ended through pidfds, never a number that may be reused.
-    fn leader_reaped<T>(&self, private_namespace: bool, teardown: impl FnOnce() -> T) -> T {
-        {
-            let mut tree = self.lock_tree();
-            tree.leader_alive = false;
-            if private_namespace {
-                tree.pid = None;
-            }
+    /// Retire cancellation and escalation under their signaling lock.
+    /// Private builds use init's pidfd for subsequent namespace cleanup.
+    fn retire_leader(&self, private_namespace: bool) {
+        let mut tree = self.lock_tree();
+        tree.leader_alive = false;
+        if private_namespace {
+            tree.pid = None;
         }
-        teardown()
     }
 
     /// Force-terminate the tree from inside the reaper, where the group is
@@ -719,8 +733,7 @@ impl ExecutionControl for LocalControl {
             }
             tree.escalating = true;
             if let Some(pid) = tree.pid {
-                // Graceful first, while still holding the lock that gates
-                // `leader_reaped`, so the signal cannot land after the reap.
+                // Finish the signal before the reaper can retire the leader.
                 signal_tree(pid, TreeSignal::Graceful);
             }
         }
@@ -824,13 +837,12 @@ mod reaping_tests {
             let control = LocalControl::for_test();
             // `arm` only records the number; no signal is sent to it.
             control.arm(42);
-            control.leader_reaped(private, || {
-                assert_eq!(
-                    control.lock_tree().pid,
-                    if private { None } else { Some(42) },
-                    "a private build's forced cleanup must not signal a number"
-                );
-            });
+            control.retire_leader(private);
+            assert_eq!(
+                control.lock_tree().pid,
+                if private { None } else { Some(42) },
+                "a private build's forced cleanup must not signal a number"
+            );
         }
     }
 
@@ -840,13 +852,12 @@ mod reaping_tests {
         // A live leader with no number: a kill records its disposition but
         // cannot reach a real process.
         control.lock_tree().leader_alive = true;
-        control.leader_reaped(false, || {
-            control.kill().unwrap();
-            assert!(
-                control.lock_tree().requested.is_none(),
-                "the reaped leader must be retired before the teardown wait"
-            );
-        });
+        control.retire_leader(false);
+        control.kill().unwrap();
+        assert!(
+            control.lock_tree().requested.is_none(),
+            "the reaped leader must be retired before the teardown wait"
+        );
     }
 }
 
