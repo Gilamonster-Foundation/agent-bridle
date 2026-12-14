@@ -4,6 +4,7 @@
 //! that exited zero and printed `PROBE_DONE` (the callers check both before
 //! parsing; only the transcript text reaches the parser), but whose `FDPROBE`
 //! rows are incomplete or wrong. Each must be rejected.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "common/probe_report.rs"]
 mod probe_report;
