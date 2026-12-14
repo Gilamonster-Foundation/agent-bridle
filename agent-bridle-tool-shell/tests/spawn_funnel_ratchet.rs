@@ -21,6 +21,8 @@ const KNOWN_SITES: &[(&str, usize, usize)] = &[
     ("private_control.rs", 1, 1),
     // Test-only: a stand-in child for the authentication-cancellation test.
     ("brush_shell.rs", 1, 1),
+    // Test-only: a same-image peer for the broker writer-identity test.
+    ("broker_transport.rs", 1, 1),
 ];
 
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
