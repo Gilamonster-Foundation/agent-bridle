@@ -4,7 +4,8 @@ name: security-audit
 # keeps secrets and internal/operational specifics out of this public repository.
 #
 # HOOK PARITY: the first three jobs here are mirrored locally by the `check-security`
-# recipe in justfile (run by .githooks/pre-push) and by .pre-commit-config.yaml.
+# recipe in justfile and by .pre-commit-config.yaml. The .githooks/pre-push
+# hook skips deletion-only pushes and runs the recipe for all other input.
 # When editing this file, update BOTH to match — the push hook is the gate that
 # stops a leak before it leaves the machine (#350).
 #
