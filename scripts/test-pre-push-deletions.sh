@@ -3,6 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# The SHA-1 fixture cannot use every valid SHA-256 caller setting. Give
+# both fixtures a private config and keep the explicit branch pin tested.
+printf '[init]\n\tdefaultBranch = invalid..initial\n' > "$tmp/gitconfig"
+export GIT_CONFIG_GLOBAL="$tmp/gitconfig" GIT_CONFIG_NOSYSTEM=1
+
 # A push hook inherits the caller's repository settings. Clear them before
 # git init so each bare fixture uses its own config and object database.
 repo_vars=$(git rev-parse --local-env-vars)
@@ -10,8 +17,6 @@ while IFS= read -r var; do
     unset "$var"
 done <<< "$repo_vars"
 
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/just" <<'STUB'
 #!/usr/bin/env bash
 echo "stub reached: $*" >&2

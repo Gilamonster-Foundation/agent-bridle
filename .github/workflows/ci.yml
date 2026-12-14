@@ -63,16 +63,31 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Test pre-push ref handling
-        # Reproduce the hook environment of a push with an explicit work tree.
-        env:
-          GIT_DIR: ${{ github.workspace }}/.git
-          GIT_WORK_TREE: ${{ github.workspace }}
         run: |
-          # Fixture creation must also work with an invalid caller branch default.
-          config=$(mktemp)
-          trap 'rm -f "$config"' EXIT
-          git config --file "$config" init.defaultBranch invalid..initial
-          GIT_CONFIG_GLOBAL="$config" bash scripts/test-pre-push-deletions.sh
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export GIT_CONFIG_GLOBAL="$tmp/global"
+          git config --global init.defaultBranch invalid..initial
+          git init --quiet --bare --template= --initial-branch=caller --object-format=sha256 "$tmp/caller.git"
+          export GIT_DIR="$tmp/caller.git" GIT_WORK_TREE="$PWD"
+          git config --global core.abbrev 48
+          old=$(git hash-object -w --stdin <<< before)
+          new=$(git hash-object -w --stdin <<< after)
+          printf 'refs/heads/topic %s refs/heads/topic %s\n' "$new" "$old" > "$tmp/update"
+
+          # Only the check recipe runs the real regression inside the caller's hook.
+          cat > "$tmp/just" <<'STUB'
+          #!/usr/bin/env bash
+          set -eu
+          if [[ $1 == check ]]; then
+              [[ $(git config --get core.abbrev) == 48 ]]
+              bash scripts/test-pre-push-deletions.sh
+              touch "$GIT_DIR/regression-passed"
+          fi
+          STUB
+          chmod +x "$tmp/just"
+          PATH="$tmp:$PATH" git -c core.hooksPath=.githooks hook run --to-stdin="$tmp/update" pre-push
+          test -f "$GIT_DIR/regression-passed"
 
       - name: Format check
         run: cargo fmt --all -- --check
