@@ -521,10 +521,13 @@ fn verify_spawn_identity(
 }
 
 /// How long a child whose image is already gone may take to finish exiting.
-/// The gap is microseconds to a few milliseconds; the bound only caps the
-/// wait when the image read failed for a child that is still running.
+/// The gap is microseconds to a few milliseconds. A child still running, or
+/// still exiting, when the bound ends fails closed with the image error.
 #[cfg(target_os = "linux")]
 const EXIT_SETTLE_BOUND: Duration = Duration::from_secs(1);
+// Near zero, the bound would turn ordinary fast exits into image errors.
+#[cfg(target_os = "linux")]
+const _: () = assert!(EXIT_SETTLE_BOUND.as_millis() >= 100);
 
 /// Whether the pidfd reports the process exited within `bound`.
 #[cfg(target_os = "linux")]
