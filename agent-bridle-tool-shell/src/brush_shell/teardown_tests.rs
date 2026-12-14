@@ -165,3 +165,54 @@ fn namespace_timeout_retains_lease_through_both_readers() {
         );
     });
 }
+
+/// #574: reader EOF alone cannot release the execution lease. A collector
+/// with an unknown init state keeps the readers until confirmation succeeds.
+#[test]
+fn collector_retries_confirmation_after_reader_eof() {
+    let lease = Arc::new(());
+    let held = Arc::downgrade(&lease);
+    let mut worker = teardown_worker(Some(lease));
+    worker.confined.child.kill().unwrap();
+    worker.state = RelayState::Reaped(worker.confined.child.wait().unwrap());
+    let (finished, eof) = std::sync::mpsc::channel();
+    let read_eof = || {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        drop(writer);
+        move || assert_eq!(reader.read(&mut [0]).unwrap(), 0)
+    };
+    let mut out = read_eof();
+    let mut err = read_eof();
+    let stdout = finished.clone();
+    worker.stdout = Some(std::thread::spawn(move || {
+        out();
+        stdout.send(()).unwrap();
+        Err(ToolError::denied("stdout EOF"))
+    }));
+    worker.stderr = Some(std::thread::spawn(move || {
+        err();
+        finished.send(()).unwrap();
+        Ok(Vec::new())
+    }));
+    for _ in 0..2 {
+        eof.recv().unwrap();
+    }
+    let mut observations = 0;
+    worker.finish_collection(|owner| {
+        assert!(held.upgrade().is_some());
+        assert!(owner.stdout.is_some() && owner.stderr.is_some());
+        observations += 1;
+        if observations == 1 {
+            Err(std::io::Error::other("injected poll error"))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        observations, 2,
+        "collector joined readers with init still unconfirmed"
+    );
+    assert!(worker.stdout.is_none() && worker.stderr.is_none());
+    drop(worker);
+    assert!(held.upgrade().is_none());
+}

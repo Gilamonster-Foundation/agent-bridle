@@ -148,9 +148,12 @@ impl BuildNamespace {
 
     /// Finish cleanup on a collector that can keep ownership until init exits.
     pub fn terminate_and_wait(&self) -> io::Result<()> {
-        let signaled = self.kill_init();
-        self.wait_init(None)?;
-        signaled
+        if let Err(error) = self.kill_init() {
+            // A positive exit observation suffices even if signaling failed.
+            // Otherwise let the collector retry the failed request.
+            return self.wait_gone(Duration::ZERO).map_err(|_| error);
+        }
+        self.wait_init(None)
     }
 
     fn wait_init(&self, bound: Option<Duration>) -> io::Result<()> {

@@ -726,20 +726,34 @@ fn wait_worker_namespace(worker: &SandboxedWorkerChild, remaining: Duration) -> 
     Ok(())
 }
 
-impl Drop for OwnedWorker {
-    fn drop(&mut self) {
+impl OwnedWorker {
+    fn finish_collection(&mut self, mut confirm: impl FnMut(&Self) -> std::io::Result<()>) {
         let pending = matches!(self.poll_relay(), Ok(None));
         if pending {
             self.signal();
         }
-        #[cfg(target_os = "linux")]
-        if let Some(ns) = &self.confined.build_namespace {
-            let _ = ns.terminate_and_wait();
+        // An observation error leaves init's state unknown. Keep this blocking
+        // owner, both reader handles and the lease, and retry with backoff.
+        while confirm(self).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
         }
         if pending {
             let _ = self.wait_child();
         }
         self.join_readers();
+    }
+}
+
+impl Drop for OwnedWorker {
+    fn drop(&mut self) {
+        self.finish_collection(|worker| {
+            #[cfg(target_os = "linux")]
+            if let Some(ns) = &worker.confined.build_namespace {
+                return ns.terminate_and_wait();
+            }
+            let _ = worker;
+            Ok(())
+        });
     }
 }
 
