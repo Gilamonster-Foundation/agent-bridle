@@ -44,6 +44,8 @@ use crate::{
 #[cfg(target_os = "linux")]
 mod build_namespace;
 mod launch;
+#[cfg(target_os = "linux")]
+mod private_relay;
 #[cfg(test)]
 mod resource_test_dir;
 mod worker_authority;
@@ -51,6 +53,8 @@ mod worker_image;
 #[cfg(target_os = "linux")]
 pub use build_namespace::{BuildNamespace, BUILD_TEARDOWN_BOUND};
 pub use launch::{AppliedFence, ConfinedLaunch, FencedCommand, LaunchPlan, LaunchRefusal};
+#[cfg(target_os = "linux")]
+pub use private_relay::PrivateRelay;
 pub use worker_authority::WorkerAuthority;
 use worker_image::WorkerImage;
 
@@ -2613,7 +2617,7 @@ mod tokio_spawn {
     /// differ.
     ///
     /// **Kill-on-drop.** Dropping this SIGKILLs the child and reaps it on a
-    /// detached thread — restoring the guarantee a host loses by moving off
+    /// reaper thread (or inline if thread creation fails) — restoring the guarantee a host loses by moving off
     /// `tokio::process::Command::kill_on_drop(true)` onto the std child
     /// underneath (tokio's runtime reaper only tracks *its own* children, so the
     /// std child would otherwise linger as a zombie). Take the pipe ends with
@@ -2629,6 +2633,9 @@ mod tokio_spawn {
         stderr: Option<pipe::Receiver>,
         /// `Some` until dropped; owned so kill-on-drop governs the process.
         child: Option<Child>,
+        #[cfg(target_os = "linux")]
+        relay_status: Option<std::process::ExitStatus>,
+        start_reaper: StartReaper,
         /// The live egress proxy fencing this child's net (#257) — `Some` iff the
         /// grant was a general remote-host allow-list AND the loopback kernel
         /// fence engaged. Owned here so the proxy's lifetime brackets the
@@ -2660,6 +2667,13 @@ mod tokio_spawn {
 
         /// Read the child's exit status if available, without waiting or taking ownership.
         pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            #[cfg(target_os = "linux")]
+            if let Some(ns) = &self.build_namespace {
+                if self.relay_status.is_none() {
+                    self.relay_status = ns.relay().try_wait()?;
+                }
+                return Ok(self.relay_status);
+            }
             self.child
                 .as_mut()
                 .expect("child owned until drop")
@@ -2685,32 +2699,53 @@ mod tokio_spawn {
         }
     }
 
+    pub(super) struct ReapChild {
+        child: Child,
+        #[cfg(target_os = "linux")]
+        namespace: Option<super::BuildNamespace>,
+        _proxy: Option<ProxyHandle>,
+    }
+
+    // Both the worker and a rejected thread handoff drop this same owner.
+    impl Drop for ReapChild {
+        fn drop(&mut self) {
+            #[cfg(target_os = "linux")]
+            if let Some(ns) = &self.namespace {
+                let _ = ns.relay().wait();
+                return;
+            }
+            let _ = self.child.wait();
+        }
+    }
+
+    pub(super) type StartReaper = fn(ReapChild) -> std::io::Result<()>;
+
+    fn start_reaper(cleanup: ReapChild) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name("transport-reaper".into())
+            .spawn(move || drop(cleanup))
+            .map(|_| ())
+    }
+
     impl Drop for ConfinedTokioChild {
         fn drop(&mut self) {
-            // Reinstate kill-on-drop. `spawn_tokio` hands back a std child, which
-            // tokio's runtime reaper does NOT track — so kill it and `wait` on a
-            // detached thread to avoid a zombie without blocking this (possibly
-            // async) drop.
-            // Killing the relay ends a private build's namespace; dropping the
-            // namespace there waits, bounded, for its teardown.
-            #[cfg(target_os = "linux")]
-            let namespace = self.build_namespace.take();
             if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                std::thread::spawn(move || {
-                    let _ = child.wait();
+                #[cfg(target_os = "linux")]
+                let private = self
+                    .build_namespace
+                    .as_ref()
+                    .map(|ns| ns.relay().signal(rustix::process::Signal::KILL));
+                #[cfg(not(target_os = "linux"))]
+                let private: Option<std::io::Result<()>> = None;
+                if private.is_none() {
+                    let _ = child.kill();
+                }
+                let _ = (self.start_reaper)(ReapChild {
+                    child,
                     #[cfg(target_os = "linux")]
-                    drop(namespace);
+                    namespace: self.build_namespace.take(),
+                    _proxy: self.proxy.take(),
                 });
-            }
-            // #372: `ProxyHandle`'s own `Drop` now force-closes and BLOCKS
-            // joining every connection worker (bounded by `CONN_TIMEOUT` each),
-            // not just the accept thread — dropping it inline here could block
-            // this (possibly async, possibly-on-the-Tokio-reactor) drop far
-            // longer than before. Move the teardown to a detached thread, the
-            // same fix already applied to the child reap above.
-            if let Some(proxy) = self.proxy.take() {
-                std::thread::spawn(move || drop(proxy));
             }
         }
     }
@@ -2802,10 +2837,27 @@ mod tokio_spawn {
     }
 
     pub(super) fn register_pipes(
+        child: Child,
+        sandbox_kind: SandboxKind,
+        proxy: Option<ProxyHandle>,
+        #[cfg(target_os = "linux")] build_namespace: Option<super::BuildNamespace>,
+    ) -> ToolResult<ConfinedTokioChild> {
+        register_pipes_with(
+            child,
+            sandbox_kind,
+            proxy,
+            #[cfg(target_os = "linux")]
+            build_namespace,
+            start_reaper,
+        )
+    }
+
+    pub(super) fn register_pipes_with(
         mut child: Child,
         sandbox_kind: SandboxKind,
         proxy: Option<ProxyHandle>,
         #[cfg(target_os = "linux")] build_namespace: Option<super::BuildNamespace>,
+        start_reaper: StartReaper,
     ) -> ToolResult<ConfinedTokioChild> {
         // Taking the std handles is infallible. Arm kill-and-reap before
         // handing even the first descriptor to Tokio's reactor.
@@ -2814,10 +2866,13 @@ mod tokio_spawn {
         let stderr = child.stderr.take();
         let mut owner = ConfinedTokioChild {
             sandbox_kind,
+            start_reaper,
             stdin: None,
             stdout: None,
             stderr: None,
             child: Some(child),
+            #[cfg(target_os = "linux")]
+            relay_status: None,
             proxy,
             #[cfg(target_os = "linux")]
             build_namespace,

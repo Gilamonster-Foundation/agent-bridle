@@ -224,12 +224,23 @@ impl LocalExecutionBackend {
         // every early return must terminate and reap it. `Child::drop` does NOT
         // kill, so a bare `?` would leave a detached process behind an error the
         // caller sees as "nothing started".
+        let target = SignalTarget::for_child(
+            pid,
+            #[cfg(target_os = "linux")]
+            build_namespace.as_ref().map(|ns| ns.relay()),
+        );
         if let Err(error) = sink.started(pid, fence.clone()) {
-            abandon_unattached(&mut child, pid, proxy);
+            match target {
+                SignalTarget::Group(_) => abandon_unattached(&mut child, pid, proxy),
+                #[cfg(target_os = "linux")]
+                SignalTarget::Private(relay) => {
+                    let _ = relay.signal(rustix::process::Signal::KILL);
+                    let _ = relay.wait();
+                }
+            }
             return Err(error);
         }
-
-        control.arm(pid);
+        control.arm(target);
         let limits = request.limits;
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let mut drainers = Vec::new();
@@ -378,12 +389,17 @@ fn reap(child: &mut Child, mut ctx: Reaping) {
         control: Arc::clone(&ctx.control),
     };
     #[cfg(target_os = "linux")]
-    let private_namespace = ctx.build_namespace.is_some();
+    let private = ctx
+        .build_namespace
+        .as_ref()
+        .map(|ns| ctx.control.wait_private(ns.relay(), || ns.relay().wait()));
     #[cfg(not(target_os = "linux"))]
-    let private_namespace = false;
-    let status = ctx
-        .control
-        .wait_for_leader(child, private_namespace, Child::wait);
+    let private = None;
+    let status = private.unwrap_or_else(|| {
+        let status = child.wait();
+        ctx.control.retire_leader(false);
+        status
+    });
     // A private build's members are gone only once init exits.
     #[cfg(target_os = "linux")]
     if let Err(error) = ctx.build_namespace.as_ref().map_or(Ok(()), |namespace| {
@@ -521,11 +537,43 @@ fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
+enum SignalTarget {
+    Group(u32),
+    #[cfg(target_os = "linux")]
+    Private(crate::PrivateRelay),
+}
+
+impl SignalTarget {
+    fn for_child(
+        pid: u32,
+        #[cfg(target_os = "linux")] relay: Option<&crate::PrivateRelay>,
+    ) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some(relay) = relay {
+            return Self::Private(relay.clone());
+        }
+        Self::Group(pid)
+    }
+
+    fn send(&self, how: TreeSignal, group: impl FnOnce(u32, TreeSignal)) {
+        match self {
+            Self::Group(pid) => group(*pid, how),
+            #[cfg(target_os = "linux")]
+            Self::Private(relay) => {
+                use rustix::process::Signal;
+                let _ = relay.signal(match how {
+                    TreeSignal::Forced => Signal::KILL,
+                    TreeSignal::Graceful => Signal::TERM,
+                });
+            }
+        }
+    }
+}
+
 /// State shared between the handle, the drainers, and the reaper.
 struct TreeState {
-    /// The direct child's pid, and on Unix its process-group id. `None` until a
-    /// child actually exists, so a denied execution can never signal anything.
-    pid: Option<u32>,
+    /// Private builds can only arm a descriptor, including during escalation.
+    target: Option<SignalTarget>,
     /// Cleared when the reaper retires signaling authority.
     leader_alive: bool,
     /// How termination was requested, if it was.
@@ -550,7 +598,7 @@ impl LocalControl {
         Self {
             limits,
             tree: Arc::new(Mutex::new(TreeState {
-                pid: None,
+                target: None,
                 leader_alive: false,
                 requested: None,
                 escalating: false,
@@ -568,9 +616,9 @@ impl LocalControl {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn arm(&self, pid: u32) {
+    fn arm(&self, target: SignalTarget) {
         let mut tree = self.lock_tree();
-        tree.pid = Some(pid);
+        tree.target = Some(target);
         tree.leader_alive = true;
     }
 
@@ -581,39 +629,22 @@ impl LocalControl {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
     }
 
-    fn wait_for_leader(
+    #[cfg(target_os = "linux")]
+    fn wait_private(
         &self,
-        child: &mut Child,
-        private_namespace: bool,
-        reap: impl FnOnce(&mut Child) -> std::io::Result<std::process::ExitStatus>,
+        relay: &crate::PrivateRelay,
+        reap: impl FnOnce() -> std::io::Result<std::process::ExitStatus>,
     ) -> std::io::Result<std::process::ExitStatus> {
-        #[cfg(target_os = "linux")]
-        if private_namespace {
-            use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
-
-            // A waitable relay pins its group number. Leave it waitable
-            // until every in-flight group signal has released the tree lock.
-            let observed = rustix::io::retry_on_intr(|| {
-                waitid(
-                    WaitId::Pid(Pid::from_child(child)),
-                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
-                )
-            });
-            self.retire_leader(true);
-            if let Err(error) = observed {
-                // ECHILD means we no longer own a child at this number.
-                // On other observation errors collect our child fail-closed.
-                if error != rustix::io::Errno::CHILD {
-                    let _ = child.kill();
-                    let _ = reap(child);
-                }
-                return Err(error.into());
+        let observed = relay.observe_exit();
+        self.retire_leader(true);
+        if let Err(error) = observed {
+            if error.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error()) {
+                let _ = relay.signal(rustix::process::Signal::KILL);
+                let _ = reap();
             }
-            return reap(child);
+            return Err(error);
         }
-        let status = reap(child);
-        self.retire_leader(private_namespace);
-        status
+        reap()
     }
 
     /// Retire cancellation and escalation under their signaling lock.
@@ -622,7 +653,7 @@ impl LocalControl {
         let mut tree = self.lock_tree();
         tree.leader_alive = false;
         if private_namespace {
-            tree.pid = None;
+            tree.target = None;
         }
     }
 
@@ -630,8 +661,8 @@ impl LocalControl {
     /// known to be non-empty (surviving descendants keep the group id valid).
     fn force_tree(&self) {
         let tree = self.lock_tree();
-        if let Some(pid) = tree.pid {
-            signal_tree(pid, TreeSignal::Forced);
+        if let Some(target) = &tree.target {
+            target.send(TreeSignal::Forced, signal_tree);
         }
     }
 
@@ -641,8 +672,8 @@ impl LocalControl {
             return Ok(());
         }
         tree.requested = Some(ExitDisposition::Killed);
-        if let Some(pid) = tree.pid {
-            signal(pid, TreeSignal::Forced);
+        if let Some(target) = &tree.target {
+            target.send(TreeSignal::Forced, signal);
         }
         Ok(())
     }
@@ -726,15 +757,15 @@ impl ExecutionControl for LocalControl {
             if tree.escalating {
                 // Idempotent: a second cancel re-sends the graceful signal but
                 // never arms a second escalation timer.
-                if let Some(pid) = tree.pid {
-                    signal_tree(pid, TreeSignal::Graceful);
+                if let Some(target) = &tree.target {
+                    target.send(TreeSignal::Graceful, signal_tree);
                 }
                 return Ok(());
             }
             tree.escalating = true;
-            if let Some(pid) = tree.pid {
+            if let Some(target) = &tree.target {
                 // Finish the signal before the reaper can retire the leader.
-                signal_tree(pid, TreeSignal::Graceful);
+                target.send(TreeSignal::Graceful, signal_tree);
             }
         }
         // Escalation is bounded and asynchronous: `cancel` returns promptly, and
@@ -751,8 +782,8 @@ impl ExecutionControl for LocalControl {
             if !tree.leader_alive {
                 return;
             }
-            if let Some(pid) = tree.pid {
-                signal_tree(pid, TreeSignal::Forced);
+            if let Some(target) = &tree.target {
+                target.send(TreeSignal::Forced, signal_tree);
             }
         });
         Ok(())
@@ -817,18 +848,41 @@ mod reaping_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn private_relay_retires_group_before_reap() {
-        let mut relay = std::process::Command::new("/bin/true").spawn().unwrap();
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
         let control = LocalControl::for_test();
-        control.arm(relay.id());
+        let relay = crate::PrivateRelay::for_child(&child);
+        control.arm(SignalTarget::Private(relay.clone()));
         let mut signals = Vec::new();
         control
-            .wait_for_leader(&mut relay, true, |child| {
+            .wait_private(&relay, || {
                 let status = child.wait()?;
                 control.kill_with(|pid, _| signals.push(pid)).unwrap();
                 Ok(status)
             })
             .unwrap();
         assert!(signals.is_empty(), "group signal accepted after relay reap");
+        assert!(
+            control.lock_tree().requested.is_none(),
+            "control remained armed after relay reap"
+        );
+    }
+
+    /// #574: external collection can precede the owner's first wait. The
+    /// recorder must see no group signal even while cancellation is armed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn externally_collected_relay_cannot_signal_a_group() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let relay = crate::PrivateRelay::for_child(&child);
+        let control = LocalControl::for_test();
+        control.arm(SignalTarget::for_child(child.id(), Some(&relay)));
+        child.wait().unwrap();
+        let mut signals = Vec::new();
+        control.kill_with(|pid, _| signals.push(pid)).unwrap();
+        assert!(
+            signals.is_empty(),
+            "private cancellation addressed a numeric group"
+        );
     }
 
     #[test]
@@ -836,11 +890,11 @@ mod reaping_tests {
         for private in [false, true] {
             let control = LocalControl::for_test();
             // `arm` only records the number; no signal is sent to it.
-            control.arm(42);
+            control.arm(SignalTarget::Group(42));
             control.retire_leader(private);
             assert_eq!(
-                control.lock_tree().pid,
-                if private { None } else { Some(42) },
+                matches!(control.lock_tree().target, Some(SignalTarget::Group(42))),
+                !private,
                 "a private build's forced cleanup must not signal a number"
             );
         }

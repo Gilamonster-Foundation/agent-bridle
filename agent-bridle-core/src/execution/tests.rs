@@ -397,6 +397,8 @@ mod real_process {
             // keep stdin open and give the reaper an independent exited child.
             let mut relay = hold_open.then(|| {
                 let substitute = std::process::Command::new("/bin/true").spawn().unwrap();
+                spawned.build_namespace.as_mut().unwrap().relay =
+                    crate::PrivateRelay::for_child(&substitute);
                 std::mem::replace(&mut spawned.child, substitute)
             });
 

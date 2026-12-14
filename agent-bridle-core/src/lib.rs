@@ -116,7 +116,7 @@ pub use spawn::{
     TRUSTED_WORKER_PROTOCOL_VERSION,
 };
 #[cfg(target_os = "linux")]
-pub use spawn::{process_handle_pid, BuildNamespace, BUILD_TEARDOWN_BOUND};
+pub use spawn::{process_handle_pid, BuildNamespace, PrivateRelay, BUILD_TEARDOWN_BOUND};
 // The async-host confined spawn (tokio pipe handles). Unix-only, feature-gated,
 // so it re-exports only when built — mirroring the OS-sandbox re-exports above.
 #[cfg(all(unix, feature = "spawn-tokio"))]
