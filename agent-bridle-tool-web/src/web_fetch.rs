@@ -66,7 +66,7 @@ const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// of the per-call authority lattice rather than letting it hide as ambient
 /// tool state that a caller could accidentally rely on being attenuable.
 ///
-/// The default registry ([`agent_bridle::registry`]) instantiates this tool with
+/// The default registry (`agent_bridle::registry`) instantiates this tool with
 /// `WebFetchTool::new()`, so production **defaults to `none`** (private-address
 /// resolution fully blocked). A host that needs to reach private space (e.g. a
 /// local test target) is granted by building a *distinct* tool instance with
