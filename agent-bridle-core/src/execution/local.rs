@@ -383,23 +383,22 @@ fn abandon_unattached(child: &mut Child, pid: u32, proxy: Option<crate::net_prox
     drop(proxy);
 }
 
+fn wait_for_leader(child: &mut Child, ctx: &Reaping) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(target_os = "linux")]
+    if let Some(ns) = &ctx.build_namespace {
+        return ctx.control.wait_private(ns.relay(), || ns.relay().wait());
+    }
+    let status = child.wait();
+    ctx.control.retire_leader(false);
+    status
+}
+
 fn reap(child: &mut Child, mut ctx: Reaping) {
     let guard = TerminalGuard {
         sink: ctx.sink.clone(),
         control: Arc::clone(&ctx.control),
     };
-    #[cfg(target_os = "linux")]
-    let private = ctx
-        .build_namespace
-        .as_ref()
-        .map(|ns| ctx.control.wait_private(ns.relay(), || ns.relay().wait()));
-    #[cfg(not(target_os = "linux"))]
-    let private = None;
-    let status = private.unwrap_or_else(|| {
-        let status = child.wait();
-        ctx.control.retire_leader(false);
-        status
-    });
+    let status = wait_for_leader(child, &ctx);
     // A private build's members are gone only once init exits.
     #[cfg(target_os = "linux")]
     if let Err(error) = ctx.build_namespace.as_ref().map_or(Ok(()), |namespace| {
