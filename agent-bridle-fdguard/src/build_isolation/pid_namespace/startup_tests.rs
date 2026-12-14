@@ -404,13 +404,15 @@ fn fixture() {
         let result = cmd.spawn();
         drop(cmd);
         if case == "relay-loss" {
-            if let Ok(mut child) = result {
-                let _ = receiver.released(&mut child);
-            }
+            let refused = match result {
+                Ok(mut child) => receiver.released(&mut child).is_err(),
+                Err(_) => true,
+            };
             // The subreaper owns both ordinary children after the injected exit.
             while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
             let mut bytes = Vec::new();
             (&entered).read_to_end(&mut bytes).unwrap();
+            assert!(refused, "launcher accepted an unconfirmed release");
             assert!(
                 bytes.is_empty(),
                 "payload entered after unconfirmed relay death"

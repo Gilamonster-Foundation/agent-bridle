@@ -115,7 +115,7 @@ fn needs_fallback<'a, 'b>(
             })
 }
 
-/// Private mode's banner, written last before exec. Each bind the child
+/// Private mode's banner, returned to the launcher. Each bind the child
 /// attached adds a line after it:
 /// `Build isolation: <source> bound read-only over <target>.`
 pub const PRIVATE: &str = "Build isolation: private loopback only; private tmpfs /tmp (2 GiB) and /dev/shm (256 MiB); private devpts (64 PTYs); private account files; private process IDs and /proc (this build's processes only); external networking unavailable.\n";
@@ -198,6 +198,8 @@ impl SameObjectBind {
 /// [`StartupReport`] with the spawned relay before accepting the pidfds.
 /// The relay confirms release on an independent socket. On startup failure
 /// it kills and collects the payload, collects init, and reports the refusal.
+/// The caller presents [`StartupReport::private_banner`] after the complete
+/// private handoff, or [`FALLBACK`] after a successful fallback spawn.
 /// The startup record on the confirmed receiver carries
 /// the relay's kernel credentials: [`STARTUP_REPORT_TAG`], init's and the
 /// payload's pids as native-endian `u32`s, and a pidfd for each. The receiver
@@ -258,29 +260,23 @@ pub fn confine<'a>(
     let (report, sender) = if use_fallback.load(Ordering::Relaxed) {
         (None, None)
     } else {
-        let (receiver, sender) = pid_namespace::report_channel()?;
+        let (mut receiver, sender) = pid_namespace::report_channel()?;
+        for bind in &fences.private_binds {
+            for part in [
+                b"Build isolation: ".as_slice(),
+                bind.source.0.as_bytes(),
+                b" bound read-only over ",
+                bind.target.0.as_bytes(),
+                b".\n",
+            ] {
+                receiver.banner.extend_from_slice(part);
+            }
+        }
         (Some(receiver), Some(sender))
     };
     let child_fallback = Arc::clone(&use_fallback);
     let uid_map = format!("{uid} {uid} 1\n").into_bytes();
     let gid_map = format!("{gid} {gid} 1\n").into_bytes();
-    // A line per bind, written only once every bind is attached.
-    let private_banner =
-        fences
-            .private_binds
-            .iter()
-            .fold(PRIVATE.as_bytes().to_vec(), |mut banner, bind| {
-                for part in [
-                    b"Build isolation: ".as_slice(),
-                    bind.source.0.as_bytes(),
-                    b" bound read-only over ",
-                    bind.target.0.as_bytes(),
-                    b".\n",
-                ] {
-                    banner.extend_from_slice(part);
-                }
-                banner
-            });
     // SAFETY: the hook uses fork-safe operations, stack storage and preallocated
     // rules/maps. Owned rule fds outlive the hook and remain CLOEXEC. No locks,
     // allocation, environment mutation or Rust stdio occur after fork.
@@ -344,14 +340,7 @@ pub fn confine<'a>(
             };
             seccompiler::apply_filter(&fences.network)
                 .map_err(|_| io::Error::from_raw_os_error(libc::EACCES))?;
-            restrict(fences.filesystem.as_raw_fd())?;
-            let message = if private_mode {
-                private_banner.as_slice()
-            } else {
-                FALLBACK.as_bytes()
-            };
-            libc::write(2, message.as_ptr().cast(), message.len());
-            Ok(())
+            restrict(fences.filesystem.as_raw_fd())
         });
     }
     Ok((use_fallback, report))

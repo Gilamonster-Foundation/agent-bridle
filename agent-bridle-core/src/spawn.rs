@@ -117,6 +117,8 @@ pub struct ConfinedChild {
     /// The effective build isolation; `None` unless the child was spawned
     /// under `ChildNetworkPolicy::PrivateBuild` on Linux.
     pub build_isolation: Option<BuildIsolation>,
+    /// Build-mode diagnostic, including attached binds, for the caller to present.
+    pub build_banner: Vec<u8>,
     /// The private build's PID namespace, `Some` exactly when
     /// `build_isolation` is `Private`. `child` is then the relay, outside the
     /// namespace. Dropping this kills every process in the namespace, so keep
@@ -148,6 +150,8 @@ pub struct ManagedSpawn {
     /// engaged one. The receiver owns it and **must** finalize it with
     /// [`crate::ProxyHandle::shutdown_and_join`] before publishing a terminal.
     pub proxy: Option<crate::net_proxy::ProxyHandle>,
+    /// Build-mode diagnostic, including attached binds, for the caller to present.
+    pub build_banner: Vec<u8>,
     /// The private build's PID namespace, as on [`ConfinedChild`]. The
     /// receiver keeps it until the execution is quiescent.
     #[cfg(target_os = "linux")]
@@ -172,6 +176,8 @@ pub struct SandboxedWorkerChild {
     pub mechanism: ConfinementMechanism,
     /// The worker's effective build isolation, as on [`ConfinedChild`].
     pub build_isolation: Option<BuildIsolation>,
+    /// Build-mode diagnostic, including attached binds, for the caller to present.
+    pub build_banner: Vec<u8>,
     /// The worker's PID namespace, as on [`ConfinedChild`]. In a private build
     /// the worker is the namespace's payload, which authentication checks.
     #[cfg(target_os = "linux")]
@@ -1438,7 +1444,7 @@ impl ConfinedCommand {
             after_apply();
             let spawned = cmd.spawn();
             #[cfg(target_os = "linux")]
-            let (child, build_isolation, build_namespace) = match preparation {
+            let (child, build_isolation, build_namespace, build_banner) = match preparation {
                 Some(prepared) => {
                     use std::sync::atomic::Ordering::Relaxed;
                     // The first child failed in namespace setup BEFORE exec.
@@ -1454,17 +1460,22 @@ impl ConfinedCommand {
                     // The hook holds this process's copy of the report sender.
                     drop(cmd);
                     let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
+                    let build_banner = match (&prepared.report, isolation) {
+                        (Some(report), BuildIsolation::Private) => report.private_banner().to_vec(),
+                        (_, BuildIsolation::DenyAllFallback) => agent_bridle_fdguard::build_isolation::FALLBACK.as_bytes().to_vec(),
+                        (None, BuildIsolation::Private) => Vec::new(),
+                    };
                     let report = prepared.report.filter(|_| isolation == BuildIsolation::Private)
                         .map(|report| report.released(&mut child)).transpose()?;
                     let namespace = BuildNamespace::from_spawn(&mut child, isolation, report)?;
-                    (child, Some(isolation), namespace)
+                    (child, Some(isolation), namespace, build_banner)
                 }
-                None => (spawned?, None, None),
+                None => (spawned?, None, None, Vec::new()),
             };
             #[cfg(not(target_os = "linux"))]
-            let (child, build_isolation) = {
+            let (child, build_isolation, build_banner) = {
                 let _ = preparation;
-                (spawned?, None)
+                (spawned?, None, Vec::new())
             };
             Ok(ConfinedChild {
                 child,
@@ -1475,6 +1486,7 @@ impl ConfinedCommand {
                 admitted: apply_admitted.admitted_body().cloned(),
                 mechanism: apply_admitted.mechanism(),
                 build_isolation,
+                build_banner,
                 #[cfg(target_os = "linux")]
                 build_namespace,
             })
@@ -1542,6 +1554,7 @@ impl ConfinedCommand {
             sandbox_kind,
             fence_id,
             admitted,
+            build_banner,
             #[cfg(target_os = "linux")]
             build_namespace,
             ..
@@ -1552,6 +1565,7 @@ impl ConfinedCommand {
             sandbox_kind,
             fence_id,
             admitted,
+            build_banner,
             proxy,
             #[cfg(target_os = "linux")]
             build_namespace,
@@ -1823,6 +1837,7 @@ impl SandboxedWorker {
             sandbox_kind: confined.sandbox_kind,
             mechanism: confined.mechanism,
             build_isolation: confined.build_isolation,
+            build_banner: confined.build_banner,
             #[cfg(target_os = "linux")]
             build_namespace: confined.build_namespace,
             control: Ok(TrustedWorkerControl {
@@ -2626,6 +2641,8 @@ mod tokio_spawn {
         /// The OS-level sandbox actually applied to the child — the honest record
         /// (mirrors [`ConfinedChild::sandbox_kind`](super::ConfinedChild)).
         pub sandbox_kind: SandboxKind,
+        /// Build-mode diagnostic for presentation beside the stderr stream.
+        pub build_banner: Vec<u8>,
         stdin: Option<pipe::Sender>,
         stdout: Option<pipe::Receiver>,
         stderr: Option<pipe::Receiver>,
@@ -2787,6 +2804,7 @@ mod tokio_spawn {
 
             let ConfinedChild {
                 mut child,
+                build_banner,
                 sandbox_kind,
                 #[cfg(target_os = "linux")]
                 build_namespace,
@@ -2817,6 +2835,7 @@ mod tokio_spawn {
 
             Ok(ConfinedTokioChild {
                 sandbox_kind,
+                build_banner,
                 stdin,
                 stdout,
                 stderr,
@@ -3588,6 +3607,7 @@ mod tests {
                     crate::ChildNetworkPolicy::LandlockOnly,
                 ),
                 build_isolation: None,
+                build_banner: Vec::new(),
                 #[cfg(target_os = "linux")]
                 build_namespace: None,
                 control: Ok(hello_control(host)),
@@ -3653,6 +3673,7 @@ mod tests {
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
             build_isolation: None,
+            build_banner: Vec::new(),
             #[cfg(target_os = "linux")]
             build_namespace: None,
             control: Ok(control),
@@ -3935,6 +3956,7 @@ mod tests {
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
             build_isolation: None,
+            build_banner: Vec::new(),
             #[cfg(target_os = "linux")]
             build_namespace: None,
             control: Ok(control),

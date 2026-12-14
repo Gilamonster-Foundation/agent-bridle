@@ -203,6 +203,13 @@ unsafe fn spawn_members(
 ) -> io::Result<()> {
     // SAFETY: called in the single-threaded pre-exec child.
     unsafe {
+        // The relay identifies itself while alive, before it owns children.
+        // The launcher never opens a pidfd by a potentially recycled PID.
+        let me = libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0u32) as i32;
+        check(me)?;
+        send_rights(report.identity, b"I", &[me])?;
+        libc::close(me);
+        libc::close(report.identity);
         // An explicit ignore or SA_NOCLDWAIT can discard a child's status
         // before its parent gets another instruction. Save the entire action
         // for the payload and make both clones waitable from birth.
@@ -234,7 +241,8 @@ unsafe fn spawn_members(
         let mut initfd = -1;
         let init = fork_raw(&mut initfd).map_err(retry)?;
         if init == 0 {
-            report.close(); // Neither endpoint reaches init.
+            report.close_senders();
+            libc::close(report.decision);
             run_init(lifeline[0], ready[1]);
             libc::_exit(1);
         }
@@ -251,14 +259,15 @@ unsafe fn spawn_members(
         };
         match payload {
             Ok(0) => {
-                report.close(); // Neither endpoint reaches payload setup.
+                report.close_senders(); // Neither endpoint reaches payload setup.
                 libc::close(initfd);
                 libc::close(lifeline[1]);
                 libc::close(gate[1]);
-                // The byte authorizes release. EOF follows its receipt. On a
-                // failed receipt the relay kills this child before closing.
+                // The gate closes after publication or on relay death.
                 let permitted = matches!(read_byte(gate[0]), Ok(Some(b'G')))
-                    && matches!(read_byte(gate[0]), Ok(None));
+                    && matches!(read_byte(gate[0]), Ok(None))
+                    && startup::payload_released(report.decision);
+                libc::close(report.decision);
                 libc::close(gate[0]);
                 if !permitted {
                     return Err(io::Error::from_raw_os_error(libc::ECANCELED));
@@ -268,7 +277,7 @@ unsafe fn spawn_members(
             }
             Ok(payload) => {
                 libc::close(gate[0]);
-                let startup = setup_relay(&mut [
+                let mut startup = setup_relay(&mut [
                     report.handles,
                     initfd,
                     payloadfd,
@@ -290,9 +299,15 @@ unsafe fn spawn_members(
                         end_namespace(initfd, fd, &signal);
                     }
                 };
+                let published = startup.is_ok();
+                if published {
+                    libc::close(gate[1]);
+                    if !startup::await_acceptance(report.status, payloadfd) {
+                        startup = Err(startup::CANCELED);
+                    }
+                }
                 if startup.is_err() {
-                    // Keep the gate open until the payload is dead. Its
-                    // cooperation and std's private exec-status fd are optional.
+                    // Cancellation also works for a stopped payload.
                     if signal(payloadfd, libc::SIGKILL)
                         .as_ref()
                         .is_err_and(hard_signal_error)
@@ -300,7 +315,6 @@ unsafe fn spawn_members(
                         teardown();
                     }
                 } else {
-                    libc::close(gate[1]);
                     libc::close(report.status);
                 }
                 let outcome = wait(payload, payloadfd, &mut teardown);
@@ -309,7 +323,9 @@ unsafe fn spawn_members(
                 wait(init, initfd, &mut || {});
                 libc::close(initfd);
                 if let Err(reason) = startup {
-                    libc::close(gate[1]);
+                    if !published {
+                        libc::close(gate[1]);
+                    }
                     let _ = send_byte(report.status, reason);
                     libc::close(report.status);
                     libc::_exit(1);
@@ -387,8 +403,22 @@ unsafe fn send_startup(channel: i32, pids: [i32; 2], descriptors: [i32; 2]) -> i
         bytes[..8].copy_from_slice(STARTUP_REPORT_TAG);
         bytes[8..12].copy_from_slice(&(pids[0] as u32).to_ne_bytes());
         bytes[12..].copy_from_slice(&(pids[1] as u32).to_ne_bytes());
+        send_rights(channel, &bytes, &descriptors)
+    }
+}
+
+/// Both report types fit the fixed ancillary buffer (at most two pidfds).
+unsafe fn send_rights<const N: usize>(
+    channel: i32,
+    bytes: &[u8],
+    descriptors: &[i32; N],
+) -> io::Result<()> {
+    const {
+        assert!(N <= 2);
+    }
+    unsafe {
         let mut iov = libc::iovec {
-            iov_base: bytes.as_mut_ptr().cast(),
+            iov_base: bytes.as_ptr().cast_mut().cast(),
             iov_len: bytes.len(),
         };
         // usize alignment suffices for cmsghdr on supported Linux ABIs.
@@ -398,15 +428,15 @@ unsafe fn send_startup(channel: i32, pids: [i32; 2], descriptors: [i32; 2]) -> i
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
         // musl uses socklen_t where glibc uses size_t for these lengths.
-        message.msg_controllen = libc::CMSG_SPACE(std::mem::size_of_val(&descriptors) as u32) as _;
+        message.msg_controllen = libc::CMSG_SPACE(std::mem::size_of_val(descriptors) as u32) as _;
         let header = libc::CMSG_FIRSTHDR(&message);
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&descriptors) as u32) as _;
+        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(descriptors) as u32) as _;
         std::ptr::copy_nonoverlapping(
             descriptors.as_ptr(),
             libc::CMSG_DATA(header).cast::<i32>(),
-            2,
+            N,
         );
         loop {
             let count = libc::syscall(libc::SYS_sendmsg, channel, &message, libc::MSG_NOSIGNAL);

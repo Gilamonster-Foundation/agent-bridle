@@ -12,7 +12,7 @@
 #![cfg(target_os = "linux")]
 
 use agent_bridle_fdguard::build_isolation::{
-    confine, BuildFences, Fences, SameObjectBind, FALLBACK, PRIVATE, RETRY_DENY_ALL,
+    confine, BuildFences, Fences, SameObjectBind, StartupReport, FALLBACK, PRIVATE, RETRY_DENY_ALL,
     STARTUP_REPORT_TAG,
 };
 use linux_raw_sys::landlock as ll;
@@ -449,7 +449,7 @@ fn a_covered_root_runs_the_child_under_deny_all() {
         "a /tmp root selects the fallback"
     );
     let (stderr, fields) = probe(&mut command).unwrap();
-    assert!(stderr.starts_with(FALLBACK), "{stderr}");
+    assert!(!stderr.contains(FALLBACK), "{stderr}");
     let eacces = libc::EACCES.to_string();
     let expected = ["inet", "connect", "tmp", "var_tmp", "pty"].map(|key| (key, eacces.as_str()));
     check(&fields, &expected);
@@ -472,7 +472,7 @@ fn a_failed_private_setup_retries_under_deny_all() {
     assert_eq!(error.raw_os_error(), Some(RETRY_DENY_ALL), "{error}");
     fallback.store(true, Ordering::Relaxed);
     let (stderr, fields) = probe(&mut command).unwrap();
-    assert!(stderr.starts_with(FALLBACK), "{stderr}");
+    assert!(!stderr.contains(FALLBACK), "{stderr}");
     check(&fields, &[("inet", &libc::EACCES.to_string())]);
 }
 
@@ -581,11 +581,18 @@ fn spawn_private(command: &mut Command, fallback: &AtomicBool) -> Option<Child> 
     }
 }
 
-/// Run the child in private mode, which must say so on stderr, or `None`
+/// Run the confirmed private child and check its launcher diagnostic, or `None`
 /// (skipped) where private mode cannot run here.
-fn private(command: &mut Command, fallback: &AtomicBool) -> Option<Run> {
-    let run = finish(spawn_private(command, fallback)?).unwrap();
-    assert!(run.stderr.starts_with(PRIVATE), "{}", run.stderr);
+fn private(
+    command: &mut Command,
+    fallback: &AtomicBool,
+    report: Option<StartupReport>,
+) -> Option<Run> {
+    let mut child = spawn_private(command, fallback)?;
+    let report = report.unwrap();
+    assert!(report.private_banner().starts_with(PRIVATE.as_bytes()));
+    report.released(&mut child).unwrap();
+    let run = finish(child).unwrap();
     Some(run)
 }
 
@@ -598,10 +605,10 @@ fn private(command: &mut Command, fallback: &AtomicBool) -> Option<Run> {
 fn private_mode_isolates_loopback_scratch_accounts_and_ptys() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let Some((mut command, fallback, _report)) = confined(port, SCRATCH, &[], |_| ()) else {
+    let Some((mut command, fallback, report)) = confined(port, SCRATCH, &[], |_| ()) else {
         return;
     };
-    let Some(Run { fields, .. }) = private(&mut command, &fallback) else {
+    let Some(Run { fields, .. }) = private(&mut command, &fallback, report) else {
         return;
     };
     // A host mount granted in place of a fresh one keeps the host's device id,
@@ -661,11 +668,15 @@ fn private_mode_binds_only_the_held_source_over_its_target() {
         let bind = SameObjectBind::new(&source, held(&source), &target, held(&target));
         fences.private_binds.push(bind.unwrap());
     };
-    let Some((mut command, fallback, _report)) = confined(0, SCRATCH, &[], bound) else {
+    let Some((mut command, fallback, report)) = confined(0, SCRATCH, &[], bound) else {
         return;
     };
     let host_target = id(&target);
-    let Some(Run { stderr, fields, .. }) = private(&mut command, &fallback) else {
+    let bind_banner = report
+        .as_ref()
+        .map(|r| r.private_banner().to_vec())
+        .unwrap_or_default();
+    let Some(Run { fields, .. }) = private(&mut command, &fallback, report) else {
         return;
     };
     let banner = format!(
@@ -673,7 +684,7 @@ fn private_mode_binds_only_the_held_source_over_its_target() {
         source.display(),
         target.display()
     );
-    assert!(stderr.contains(&banner), "{stderr}");
+    assert!(String::from_utf8_lossy(&bind_banner).contains(&banner));
     let attached = (libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV).to_string();
     check(
         &fields,
@@ -682,7 +693,7 @@ fn private_mode_binds_only_the_held_source_over_its_target() {
     assert_eq!(id(&target), host_target, "the bind reached the host");
     fallback.store(true, Ordering::Relaxed);
     let (stderr, fields) = probe(&mut command).unwrap();
-    assert!(stderr.starts_with(FALLBACK), "{stderr}");
+    assert!(!stderr.contains(FALLBACK), "{stderr}");
     check(&fields, &[("alias", &host_target)]);
     for replaced in [&source, &target] {
         let (mut command, _, _report) = confined(0, SCRATCH, &[], bound).unwrap();
@@ -718,7 +729,7 @@ fn private_mode_runs_the_child_in_its_own_pid_namespace_and_proc() {
     };
     let report = report.unwrap().released(&mut child).unwrap();
     let run = finish(child).unwrap();
-    assert!(run.stderr.starts_with(PRIVATE), "{}", run.stderr);
+    assert!(!run.stderr.contains(PRIVATE), "{}", run.stderr);
     let (eperm, eacces) = (libc::EPERM.to_string(), libc::EACCES.to_string());
     let flags = libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC;
     check(
@@ -808,7 +819,7 @@ fn private_mode_relay_and_init_are_not_dumpable() {
     }
     drop(child.stdin.take());
     let run = finish(child).unwrap();
-    assert!(run.stderr.starts_with(PRIVATE), "{}", run.stderr);
+    assert!(!run.stderr.contains(PRIVATE), "{}", run.stderr);
     assert_eq!(run.status.code(), Some(0));
 }
 
@@ -828,11 +839,11 @@ fn private_mode_mirrors_the_child_and_signals_only_its_own_group() {
         ("exit", Some(7), None),
         ("kill-group", None, Some(libc::SIGKILL)),
     ] {
-        let Some((mut command, fallback, _report)) = confined(0, SCRATCH, &[], |_| ()) else {
+        let Some((mut command, fallback, report)) = confined(0, SCRATCH, &[], |_| ()) else {
             break;
         };
         command.env(THEN, then).process_group(group);
-        let Some(run) = private(&mut command, &fallback) else {
+        let Some(run) = private(&mut command, &fallback, report) else {
             break;
         };
         assert_eq!(
@@ -854,14 +865,14 @@ fn private_mode_mirrors_the_child_and_signals_only_its_own_group() {
 /// group, still holds the lock it inherited.
 #[test]
 fn private_mode_ends_every_process_before_the_relay_exits() {
-    let Some((mut command, fallback, _report)) = confined(0, SCRATCH, &[], |_| ()) else {
+    let Some((mut command, fallback, report)) = confined(0, SCRATCH, &[], |_| ()) else {
         return;
     };
     let lock = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("build-isolation-lock-{}", std::process::id()));
     let file = File::create(&lock).unwrap();
     command.env(THEN, "linger").env(LOCK, &lock);
-    let run = private(&mut command, &fallback);
+    let run = private(&mut command, &fallback, report);
     std::fs::remove_file(&lock).unwrap();
     let Some(run) = run else {
         return;
