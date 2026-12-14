@@ -619,6 +619,9 @@ mod tests {
     #[test]
     fn launcher_image_replaces_only_a_recognised_stub_with_a_permitted_real_tool() {
         let root = std::env::temp_dir().join(format!("bridle-launcher-{}", std::process::id()));
+        // A failed run leaves its tree behind, and a later run that gets the same
+        // process id would trip over its files and links: start from nothing.
+        let _ = std::fs::remove_dir_all(&root);
         let (stubs, real) = (root.join("stubs"), root.join("real"));
         std::fs::create_dir_all(&stubs).unwrap();
         std::fs::create_dir_all(&real).unwrap();
