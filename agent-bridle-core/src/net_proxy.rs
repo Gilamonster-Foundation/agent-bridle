@@ -669,7 +669,16 @@ impl ConnCloser {
     }
 
     fn set_origin(&self, origin: Box<dyn Conn>) {
+        // Finding 4: if shutdown already aborted this connection, the origin
+        // must be force-closed the moment it is registered — a late dialer
+        // would otherwise keep an idle tunnel's origin alive past the sweep.
+        let aborted = matches!(*lock(&self.outcome), Some(ConnOutcome::Aborted));
         *lock(&self.origin) = Some(origin);
+        if aborted {
+            if let Some(o) = lock(&self.origin).as_deref() {
+                let _ = o.shutdown(Shutdown::Both);
+            }
+        }
     }
 
     /// Force-close every proxy-owned socket end for this connection. Idempotent
@@ -1138,6 +1147,7 @@ fn start_internal(
                             continue;
                         }
                     };
+                    let closer = Arc::clone(&closer);
 
                     let policy = policy.clone();
                     let resolver = Arc::clone(&resolver);
@@ -1146,45 +1156,63 @@ fn start_internal(
                     let shared_for_worker = Arc::clone(&shared);
                     let hooks_for_worker = hooks.clone();
                     let closer_for_worker = Arc::clone(&closer);
-                    let spawn_result = thread::Builder::new()
-                        .name("agent-bridle-egress-conn".to_string())
-                        .spawn(move || {
-                            let env = ConnEnv {
-                                policy: &policy,
-                                connector: connector.as_ref(),
-                                resolver: resolver.as_ref(),
-                                sink: sink.as_ref(),
-                            };
-                            run_worker(
-                                client,
-                                &env,
-                                &shared_for_worker.evidence,
-                                &closer_for_worker,
-                                &hooks_for_worker,
-                            )
-                        });
-                    match spawn_result {
-                        Ok(handle) => {
-                            let count = {
-                                let mut book = lock(&shared.workers);
-                                let id = book.next_id;
-                                book.next_id += 1;
-                                book.active.insert(id, (handle, closer));
-                                book.active.len()
-                            };
-                            shared.high_water.fetch_max(count, Ordering::SeqCst);
-                            lock(&shared.evidence).accepted += 1;
+                    // Finding 4: register the closer BEFORE spawning, so a
+                    // concurrent `begin_shutdown` sweep can never miss this
+                    // connection (a worker spawned before its closer was
+                    // registered would be waited on but never force-closed).
+                    let (id, handle) = {
+                        let mut book = lock(&shared.workers);
+                        let id = book.next_id;
+                        book.next_id += 1;
+                        let handle = thread::Builder::new()
+                            .name("agent-bridle-egress-conn".to_string())
+                            .spawn(move || {
+                                let env = ConnEnv {
+                                    policy: &policy,
+                                    connector: connector.as_ref(),
+                                    resolver: resolver.as_ref(),
+                                    sink: sink.as_ref(),
+                                };
+                                run_worker(
+                                    client,
+                                    &env,
+                                    &shared_for_worker.evidence,
+                                    &closer_for_worker,
+                                    &hooks_for_worker,
+                                )
+                            });
+                        match handle {
+                            Ok(h) => {
+                                book.active.insert(id, (h, Arc::clone(&closer)));
+                                (id, true)
+                            }
+                            Err(_) => (id, false),
                         }
-                        Err(_) => {
-                            // `client` was moved into the failed spawn attempt's
-                            // closure and is gone with it; `closer` (not yet
-                            // registered anywhere) still holds a live dup, so the
-                            // client gets the same 503 the capacity/injected
-                            // paths give it rather than a bare reset.
-                            lock(&shared.evidence).worker_spawn_failures += 1;
-                            let guard = lock(&closer.client);
-                            let _ = respond(guard.as_ref(), 503, "Service Unavailable");
+                    };
+                    // Admission decision after registration: a shutdown that
+                    // began while this connection was being admitted is
+                    // already covered — the closer is in the book, so the
+                    // sweep's force-close and the drain's join both see it.
+                    if handle && shared.lifecycle.load(Ordering::SeqCst) != LIFECYCLE_RUNNING {
+                        let mut book = lock(&shared.workers);
+                        if let Some((h, closer)) = book.active.remove(&id) {
+                            drop(book);
+                            closer.close_all();
+                            tally_join(&shared, h.join());
+                            continue;
                         }
+                    }
+                    if handle {
+                        let count = lock(&shared.workers).active.len();
+                        shared.high_water.fetch_max(count, Ordering::SeqCst);
+                        lock(&shared.evidence).accepted += 1;
+                    } else {
+                        // The spawn failed; `closer` was never registered,
+                        // so no sweep can reach it. Give the client the same
+                        // 503 the capacity/injected paths give it.
+                        lock(&shared.evidence).worker_spawn_failures += 1;
+                        let guard = lock(&closer.client);
+                        let _ = respond(guard.as_ref(), 503, "Service Unavailable");
                     }
                 }
             })?
@@ -1803,6 +1831,31 @@ mod tests {
             })));
             let connection = std::thread::spawn(|| ConnOutcome::Aborted);
             lock(&shared.workers).active.insert(0, (connection, closer));
+            (
+                Self {
+                    addr: ([127, 0, 0, 1], 0).into(),
+                    accept: None,
+                    shared,
+                },
+                rx,
+            )
+        }
+
+        /// Finding 4 recorder: a live proxy whose lifecycle is already shut
+        /// down, plus a receiver that fires when the sweep force-closes a
+        /// client end.
+        pub(crate) fn admission_recorder() -> (Self, std::sync::mpsc::Receiver<()>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let shared = Arc::new(Shared::new(1));
+            let closer = Arc::new(ConnCloser::new(Box::new(ScriptedConn {
+                shutdown: Some(tx),
+                ..Default::default()
+            })));
+            let connection = std::thread::spawn(|| ConnOutcome::Aborted);
+            lock(&shared.workers).active.insert(0, (connection, closer));
+            shared
+                .lifecycle
+                .store(LIFECYCLE_SHUTTING_DOWN, Ordering::SeqCst);
             (
                 Self {
                     addr: ([127, 0, 0, 1], 0).into(),
@@ -3346,6 +3399,43 @@ mod tests {
         );
 
         drop(proxy);
+    }
+
+    /// Finding 4 registration boundary A: an origin registered on a
+    /// connection whose outcome was already forced to Aborted (the sweep ran
+    /// between worker start and origin registration) must be force-closed
+    /// immediately instead of surviving the sweep idle.
+    #[test]
+    fn late_origin_registration_is_closed_when_aborted() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let closer = ConnCloser::new(Box::new(ScriptedConn {
+            shutdown: Some(tx.clone()),
+            ..Default::default()
+        }));
+        closer.close_all();
+        assert!(
+            rx.try_recv().is_ok(),
+            "the sweep must force-close the client end"
+        );
+        let origin = ScriptedConn {
+            shutdown: Some(tx),
+            ..Default::default()
+        };
+        closer.set_origin(Box::new(origin));
+        rx.recv_timeout(Duration::from_millis(200))
+            .expect("an origin registered after the sweep must be closed at once");
+    }
+
+    /// Finding 4 registration boundary B: a connection whose closer is
+    /// registered while shutdown is already in flight is force-closed by the
+    /// sweep's close_all (the admission race the serialized registration
+    /// closes).
+    #[test]
+    fn sweep_closes_a_connection_registered_during_shutdown() {
+        let (proxy, rx) = ProxyHandle::admission_recorder();
+        proxy.begin_shutdown();
+        rx.recv_timeout(Duration::from_millis(500))
+            .expect("the shutdown sweep must force-close the tracked client end");
     }
 
     /// The other always-on REAL-socket test: it must exercise the actual
