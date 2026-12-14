@@ -14,6 +14,7 @@
 # The #408 NUL-device target is intentionally asymmetric only for native Git and
 # elevation: CI/nightly require both; local `just check-windows` still hard-requires
 # AppContainer but permits its documented explicit Git/elevation skip.
+# The Linux CI job and `just check` both run scripts/test-publish-check.sh.
 # CI-only: ci.yml opts into broker_transport_real on Linux and macOS.
 # CI-only: the `cargo-audit` job in security-audit.yml (whole-lockfile audit).
 # CI-only: .github/workflows/userns-proofs.yml, which switches user namespaces on
