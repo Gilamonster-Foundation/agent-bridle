@@ -323,14 +323,11 @@ jobs:
             echo "${crate}: LICENSE + NOTICE present"
           done
 
-      # PIPELINE PARITY: same handling as the `publish-check` recipe in justfile
-      # and the publishability gate in ci.yml (#377). On a lockstep version bump
-      # `agent-bridle-core` requires `agent-bridle-fdguard` at a version that
-      # does not exist on crates.io yet — fdguard is published by the very next
-      # step, first in topological order — so the dry run cannot resolve it.
-      # Then both crates are packaged together, and each must compile from its
-      # tarball before the publish loop uploads them with `--no-verify`. Every
-      # other failure still fails.
+      # PIPELINE PARITY: justfile's publish-check and the Linux CI job also
+      # package the local pair when a lockstep bump precedes fdguard's release.
+      # The push gate verifies the pair even after a successful dry-run. This
+      # release preflight accepts a successful registry dry-run before the
+      # fdguard-first publish loop below.
       - name: Verify the independent root package without publish credentials
         run: |
           set -uo pipefail
