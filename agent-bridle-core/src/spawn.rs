@@ -1662,8 +1662,9 @@ impl SandboxedWorker {
     /// path: files, subdirectories, chains, relative links and other targets
     /// are refused. A root may neither contain nor lie under write authority
     /// (the request's write grants, private-build scratch, configured device
-    /// sinks), nor may any ancestor of it or the executable, and it must be
-    /// outside any configured protected-root inventory. These checks compare
+    /// sinks). The executable and every ancestor traversed while resolving a
+    /// root's name must also lie outside write authority. The root must be
+    /// disjoint from any configured protected-root inventory. These checks compare
     /// canonical paths, so they cannot see a bind mount or firmlink that names
     /// a write root another way. An unrestricted or unresolved write grant
     /// refuses these resources. Validation occurs at spawn; the caller must
@@ -1736,7 +1737,7 @@ impl SandboxedWorker {
             .map_err(|error| ToolError::denied(format!("worker executable is invalid: {error}")))?;
         // Read once, so validation and the spawn below cannot disagree.
         let unbridled = crate::is_unbridled();
-        let worker_read_resources = canonical_worker_read_resources(
+        let (worker_read_resources, lookup_paths) = canonical_worker_read_resources(
             &self.read_only_resources,
             if unbridled {
                 &crate::Scope::All
@@ -1789,10 +1790,7 @@ impl SandboxedWorker {
             .new_process_group()
             .sandbox_policy(self.sandbox_policy);
         if private_build {
-            command.worker_resource_lookups =
-                worker_resource_lookup_paths(self.read_only_resources).map_err(|error| {
-                    ToolError::denied(format!("cannot inspect worker resource spelling: {error}"))
-                })?;
+            command.worker_resource_lookups = lookup_paths;
             for (name, value) in self.temporary_env {
                 command = command.env(name, value);
             }
@@ -1846,11 +1844,14 @@ impl SandboxedWorker {
 /// Keep the paths the kernel traverses when looking up a resource in the child.
 /// A link can cross a private mount and return to the original filesystem, so
 /// comparing just its first and last names loses an intermediate dependency.
-/// These inputs only select build isolation. The fence still uses canonical roots.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Validation and build isolation use these names. The fence uses canonical roots.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn worker_resource_lookup_paths(mut pending: Vec<PathBuf>) -> std::io::Result<Vec<PathBuf>> {
     let mut names = BTreeSet::new();
     while let Some(path) = pending.pop() {
+        // A trailing slash or /. makes symlink_metadata follow the leaf link.
+        // Components strip those suffixes while preserving parent components.
+        let path: PathBuf = path.components().collect();
         if !names.insert(path.clone()) || path == path.canonicalize()? {
             continue;
         }
@@ -1875,7 +1876,7 @@ fn worker_resource_lookup_paths(mut pending: Vec<PathBuf>) -> std::io::Result<Ve
     Ok(names.into_iter().collect())
 }
 
-/// Resolve narrowly declared worker aliases without trusting mutable child paths.
+/// Return the canonical read roots and the lookup spellings checked for relocation.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn canonical_worker_read_resources(
     resources: &[PathBuf],
@@ -1883,9 +1884,9 @@ fn canonical_worker_read_resources(
     scratch: &[PathBuf],
     executable: &Path,
     policy: &SandboxPolicy,
-) -> ToolResult<BTreeSet<String>> {
+) -> ToolResult<(BTreeSet<String>, Vec<PathBuf>)> {
     if resources.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok((BTreeSet::new(), Vec::new()));
     }
     let crate::Scope::Only(write_grants) = writable else {
         return Err(ToolError::denied(
@@ -1942,16 +1943,18 @@ fn canonical_worker_read_resources(
         }
         Some(_) => policy.resolve_named_root_protected_roots()?,
     };
-    let mut roots = BTreeSet::new();
-    for resource in resources {
-        if !resource.is_absolute() {
-            return Err(ToolError::denied(
-                "worker resource directory must be absolute",
-            ));
-        }
-        // A safe canonical target does not make a writable alias leading to it
-        // safe: the child could replace that alias or relocate its parent.
-        for ancestor in resource.ancestors() {
+    if resources.iter().any(|resource| !resource.is_absolute()) {
+        return Err(ToolError::denied(
+            "worker resource directory must be absolute",
+        ));
+    }
+    let lookup_paths = worker_resource_lookup_paths(resources.to_vec()).map_err(|error| {
+        ToolError::denied(format!("cannot inspect worker resource spelling: {error}"))
+    })?;
+    // A link reached along the way can have a writable parent even when
+    // both the supplied name and the final resource are outside write roots.
+    for spelling in &lookup_paths {
+        for ancestor in spelling.ancestors() {
             let ancestor = ancestor.canonicalize().map_err(|error| {
                 ToolError::denied(format!("cannot resolve worker resource ancestor: {error}"))
             })?;
@@ -1961,6 +1964,10 @@ fn canonical_worker_read_resources(
                 ));
             }
         }
+    }
+
+    let mut roots = BTreeSet::new();
+    for resource in resources {
         let root = resource.canonicalize().map_err(|error| {
             ToolError::denied(format!("cannot resolve worker resource directory: {error}"))
         })?;
@@ -1995,7 +2002,7 @@ fn canonical_worker_read_resources(
         validate_worker_aliases(std::fs::read_dir(&root), executable)?;
         roots.insert(root_text.to_owned());
     }
-    Ok(roots)
+    Ok((roots, lookup_paths))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -2048,6 +2055,7 @@ mod read_resource_tests {
     }
     fn resolve(roots: &[PathBuf], writable: Scope<String>) -> ToolResult<BTreeSet<String>> {
         canonical_worker_read_resources(roots, &writable, &[], &exe(), &SandboxPolicy::default())
+            .map(|(roots, _)| roots)
     }
     fn only(path: &Path) -> Scope<String> {
         Scope::only([path.to_str().unwrap().to_owned()])
@@ -2211,6 +2219,26 @@ mod read_resource_tests {
         }
     }
 
+    /// #565: a trailing slash or dot must preserve intermediate lookup paths.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn read_resources_keep_intermediate_lookup_paths_for_directory_spellings() {
+        let dir = ResourceDir::new();
+        let resource = dir.dir("resource");
+        let alias = dir.0.join("alias");
+        let name = dir.0.join("name");
+        std::os::unix::fs::symlink(resource, &alias).unwrap();
+        std::os::unix::fs::symlink(&alias, &name).unwrap();
+        for spelling in [name.join(""), name.join("."), name] {
+            let paths = worker_resource_lookup_paths(vec![spelling.clone()]).unwrap();
+            assert!(
+                paths.contains(&alias),
+                "missing intermediate link for {spelling:?}"
+            );
+        }
+    }
+
+    /// #565: the grant applies to intermediate links in the root's own name.
     #[cfg(unix)]
     #[test]
     fn read_resources_reject_relocatable_alias_ancestors() {
@@ -2219,7 +2247,15 @@ mod read_resource_tests {
         let writable = dir.dir("writable");
         let alias = writable.join("resource-alias");
         std::os::unix::fs::symlink(resource, &alias).unwrap();
-        assert!(resolve(&[alias], only(&writable)).is_err());
+        let name = dir.0.join("name");
+        std::os::unix::fs::symlink(&alias, &name).unwrap();
+        for spelling in [alias, name] {
+            let error = resolve(&[spelling], only(&writable)).unwrap_err();
+            assert!(
+                error.to_string().contains("writable relocation ancestor"),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4585,6 +4621,7 @@ mod tests {
 mod landlock_child_tests {
     use super::*;
     use crate::{landlock_is_supported, Gate, Tool};
+    use resource_test_dir::ResourceDir;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4854,20 +4891,18 @@ mod landlock_child_tests {
                 .find(|path| Path::new(path).exists())
                 .expect("a system program for this test")
         };
-        let worker = unique_dir("resource-worker").join("worker-sh");
+        let tmp = std::env::temp_dir();
+        let worker_dir = ResourceDir::new_in(&tmp);
+        let worker = worker_dir.0.join("worker-sh");
         crate::sandbox::copy_executable(system(["/bin/sh", "/usr/bin/sh"]), &worker);
-        let resource = unique_dir("read-resource");
+        let resource = ResourceDir::new_in(&tmp);
         crate::sandbox::copy_executable(
             system(["/bin/true", "/usr/bin/true"]),
-            &resource.join("tool"),
+            &resource.0.join("tool"),
         );
-        let resource = resource
-            .canonicalize()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let granted = unique_dir("resource-granted");
-        let granted_text = granted.to_string_lossy().into_owned();
+        let resource_text = resource.0.to_str().unwrap();
+        let granted = ResourceDir::new_in(&tmp);
+        let granted_text = granted.0.to_str().unwrap().to_owned();
         let cx = ctx(Caveats {
             fs_read: Scope::only([granted_text.clone()]),
             fs_write: Scope::only([granted_text]),
@@ -4880,20 +4915,17 @@ mod landlock_child_tests {
             r#""$1/tool"; [ $? -eq 126 ] || exit 13"#,
         );
         let mut command = ConfinedCommand::new(worker.to_string_lossy().into_owned())
-            .args(["-c", script, "worker", resource.as_str()])
+            .args(["-c", script, "worker", resource_text])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        command.worker_read_resources = BTreeSet::from([resource.clone()]);
+        command.worker_read_resources = BTreeSet::from([resource_text.to_owned()]);
         let status = command
             .spawn_authorized(&cx, cx.caveats().clone(), SpawnAuthority::TrustedWorker)
             .expect("a worker with a declared read resource must spawn")
             .child
             .wait()
             .expect("wait");
-        for dir in [worker.parent().unwrap(), Path::new(&resource), &granted] {
-            let _ = fs::remove_dir_all(dir);
-        }
         assert_eq!(
             status.code(),
             Some(0),
@@ -4914,19 +4946,20 @@ mod landlock_child_tests {
         ) {
             return;
         }
-        let cwd = unique_dir("resource-cwd");
-        let writable = unique_dir("resource-writable");
-        let resource = unique_dir("resource-root");
+        let tmp = std::env::temp_dir();
+        let cwd = ResourceDir::new_in(&tmp);
+        let writable = ResourceDir::new_in(&tmp);
+        let resource = ResourceDir::new_in(&tmp);
         let cx = ctx(Caveats {
-            fs_read: Scope::only([cwd.to_string_lossy().into_owned()]),
-            fs_write: Scope::only([writable.to_string_lossy().into_owned()]),
+            fs_read: Scope::only([cwd.0.to_str().unwrap().to_owned()]),
+            fs_write: Scope::only([writable.0.to_str().unwrap().to_owned()]),
             exec: Scope::only([]),
             ..Caveats::top()
         });
         let fence = |roots: Vec<PathBuf>| {
             let mut worker = SandboxedWorker::brush()
                 .read_only_resources(roots)
-                .spawn(&cx, "nonce", &cwd)
+                .spawn(&cx, "nonce", &cwd.0)
                 .expect("spawn");
             let id = worker.control.as_ref().unwrap().fence.fence_id.clone();
             let _ = worker.child.kill();
@@ -4935,12 +4968,9 @@ mod landlock_child_tests {
         };
         let ids = [
             fence(vec![]),
-            fence(vec![resource.clone()]),
-            fence(vec![cwd.clone()]),
+            fence(vec![resource.0.clone()]),
+            fence(vec![cwd.0.clone()]),
         ];
-        for dir in [&cwd, &writable, &resource] {
-            let _ = fs::remove_dir_all(dir);
-        }
         assert_ne!(ids[0], ids[1]);
         assert_eq!(ids[0], ids[2], "an already granted read changes no caveat");
     }
