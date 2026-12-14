@@ -1251,10 +1251,15 @@ mod cancel_tests {
         )
         .unwrap();
         let completion = worker.try_reap(Instant::now());
-        // Use a fresh, live relay for the explicit termination leg.
+        // DenyDirect enforces the same empty net grant for the stand-in
+        // without creating a second private PID namespace.
         worker.confined.child = ConfinedCommand::new("/bin/cat")
             .new_process_group()
             .stdin(ConfinedStdio::Piped)
+            .sandbox_policy(Arc::new(SandboxPolicy {
+                child_network: ChildNetworkPolicy::DenyDirect,
+                ..SandboxPolicy::default()
+            }))
             .spawn(&grant)
             .unwrap()
             .child;
