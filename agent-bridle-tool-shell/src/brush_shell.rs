@@ -391,45 +391,15 @@ impl Tool for BrushShellTool {
             // Keep resources in the process owner's lifetime, not just the
             // cancellable async waiter's stack.
             let _execution_lease = execution_lease;
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let mut broker_runtime = None;
-            let deadline = std::time::Instant::now() + timeout;
-            // No broker endpoint exists before the worker hello is verified.
-            // OwnedWorker in supervise_worker reaps before this runtime drops.
-            let delegate = |worker_pid| {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                match command_broker {
-                    Some(broker) => {
-                        let (runtime, endpoint) = crate::broker_runtime::BrokerRuntime::start(
-                            broker,
-                            context,
-                            worker_pid,
-                            cancelled.clone(),
-                            deadline,
-                        )?;
-                        broker_runtime = Some(runtime);
-                        Ok(Some(endpoint))
-                    }
-                    None => Ok(None),
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                {
-                    let _ = (worker_pid, command_broker, context, deadline);
-                    Ok(None)
-                }
-            };
-            let result = supervise_worker(
+            supervise_worker(
                 confined,
                 &payload,
                 timeout,
                 max_output,
                 worker_output,
                 &cancelled,
-                delegate,
-            );
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            drop(broker_runtime);
-            result
+                command_broker.map(|broker| (broker, context)),
+            )
         })
         .await
         .map_err(|error| ToolError::Exec(std::io::Error::other(format!("join: {error}"))))??;
@@ -487,9 +457,37 @@ fn supervise_worker(
     timeout: Duration,
     max_output: usize,
     output: OutputEmitter,
-    cancelled: &AtomicBool,
-    delegate: impl FnOnce(u32) -> ToolResult<Option<crate::brush_worker::WorkerEndpoint>>,
+    cancelled: &Arc<AtomicBool>,
+    command_broker: Option<(Arc<dyn crate::CommandBroker>, ToolContext)>,
 ) -> ToolResult<Supervised> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut broker_runtime = None;
+    let deadline = std::time::Instant::now() + timeout;
+    // No broker endpoint exists before the worker hello is verified.
+    // The blocking owner holds the broker argument until after its locals
+    // drop. The worker guard reaps first, then the runtime joins callbacks.
+    let delegate = |worker_pid| {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        match &command_broker {
+            Some((broker, context)) => {
+                let (runtime, endpoint) = crate::broker_runtime::BrokerRuntime::start(
+                    broker.clone(),
+                    context.clone(),
+                    worker_pid,
+                    cancelled.clone(),
+                    deadline,
+                )?;
+                broker_runtime = Some(runtime);
+                Ok(Some(endpoint))
+            }
+            None => Ok(None),
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (worker_pid, &command_broker, deadline);
+            Ok(None)
+        }
+    };
     let mut worker = OwnedWorker {
         confined,
         reaped: false,
@@ -1169,6 +1167,63 @@ mod cancel_tests {
         assert!(result.is_ok());
         assert!(!status.success(), "cancellation must terminate the child");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// An early hello failure discards the delegate before the supervisor reaps.
+    /// Sample the child's pidfd at the actual last broker drop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_worker_hello_retains_broker_until_reap() {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        use std::os::fd::{AsFd, OwnedFd};
+
+        struct ObserveReap(OwnedFd, std::sync::mpsc::Sender<bool>);
+        impl Drop for ObserveReap {
+            fn drop(&mut self) {
+                let reaped = agent_bridle_core::process_handle_pid(self.0.as_fd()).is_err();
+                self.1.send(reaped).unwrap();
+            }
+        }
+        impl crate::CommandBroker for ObserveReap {
+            fn prepare(
+                &self,
+                _: &crate::BrokerCommand,
+                _: &ToolContext,
+                _: &crate::BrokerControl,
+            ) -> ToolResult<Option<crate::PreparedBrokerCommand>> {
+                unreachable!("authentication failed before preparation")
+            }
+        }
+
+        let context = ctx(Caveats::top());
+        // The libtest binary has no private worker dispatch. Its hello fails
+        // even with a valid spawn, exercising the ordinary authentication exit.
+        let confined = SandboxedWorker::brush()
+            .allow_control_endpoint()
+            .spawn(&context, "early-hello", std::path::Path::new("/"))
+            .unwrap();
+        let handle = pidfd_open(Pid::from_child(&confined.child), PidfdFlags::empty()).unwrap();
+        assert_eq!(
+            agent_bridle_core::process_handle_pid(handle.as_fd()).unwrap(),
+            confined.child.id()
+        );
+        let (observe, observed) = std::sync::mpsc::channel();
+        let result = supervise_worker(
+            confined,
+            &WorkerPayload::new(":".into(), None, String::new(), BTreeMap::new(), 128),
+            Duration::from_secs(5),
+            128,
+            OutputEmitter::default(),
+            &Arc::new(AtomicBool::new(false)),
+            Some((Arc::new(ObserveReap(handle, observe)), context)),
+        );
+        assert!(
+            matches!(result, Err(ref err) if err.to_string().contains("authentication handshake failed"))
+        );
+        assert!(
+            observed.try_recv().unwrap(),
+            "last broker owner dropped before worker reap"
+        );
     }
 
     /// Mint a `ToolContext` the only legitimate way — through the gate.
