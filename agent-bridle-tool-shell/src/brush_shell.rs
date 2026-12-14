@@ -666,20 +666,29 @@ impl OwnedWorker {
             }
             RelayState::Running => {}
         }
-        #[cfg(target_os = "linux")]
-        let private = self
-            .relay
-            .as_ref()
-            .map(|relay| relay.try_wait().map_err(ToolError::from));
-        #[cfg(not(target_os = "linux"))]
-        let private = None;
-        let status = private
-            .unwrap_or_else(|| reap_worker_tree_if_exited(&mut self.confined.child))
+        let status = self
+            .try_wait_child()
             .inspect_err(|_| self.state = RelayState::Lost)?;
         if let Some(status) = status {
             self.state = RelayState::Reaped(status);
         }
         Ok(status)
+    }
+
+    fn try_wait_child(&mut self) -> ToolResult<Option<std::process::ExitStatus>> {
+        #[cfg(target_os = "linux")]
+        if let Some(relay) = &self.relay {
+            return relay.try_wait().map_err(ToolError::from);
+        }
+        reap_worker_tree_if_exited(&mut self.confined.child)
+    }
+
+    fn wait_child(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(target_os = "linux")]
+        if let Some(relay) = &self.relay {
+            return relay.wait();
+        }
+        self.confined.child.wait()
     }
 
     fn try_reap_with(
@@ -728,11 +737,7 @@ impl Drop for OwnedWorker {
             let _ = ns.terminate_and_wait();
         }
         if pending {
-            #[cfg(target_os = "linux")]
-            let private = self.relay.as_ref().map(|relay| relay.wait());
-            #[cfg(not(target_os = "linux"))]
-            let private = None;
-            let _ = private.unwrap_or_else(|| self.confined.child.wait());
+            let _ = self.wait_child();
         }
         self.join_readers();
     }
