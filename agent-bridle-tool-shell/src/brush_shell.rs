@@ -1252,12 +1252,12 @@ mod cancel_tests {
         .unwrap();
         let completion = worker.try_reap(Instant::now());
         // Use a fresh, live relay for the explicit termination leg.
-        use std::os::unix::process::CommandExt;
-        worker.confined.child = std::process::Command::new("/bin/cat")
-            .process_group(0)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        worker.confined.child = ConfinedCommand::new("/bin/cat")
+            .new_process_group()
+            .stdin(ConfinedStdio::Piped)
+            .spawn(&grant)
+            .unwrap()
+            .child;
         worker.relay_status = None;
         let refused = worker.terminate(None);
         let still_live = worker
