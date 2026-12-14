@@ -115,7 +115,11 @@
 #[path = "common/isolated.rs"]
 mod isolated;
 
-use std::collections::BTreeMap;
+#[path = "common/probe_report.rs"]
+mod probe_report;
+
+use probe_report::{parse_probe_report, ProbeReport};
+
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::{Command, Stdio};
@@ -190,10 +194,6 @@ fn harness_child_entrypoint_not_a_test() {
     println!("\nPROBE_DONE");
 }
 
-/// What the child reported for each probed descriptor: `Some(wrote)` if the
-/// descriptor was open in the child, `None` if it was closed.
-type ProbeReport = BTreeMap<RawFd, Option<isize>>;
-
 /// Run the probe child over `targets`, with or without the guard installed.
 fn probe_child(targets: &[RawFd], owned: Option<RawFd>, guarded: bool) -> ProbeReport {
     let list = targets
@@ -227,30 +227,13 @@ fn probe_child(targets: &[RawFd], owned: Option<RawFd>, guarded: bool) -> ProbeR
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-
-    let mut report = ProbeReport::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace().skip_while(|t| *t != "FDPROBE");
-        if parts.next() != Some("FDPROBE") {
-            continue;
-        }
-        let Some(fd) = parts.next().and_then(|f| f.parse::<RawFd>().ok()) else {
-            continue;
-        };
-        match parts.next() {
-            Some("closed") => {
-                report.insert(fd, None);
-            }
-            Some("open") => {
-                let wrote = parts
-                    .find_map(|f| f.strip_prefix("wrote="))
-                    .and_then(|w| w.parse::<isize>().ok())
-                    .expect("wrote= field");
-                report.insert(fd, Some(wrote));
-            }
-            _ => {}
-        }
-    }
+    let report = parse_probe_report(&text, targets).unwrap_or_else(|err| {
+        panic!(
+            "incomplete probe report ({err}) ({}).\nstdout:\n{text}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
     report
 }
 
