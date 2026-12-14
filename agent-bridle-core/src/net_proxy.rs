@@ -1545,8 +1545,7 @@ fn splice_buffered(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::mpsc;
-    use std::sync::Condvar;
+    use std::sync::{mpsc, Condvar, OnceLock};
 
     // ── #257: the caveats-level public entry ────────────────────────────────
 
@@ -2453,30 +2452,13 @@ mod tests {
     #[derive(Clone, Default)]
     struct Gate(Arc<(Mutex<(bool, usize)>, Condvar)>);
     impl Gate {
-        fn arrive(&self) -> MutexGuard<'_, (bool, usize)> {
+        fn wait(&self) {
             let (m, cvar) = &*self.0;
             let mut state = m.lock().unwrap();
             state.1 += 1;
             cvar.notify_all();
-            state
-        }
-        fn wait(&self) {
-            let (_, cvar) = &*self.0;
-            let mut state = self.arrive();
             while !state.0 {
                 state = cvar.wait(state).unwrap();
-            }
-        }
-        /// A missed shutdown must let the writer return so the test can join it.
-        fn wait_for_shutdown(&self) -> io::Result<()> {
-            let (_, cvar) = &*self.0;
-            let (state, _) = cvar
-                .wait_timeout_while(self.arrive(), Duration::from_secs(5), |s| !s.0)
-                .unwrap();
-            if state.0 {
-                Ok(())
-            } else {
-                Err(io::ErrorKind::TimedOut.into())
             }
         }
         fn release(&self) {
@@ -2708,11 +2690,37 @@ mod tests {
         assert_eq!(evidence.shutdown_aborts, 0);
     }
 
+    /// The first signal decides whether the sweep interrupted the write.
+    #[derive(Default)]
+    struct BlockedWrite {
+        arrived: OnceLock<()>,
+        shutdown_result: OnceLock<Result<(), &'static str>>,
+        interruptions: AtomicUsize,
+    }
+
+    impl BlockedWrite {
+        fn write(&self) -> io::Result<usize> {
+            let _ = self.arrived.set(());
+            self.shutdown_result.wait().map_err(io::Error::other)?;
+            self.interruptions.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn shutdown(&self, how: Shutdown) {
+            if how == Shutdown::Both {
+                let _ = self.shutdown_result.set(Ok(()));
+            }
+        }
+
+        fn sweep_returned(&self) {
+            let _ = self.shutdown_result.set(Err("sweep missed shutdown(Both)"));
+        }
+    }
+
     #[derive(Clone, Default)]
     struct BlockedStatusClient {
         request: ScriptedConn,
-        writing: Gate,
-        interrupted_writes: Arc<AtomicUsize>,
+        writing: Arc<BlockedWrite>,
     }
 
     impl Read for BlockedStatusClient {
@@ -2723,9 +2731,7 @@ mod tests {
 
     impl Write for BlockedStatusClient {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            self.writing.wait_for_shutdown()?;
-            self.interrupted_writes.fetch_add(1, Ordering::SeqCst);
-            Err(io::ErrorKind::BrokenPipe.into())
+            self.writing.write()
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -2738,9 +2744,7 @@ mod tests {
             Ok(Box::new(self.clone()))
         }
         fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-            if how == Shutdown::Both {
-                self.writing.release();
-            }
+            self.writing.shutdown(how);
             Ok(())
         }
         fn set_timeouts(&self, _: Duration) -> io::Result<()> {
@@ -2773,12 +2777,13 @@ mod tests {
                     &ConnHooks::default(),
                 )
             });
-            client.writing.wait_arrived(1);
+            client.writing.arrived.wait();
             closer.close_all();
+            client.writing.sweep_returned();
             tally_join(&shared, worker.join());
         });
         assert_eq!(
-            client.interrupted_writes.load(Ordering::SeqCst),
+            client.writing.interruptions.load(Ordering::SeqCst),
             1,
             "the status writer missed shutdown(Both)"
         );
@@ -2792,22 +2797,19 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct BlockedUploadOrigin {
-        blocked_write: Gate,
-        interrupted_writes: Arc<AtomicUsize>,
+        writing: Arc<BlockedWrite>,
     }
 
     impl Read for BlockedUploadOrigin {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            self.blocked_write.wait_arrived(1);
+            self.writing.arrived.wait();
             Ok(0) // Origin half-closed its response while upload is outstanding.
         }
     }
     impl Write for BlockedUploadOrigin {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if bytes == b"body" {
-                self.blocked_write.wait_for_shutdown()?;
-                self.interrupted_writes.fetch_add(1, Ordering::SeqCst);
-                return Err(io::ErrorKind::BrokenPipe.into());
+                return self.writing.write();
             }
             Ok(bytes.len()) // HTTP request headers.
         }
@@ -2820,9 +2822,7 @@ mod tests {
             Ok(Box::new(self.clone()))
         }
         fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-            if how == Shutdown::Both {
-                self.blocked_write.release();
-            }
+            self.writing.shutdown(how);
             Ok(())
         }
         fn set_timeouts(&self, _: Duration) -> io::Result<()> {
@@ -2836,12 +2836,12 @@ mod tests {
     }
 
     fn assert_interrupted_upload_counts(request: &[u8]) {
-        let eof = Gate::default();
+        let (at_eof, eof) = mpsc::sync_channel(0);
         let origin = BlockedUploadOrigin::default();
         let client = ScriptedConn::with_script(request);
         let closer = ConnCloser::new(Box::new(client.clone()));
         let worker_client = ScriptedConn {
-            on_eof: Some(eof.as_hook()),
+            on_eof: Some(Arc::new(move || at_eof.send(()).unwrap())),
             ..client
         };
         let shared = Shared::new(1);
@@ -2861,15 +2861,15 @@ mod tests {
                     &ConnHooks::default(),
                 )
             });
-            eof.wait_arrived(1); // Down-copy ended only after the upload entered origin.write.
-            eof.release();
-            assert_eq!(origin.interrupted_writes.load(Ordering::SeqCst), 0);
+            eof.recv().unwrap(); // Down-copy ended only after the upload entered origin.write.
+            assert_eq!(origin.writing.interruptions.load(Ordering::SeqCst), 0);
             assert!(!worker.is_finished());
-            closer.close_all(); // Only shutdown(Both) on the origin can release the writer.
+            closer.close_all();
+            origin.writing.sweep_returned();
             tally_join(&shared, worker.join());
         });
         assert_eq!(
-            origin.interrupted_writes.load(Ordering::SeqCst),
+            origin.writing.interruptions.load(Ordering::SeqCst),
             1,
             "the blocked upload writer missed shutdown(Both)"
         );
