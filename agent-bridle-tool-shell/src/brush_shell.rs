@@ -2,7 +2,7 @@
 //! shell run in a dedicated worker behind the L3-aware spawn funnel and the
 //! worker-local static command and file-open L2 policies.
 //!
-//! Unlike [`HostShellTool`](crate::HostShellTool) — which *refuses* a restricted
+//! Unlike `HostShellTool` — which *refuses* a restricted
 //! `exec`/`net` grant because it cannot bound a real `/bin/sh`'s forked children
 //! — this engine's interceptor fires on every resolved program name and path
 //! opened through Brush itself (`authorize_external_cmd` at Brush's external-spawn funnel,
@@ -90,7 +90,7 @@ static DEFAULT_SCHEMA: LazyLock<Arc<serde_json::Value>> = LazyLock::new(|| {
 /// through a worker-hosted bash-in-Rust shell with a worker-local
 /// static-filter leash and any L3 boundary engaged by the effective
 /// caveats. Registered under `"shell"` (the ADR 0005 D2 seam), a peer of
-/// [`ShellTool`](crate::ShellTool) / [`HostShellTool`](crate::HostShellTool).
+/// [`ShellTool`](crate::ShellTool) / `HostShellTool`.
 #[derive(Clone)]
 pub struct BrushShellTool {
     max_output: usize,
