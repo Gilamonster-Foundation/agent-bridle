@@ -672,9 +672,10 @@ impl ConnCloser {
         // Finding 4: if shutdown already aborted this connection, the origin
         // must be force-closed the moment it is registered — a late dialer
         // would otherwise keep an idle tunnel's origin alive past the sweep.
-        let aborted = matches!(*lock(&self.outcome), Some(ConnOutcome::Aborted));
+        // Store first, then check: `close_all` marks the outcome Aborted
+        // before it reads the origin, so whichever runs second sees the other.
         *lock(&self.origin) = Some(origin);
-        if aborted {
+        if matches!(*lock(&self.outcome), Some(ConnOutcome::Aborted)) {
             if let Some(o) = lock(&self.origin).as_deref() {
                 let _ = o.shutdown(Shutdown::Both);
             }
