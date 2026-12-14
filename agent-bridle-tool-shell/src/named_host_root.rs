@@ -7,8 +7,8 @@ use brush_parser::ast::{Command, CommandPrefixOrSuffixItem, SeparatorOperator};
 use brush_parser::ParserOptions;
 
 use crate::shell_inspect::{
-    parse_shell_program, refuse_parser_panic, static_shell_word, ShellInspectionError,
-    MAX_SOURCE_BYTES,
+    contain_parser, ensure_parse_is_bounded, parse_shell_program, static_shell_word,
+    ShellInspectionError,
 };
 
 /// Lower one synchronous, literal, absolute command without evaluating it.
@@ -17,7 +17,8 @@ use crate::shell_inspect::{
 /// syntax only and grants no authority. The parent must still require the
 /// exact root in the effective exec allowlist and obtain NamedRoot admission.
 /// Valid compound or dynamic syntax returns `Ok(None)` and keeps the ordinary
-/// Brush route. Parent-directory traversal likewise selects no new operation.
+/// Brush route, as does a source past the inspector's size or nesting bounds.
+/// Parent-directory traversal likewise selects no new operation.
 ///
 /// # Errors
 ///
@@ -26,15 +27,16 @@ use crate::shell_inspect::{
 pub fn lower_named_host_root_command(
     source: &str,
 ) -> Result<Option<(String, Vec<String>)>, ShellInspectionError> {
-    refuse_parser_panic(|| lower_literal_command(source))
+    contain_parser(|| lower_literal_command(source))
 }
 
 fn lower_literal_command(
     source: &str,
 ) -> Result<Option<(String, Vec<String>)>, ShellInspectionError> {
-    // Keep large requests on the ordinary route, which owns its existing
-    // worker input bounds, rather than adding unbounded parent-side parsing.
-    if source.len() > MAX_SOURCE_BYTES {
+    // Keep large or deeply nested requests on the ordinary route, which owns
+    // its existing worker input bounds, rather than adding unbounded
+    // parent-side parsing.
+    if ensure_parse_is_bounded(source).is_err() {
         return Ok(None);
     }
     let options = ParserOptions::default();
