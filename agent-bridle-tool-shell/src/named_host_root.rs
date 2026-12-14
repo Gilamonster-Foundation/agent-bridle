@@ -7,8 +7,8 @@ use brush_parser::ast::{Command, CommandPrefixOrSuffixItem, SeparatorOperator};
 use brush_parser::ParserOptions;
 
 use crate::shell_inspect::{
-    contain_parser, ensure_parse_is_bounded, parse_shell_program, static_shell_word,
-    ShellInspectionError,
+    contain_parser, ensure_nesting_is_bounded, ensure_parse_is_bounded, parse_shell_program,
+    static_shell_word, ShellInspectionError,
 };
 
 /// Lower one synchronous, literal, absolute command without evaluating it.
@@ -17,7 +17,8 @@ use crate::shell_inspect::{
 /// syntax only and grants no authority. The parent must still require the
 /// exact root in the effective exec allowlist and obtain NamedRoot admission.
 /// Valid compound or dynamic syntax returns `Ok(None)` and keeps the ordinary
-/// Brush route, as does a source past the inspector's size or nesting bounds.
+/// Brush route, as does a source past the inspector's size or nesting bounds,
+/// array indexes included.
 /// Parent-directory traversal likewise selects no new operation.
 ///
 /// # Errors
@@ -40,14 +41,14 @@ fn lower_literal_command(
         return Ok(None);
     }
     let options = ParserOptions::default();
-    // A source past the inspector's `(` and `case` nesting bounds keeps the
-    // ordinary route too, rather than turning those bounds into a denial.
-    // Every other refusal still fails closed, the array-index bound included:
-    // it guards the arithmetic parse itself.
-    let program = match parse_shell_program(source, &options) {
-        Err(error) if error.is_too_deep_to_parse() => return Ok(None),
-        program => program?,
-    };
+    // Past any bound of the scans, the lowering keeps the ordinary route,
+    // which owns its existing worker input bounds: the parent parses
+    // nothing on that route. Malformed syntax and a parser panic still
+    // fail closed, in the parse below.
+    if ensure_nesting_is_bounded(source, &options).is_err() {
+        return Ok(None);
+    }
+    let program = parse_shell_program(source, &options)?;
     let [complete] = program.complete_commands.as_slice() else {
         return Ok(None);
     };

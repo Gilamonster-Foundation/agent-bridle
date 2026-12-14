@@ -206,7 +206,6 @@ pub enum ShellConstructKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShellInspectionError {
     message: String,
-    too_deep_to_parse: bool,
 }
 
 impl ShellInspectionError {
@@ -215,24 +214,7 @@ impl ShellInspectionError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: escape_for_message(&message.into()),
-            too_deep_to_parse: false,
         }
-    }
-
-    /// A refusal of a source whose `(` tokens or `case` commands nest too
-    /// deeply to parse in bounded time. Only these refusals say so in
-    /// [`Self::is_too_deep_to_parse`].
-    fn too_deep_to_parse(message: impl Into<String>) -> Self {
-        Self {
-            too_deep_to_parse: true,
-            ..Self::new(message)
-        }
-    }
-
-    /// Whether the source was refused only for nesting its `(` tokens or
-    /// `case` commands too deeply to parse in bounded time.
-    pub(crate) fn is_too_deep_to_parse(&self) -> bool {
-        self.too_deep_to_parse
     }
 
     /// Return the human-readable refusal reason.
@@ -436,7 +418,7 @@ pub(crate) fn ensure_parse_is_bounded(source: &str) -> Result<(), ShellInspectio
 /// `case` commands open at once (see [`MAX_OPEN_CASES`]) and their joint
 /// bound, and the arithmetic nesting of array indexes. Every source that
 /// reaches a parser passes through this first.
-fn ensure_nesting_is_bounded(
+pub(crate) fn ensure_nesting_is_bounded(
     source: &str,
     options: &ParserOptions,
 ) -> Result<(), ShellInspectionError> {
@@ -460,13 +442,13 @@ fn ensure_nesting_is_bounded(
                 pattern_paren |= pattern;
                 groups += 1;
                 if groups > MAX_OPEN_GROUPS {
-                    return Err(ShellInspectionError::too_deep_to_parse(format!(
+                    return Err(ShellInspectionError::new(format!(
                         "shell source nests `(` more than {MAX_OPEN_GROUPS} deep, too deep to \
                          parse in bounded time"
                     )));
                 }
                 if cases.len() + groups > MAX_OPEN_GROUPS {
-                    return Err(ShellInspectionError::too_deep_to_parse(format!(
+                    return Err(ShellInspectionError::new(format!(
                         "shell source nests `case` and `(` more than {MAX_OPEN_GROUPS} \
                          deep, too deep to parse in bounded time"
                     )));
@@ -501,13 +483,13 @@ fn ensure_nesting_is_bounded(
                         cases.push(groups);
                         case_in = keyword;
                         if cases.len() > MAX_OPEN_CASES {
-                            return Err(ShellInspectionError::too_deep_to_parse(format!(
+                            return Err(ShellInspectionError::new(format!(
                                 "shell source holds more than {MAX_OPEN_CASES} nested `case`, \
                                  too many to parse in bounded time"
                             )));
                         }
                         if cases.len() + groups > MAX_OPEN_GROUPS {
-                            return Err(ShellInspectionError::too_deep_to_parse(format!(
+                            return Err(ShellInspectionError::new(format!(
                                 "shell source nests `case` and `(` more than {MAX_OPEN_GROUPS} \
                                  deep, too deep to parse in bounded time"
                             )));

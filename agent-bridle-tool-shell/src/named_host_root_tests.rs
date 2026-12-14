@@ -108,14 +108,17 @@ fn a_source_that_panics_the_parser_is_an_error() {
 }
 
 /// brush-parser's parse time grows exponentially with nesting, and the
-/// parent parses before any worker. Before this fix, one level shallower
-/// than these, the first took 0.35 s and the second 1.0 s in a debug build.
+/// parent parses before any worker. Past the inspector's nesting bounds the
+/// lowering keeps the ordinary route, which owns its own worker input bounds.
 #[test]
 fn deep_nesting_is_refused_or_left_to_the_worker() {
     let index = format!("{}0{}", "${a[".repeat(5), "]}".repeat(5));
-    let error = lower_named_host_root_command(&format!("a[{index}]=1 '{ROOT}'"))
-        .expect_err("a deeply nested array index must fail closed");
-    assert!(error.message().contains("nests too deeply"), "{error}");
+    assert!(
+        lower_named_host_root_command(&format!("a[{index}]=1 '{ROOT}'"))
+            .unwrap()
+            .is_none(),
+        "a deeply nested array index keeps the ordinary route"
+    );
     let braces = format!("{}}}", "{a,".repeat(13));
     assert!(lower_named_host_root_command(&format!("'{ROOT}' {braces}"))
         .unwrap()
@@ -206,7 +209,7 @@ fn disabled_route_does_not_parse_or_change_ordinary_errors() {
 
 /// A source past the inspector's nesting bounds keeps the ordinary route,
 /// which owns its own worker input bounds: the lowering returns `Ok(None)`
-/// rather than refusing. `bash -n` accepts both sources.
+/// rather than refusing. `bash -n` accepts every source below.
 #[test]
 fn past_the_nesting_bounds_the_ordinary_route_is_kept() {
     let mut cases = String::new();
@@ -232,6 +235,47 @@ fn past_the_nesting_bounds_the_ordinary_route_is_kept() {
     assert!(
         lower_named_host_root_command(&groups).unwrap().is_none(),
         "nine nested `(` keep the ordinary route: {groups:?}"
+    );
+    // A here-document inside `$(` in an array subscript is accepted by
+    // `bash -n`, and every scan refusal past the bounds keeps the ordinary
+    // route, the array-index bound included.
+    let heredoc_index = "a[$(cat <<X\n)\nX\n)$(:)$(:)$(:)$(:)$(:)$(:)]=1 /bin/echo x";
+    assert!(
+        lower_named_host_root_command(heredoc_index)
+            .unwrap()
+            .is_none(),
+        "a here-document index keeps the ordinary route: {heredoc_index:?}"
+    );
+    let deep_index = "a[${a[${a[${a[${a[${a[0]}]}]}]}]}]=1 /bin/echo x";
+    let mut index_first = String::new();
+    for _ in 0..9 {
+        index_first.push_str("( ");
+    }
+    index_first.push_str(deep_index);
+    for _ in 0..9 {
+        index_first.push_str(" )");
+    }
+    assert!(
+        lower_named_host_root_command(&index_first)
+            .unwrap()
+            .is_none(),
+        "nine `(` around a deep index keep the ordinary route: {index_first:?}"
+    );
+    let mut index_then_groups = String::new();
+    index_then_groups.push_str(deep_index);
+    index_then_groups.push_str("; ");
+    for _ in 0..9 {
+        index_then_groups.push_str("( ");
+    }
+    index_then_groups.push(':');
+    for _ in 0..9 {
+        index_then_groups.push_str(" )");
+    }
+    assert!(
+        lower_named_host_root_command(&index_then_groups)
+            .unwrap()
+            .is_none(),
+        "a deep index before nine `(` keep the ordinary route: {index_then_groups:?}"
     );
 }
 
