@@ -83,8 +83,9 @@ fn inspect_image_with_fallback(pid: i32) -> Result<ImageIdentityState, String> {
 }
 
 /// Receive and authenticate the one core-framed Brush worker request on fd 0.
-pub(crate) fn receive_worker_request<P: DeserializeOwned>(
-) -> Result<TrustedWorkerRequest<P>, String> {
+pub(crate) fn receive_worker_request_with_endpoint<P: DeserializeOwned>(
+    needs_endpoint: impl FnOnce(&P) -> bool,
+) -> Result<(TrustedWorkerRequest<P>, Option<UnixStream>), String> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         return Err(
@@ -136,13 +137,22 @@ pub(crate) fn receive_worker_request<P: DeserializeOwned>(
         if trusted_worker_frame_digest(&challenge, &body) != expected_digest {
             return Err("worker authority frame digest mismatch".to_string());
         }
-        let request = decode_trusted_worker_request(&body)?;
+        let request: TrustedWorkerRequest<P> = decode_trusted_worker_request(&body)?;
+        let endpoint = if needs_endpoint(request.payload()) {
+            Some(
+                agent_bridle_core::receive_control_endpoint(&stream).map_err(|error| {
+                    format!("receive delegated worker control endpoint: {error}")
+                })?,
+            )
+        } else {
+            None
+        };
         stream
             .write_all(&TRUSTED_WORKER_ACK)
             .and_then(|()| stream.flush())
             .map_err(|error| format!("acknowledge worker authority frame: {error}"))?;
         retire_worker_stdin()?;
-        Ok(request)
+        Ok((request, endpoint))
     }
 }
 
