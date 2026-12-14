@@ -48,7 +48,7 @@ trait ChildProcess {
     fn reap(&mut self);
 }
 
-impl ChildProcess for std::process::Child {
+impl ChildProcess for agent_bridle_core::ConfinedProcess {
     fn poll(&mut self) -> ToolResult<Option<i32>> {
         self.try_wait()
             .map(|status| status.map(|s| s.code().unwrap_or(-1)))
@@ -64,14 +64,14 @@ impl ChildProcess for std::process::Child {
 
 #[cfg(feature = "host-shell")]
 pub(crate) fn supervise(
-    children: &mut [std::process::Child],
+    children: &mut [agent_bridle_core::ConfinedProcess],
     timeout: Duration,
 ) -> ToolResult<(i32, bool)> {
     supervise_until(children, &Deadline::new(timeout))
 }
 
 pub(crate) fn supervise_until(
-    children: &mut [std::process::Child],
+    children: &mut [agent_bridle_core::ConfinedProcess],
     deadline: &Deadline,
 ) -> ToolResult<(i32, bool)> {
     run_supervisor(

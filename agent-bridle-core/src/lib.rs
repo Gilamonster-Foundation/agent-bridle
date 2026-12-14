@@ -109,11 +109,11 @@ pub use spawn::{
     confinement_unenforceable, decode_trusted_worker_frame_header, decode_trusted_worker_hello,
     decode_trusted_worker_request, encode_trusted_worker_frame_header, encode_trusted_worker_hello,
     spawn_confined_subprocess, trusted_worker_frame_digest, AppliedFence, BuildIsolation,
-    ConfinedChild, ConfinedCommand, ConfinedLaunch, ConfinedStdio, FencedCommand, LaunchPlan,
-    LaunchRefusal, ManagedSpawn, SandboxedWorker, SandboxedWorkerChild, TrustedWorkerKind,
-    TrustedWorkerRequest, WorkerAuthority, TRUSTED_WORKER_ACK, TRUSTED_WORKER_BOOTSTRAP,
-    TRUSTED_WORKER_FRAME_HEADER_LEN, TRUSTED_WORKER_HELLO_LEN, TRUSTED_WORKER_MAX_BODY,
-    TRUSTED_WORKER_PROTOCOL_VERSION,
+    ConfinedChild, ConfinedCommand, ConfinedLaunch, ConfinedProcess, ConfinedStdio, FencedCommand,
+    LaunchPlan, LaunchRefusal, ManagedSpawn, SandboxedWorker, SandboxedWorkerChild,
+    TrustedWorkerKind, TrustedWorkerRequest, WorkerAuthority, TRUSTED_WORKER_ACK,
+    TRUSTED_WORKER_BOOTSTRAP, TRUSTED_WORKER_FRAME_HEADER_LEN, TRUSTED_WORKER_HELLO_LEN,
+    TRUSTED_WORKER_MAX_BODY, TRUSTED_WORKER_PROTOCOL_VERSION,
 };
 #[cfg(target_os = "linux")]
 pub use spawn::{process_handle_pid, BuildNamespace, PrivateRelay, BUILD_TEARDOWN_BOUND};

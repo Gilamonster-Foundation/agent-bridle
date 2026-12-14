@@ -18,10 +18,10 @@
 //! it. The curated builtin set removes `exec`: replacing the authenticated
 //! worker would destroy its framed response protocol.
 
+use agent_bridle_core::ConfinedProcess as Child;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -575,8 +575,6 @@ fn supervise_readers(
 struct OwnedWorker {
     confined: SandboxedWorkerChild,
     state: RelayState,
-    #[cfg(target_os = "linux")]
-    relay: Option<agent_bridle_core::PrivateRelay>,
     stdout: Option<std::thread::JoinHandle<ToolResult<WorkerOutcome>>>,
     stderr: Option<std::thread::JoinHandle<ToolResult<Vec<u8>>>>,
     _lease: Option<crate::ExecutionLease>,
@@ -592,11 +590,6 @@ enum RelayState {
 impl OwnedWorker {
     fn new(confined: SandboxedWorkerChild, lease: Option<crate::ExecutionLease>) -> Self {
         Self {
-            #[cfg(target_os = "linux")]
-            relay: confined
-                .build_namespace
-                .as_ref()
-                .map(|ns| ns.relay().clone()),
             confined,
             state: RelayState::Running,
             stdout: None,
@@ -606,11 +599,6 @@ impl OwnedWorker {
     }
 
     fn signal(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let Some(relay) = &self.relay {
-            let _ = relay.signal(rustix::process::Signal::KILL);
-            return;
-        }
         crate::kill_child_tree(&mut self.confined.child);
     }
 
@@ -677,18 +665,10 @@ impl OwnedWorker {
 
     fn try_wait_child(&mut self) -> ToolResult<Option<std::process::ExitStatus>> {
         #[cfg(target_os = "linux")]
-        if let Some(relay) = &self.relay {
-            return relay.try_wait().map_err(ToolError::from);
+        if self.confined.child.private_relay().is_some() {
+            return self.confined.child.try_wait().map_err(ToolError::from);
         }
         reap_worker_tree_if_exited(&mut self.confined.child)
-    }
-
-    fn wait_child(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        #[cfg(target_os = "linux")]
-        if let Some(relay) = &self.relay {
-            return relay.wait();
-        }
-        self.confined.child.wait()
     }
 
     fn try_reap_with(
@@ -738,7 +718,7 @@ impl OwnedWorker {
             std::thread::sleep(Duration::from_millis(50));
         }
         if pending {
-            let _ = self.wait_child();
+            let _ = self.confined.child.wait();
         }
         self.join_readers();
     }
@@ -770,10 +750,7 @@ fn authenticate_worker(
             .and_then(rustix::process::Pid::from_raw)
             .ok_or_else(|| ToolError::denied("invalid brush worker PID"))?;
         #[cfg(target_os = "linux")]
-        let relay = confined
-            .build_namespace
-            .as_ref()
-            .map(|ns| ns.relay().clone());
+        let relay = confined.child.private_relay().cloned();
         watch_worker_authentication(
             cancelled,
             move || {
@@ -1351,7 +1328,7 @@ mod cancel_tests {
         let mut worker = OwnedWorker::new(confined, None);
         worker.confined.child.kill().unwrap();
         waitid(
-            WaitId::Pid(Pid::from_child(&worker.confined.child)),
+            WaitId::Pid(Pid::from_raw(worker.confined.child.id() as i32).unwrap()),
             WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
         )
         .unwrap();
@@ -1407,7 +1384,11 @@ mod cancel_tests {
             drop(build.child.stdin.take());
             use rustix::event::{poll, PollFd, PollFlags};
             use rustix::process::{pidfd_open, Pid, PidfdFlags};
-            let fd = pidfd_open(Pid::from_child(&build.child), PidfdFlags::empty()).unwrap();
+            let fd = pidfd_open(
+                Pid::from_raw(build.child.id() as i32).unwrap(),
+                PidfdFlags::empty(),
+            )
+            .unwrap();
             let mut fds = [PollFd::new(&fd, PollFlags::IN)];
             poll(&mut fds, Some(&Duration::from_secs(5).try_into().unwrap())).unwrap();
             build
@@ -1433,7 +1414,7 @@ mod cancel_tests {
         worker.confined.child.kill().unwrap();
         use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
         waitid(
-            WaitId::Pid(Pid::from_child(&worker.confined.child)),
+            WaitId::Pid(Pid::from_raw(worker.confined.child.id() as i32).unwrap()),
             WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
         )
         .unwrap();
@@ -1460,11 +1441,6 @@ mod cancel_tests {
             .wait_gone(Duration::ZERO);
         // Put the actual relay back under this owner for the successful leg.
         worker.confined.child = build.child;
-        worker.relay = worker
-            .confined
-            .build_namespace
-            .as_ref()
-            .map(|ns| ns.relay().clone());
         worker.state = RelayState::Running;
         worker.terminate(None).unwrap();
         worker

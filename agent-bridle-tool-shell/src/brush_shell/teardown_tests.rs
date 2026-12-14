@@ -21,7 +21,7 @@ fn teardown_worker(lease: Option<crate::ExecutionLease>) -> OwnedWorker {
 fn lost_child_wait_error_retires_brush_signaling() {
     let mut worker = teardown_worker(None);
     worker.confined.child.kill().unwrap();
-    let pid = rustix::process::Pid::from_child(&worker.confined.child);
+    let pid = rustix::process::Pid::from_raw(worker.confined.child.id() as i32).unwrap();
     rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()).unwrap();
     let observed = worker.try_reap_with(Instant::now(), wait_worker_namespace);
     let mut signals = Vec::new();
@@ -56,7 +56,7 @@ fn pending_relay_returns_teardown_timeout() {
         .child;
     let writer = worker.confined.child.stdin.take().unwrap();
     use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
-    let pid = Pid::from_child(&worker.confined.child);
+    let pid = Pid::from_raw(worker.confined.child.id() as i32).unwrap();
     #[cfg(target_os = "linux")]
     let fd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
     let observe = || {

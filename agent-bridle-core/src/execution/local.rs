@@ -31,8 +31,8 @@
 //! async host may start an execution from inside a Tokio runtime without any of
 //! this occupying a reactor worker.
 
+use crate::ConfinedProcess as Child;
 use std::io::{ErrorKind, Read, Write};
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -227,7 +227,7 @@ impl LocalExecutionBackend {
         let target = SignalTarget::for_child(
             pid,
             #[cfg(target_os = "linux")]
-            build_namespace.as_ref().map(|ns| ns.relay()),
+            child.private_relay(),
         );
         if let Err(error) = sink.started(pid, fence.clone()) {
             match target {
@@ -235,7 +235,7 @@ impl LocalExecutionBackend {
                 #[cfg(target_os = "linux")]
                 SignalTarget::Private(relay) => {
                     let _ = relay.signal(rustix::process::Signal::KILL);
-                    let _ = relay.wait();
+                    let _ = child.wait();
                 }
             }
             return Err(error);
@@ -385,8 +385,8 @@ fn abandon_unattached(child: &mut Child, pid: u32, proxy: Option<crate::net_prox
 
 fn wait_for_leader(child: &mut Child, ctx: &Reaping) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(target_os = "linux")]
-    if let Some(ns) = &ctx.build_namespace {
-        return ctx.control.wait_private(ns.relay(), || ns.relay().wait());
+    if let Some(relay) = child.private_relay().cloned() {
+        return ctx.control.wait_private(&relay, || child.wait());
     }
     let status = child.wait();
     ctx.control.retire_leader(false);
@@ -634,7 +634,7 @@ impl LocalControl {
         relay: &crate::PrivateRelay,
         reap: impl FnOnce() -> std::io::Result<std::process::ExitStatus>,
     ) -> std::io::Result<std::process::ExitStatus> {
-        let observed = relay.observe_exit();
+        let observed = relay.wait();
         self.retire_leader(true);
         if let Err(error) = observed {
             if error.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error()) {

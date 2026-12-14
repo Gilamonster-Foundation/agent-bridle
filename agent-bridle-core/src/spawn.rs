@@ -30,7 +30,9 @@ use std::ffi::{OsStr, OsString};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(all(test, target_os = "linux"))]
+use std::process::Child;
+use std::process::{Command, Stdio};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +45,8 @@ use crate::{
 };
 #[cfg(target_os = "linux")]
 mod build_namespace;
+mod confined_process;
+pub use confined_process::ConfinedProcess;
 mod launch;
 #[cfg(target_os = "linux")]
 mod private_relay;
@@ -102,7 +106,7 @@ impl BuildIsolation {
 #[derive(Debug)]
 pub struct ConfinedChild {
     /// The spawned process.
-    pub child: Child,
+    pub child: ConfinedProcess,
     /// The OS-level sandbox actually applied to the child.
     pub sandbox_kind: SandboxKind,
     /// The content-addressed identity of the fence this spawn was **admitted**
@@ -141,7 +145,7 @@ pub struct ConfinedChild {
 #[derive(Debug)]
 pub struct ManagedSpawn {
     /// The spawned process.
-    pub child: Child,
+    pub child: ConfinedProcess,
     /// The OS-level sandbox actually applied to the child.
     pub sandbox_kind: SandboxKind,
     /// The identity of the admitted, verified-applied fence.
@@ -168,7 +172,7 @@ pub struct ManagedSpawn {
 #[derive(Debug)]
 pub struct SandboxedWorkerChild {
     /// The spawned worker process, with socket readers in `stdout` and `stderr`.
-    pub child: Child,
+    pub child: ConfinedProcess,
     /// The OS-level sandbox actually applied to the worker.
     pub sandbox_kind: SandboxKind,
     /// The mechanism the funnel admitted for the worker, stdio posture
@@ -1471,6 +1475,13 @@ impl ConfinedCommand {
                 let _ = preparation;
                 (spawned?, None)
             };
+            #[cfg(target_os = "linux")]
+            let child = match &build_namespace {
+                Some(ns) => ConfinedProcess::private(child, ns.relay().clone()),
+                None => child.into(),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let child = child.into();
             Ok(ConfinedChild {
                 child,
                 sandbox_kind: reported_kind,
@@ -2628,7 +2639,7 @@ pub fn spawn_confined_subprocess(
 
 // ── Async-host spawn (tokio pipe handles) ────────────────────────────────────
 //
-// `spawn` above returns a `std::process::Child` — the caller owns the pipe
+// `spawn` above returns a `ConfinedProcess` — the caller owns the pipe
 // plumbing. An async host (an MCP-server **stdio** transport speaking JSON-RPC
 // over the child's stdin/stdout) needs those pipes as tokio-native, reactor-
 // registered handles, and it needs the child reaped when the transport drops.
@@ -2642,11 +2653,11 @@ pub use tokio_spawn::ConfinedTokioChild;
 
 #[cfg(all(unix, feature = "spawn-tokio"))]
 mod tokio_spawn {
+    use super::ConfinedProcess as Child;
     use super::{ConfinedChild, ConfinedCommand, SandboxKind, ToolContext, ToolResult};
     use crate::net_proxy::ProxyHandle;
     use crate::{egress_proxy_plan, ToolError};
     use std::os::fd::OwnedFd;
-    use std::process::Child;
     use tokio::net::unix::pipe;
 
     /// A confined child whose stdio is exposed as **tokio-native** pipe handles,
@@ -2672,8 +2683,6 @@ mod tokio_spawn {
         stderr: Option<pipe::Receiver>,
         /// `Some` until dropped; owned so kill-on-drop governs the process.
         child: Option<Child>,
-        #[cfg(target_os = "linux")]
-        relay_status: Option<std::process::ExitStatus>,
         start_reaper: StartReaper,
         /// The live egress proxy fencing this child's net (#257) — `Some` iff the
         /// grant was a general remote-host allow-list AND the loopback kernel
@@ -2706,13 +2715,6 @@ mod tokio_spawn {
 
         /// Read the child's exit status if available, without waiting or taking ownership.
         pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-            #[cfg(target_os = "linux")]
-            if let Some(ns) = &self.build_namespace {
-                if self.relay_status.is_none() {
-                    self.relay_status = ns.relay().try_wait()?;
-                }
-                return Ok(self.relay_status);
-            }
             self.child
                 .as_mut()
                 .expect("child owned until drop")
@@ -2741,18 +2743,13 @@ mod tokio_spawn {
     pub(super) struct ReapChild {
         child: Child,
         #[cfg(target_os = "linux")]
-        namespace: Option<super::BuildNamespace>,
+        _namespace: Option<super::BuildNamespace>,
         _proxy: Option<ProxyHandle>,
     }
 
     // Both the worker and a rejected thread handoff drop this same owner.
     impl Drop for ReapChild {
         fn drop(&mut self) {
-            #[cfg(target_os = "linux")]
-            if let Some(ns) = &self.namespace {
-                let _ = ns.relay().wait();
-                return;
-            }
             let _ = self.child.wait();
         }
     }
@@ -2769,20 +2766,11 @@ mod tokio_spawn {
     impl Drop for ConfinedTokioChild {
         fn drop(&mut self) {
             if let Some(mut child) = self.child.take() {
-                #[cfg(target_os = "linux")]
-                let private = self
-                    .build_namespace
-                    .as_ref()
-                    .map(|ns| ns.relay().signal(rustix::process::Signal::KILL));
-                #[cfg(not(target_os = "linux"))]
-                let private: Option<std::io::Result<()>> = None;
-                if private.is_none() {
-                    let _ = child.kill();
-                }
+                let _ = child.kill();
                 let _ = (self.start_reaper)(ReapChild {
                     child,
                     #[cfg(target_os = "linux")]
-                    namespace: self.build_namespace.take(),
+                    _namespace: self.build_namespace.take(),
                     _proxy: self.proxy.take(),
                 });
             }
@@ -2910,8 +2898,6 @@ mod tokio_spawn {
             stdout: None,
             stderr: None,
             child: Some(child),
-            #[cfg(target_os = "linux")]
-            relay_status: None,
             proxy,
             #[cfg(target_os = "linux")]
             build_namespace,
@@ -3707,7 +3693,11 @@ mod tests {
             (&worker).write_all(&TRUSTED_WORKER_HELLO_MAGIC).unwrap();
             worker.shutdown(std::net::Shutdown::Write).unwrap();
             let mut spawned = SandboxedWorkerChild {
-                child: Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap(),
+                child: Command::new("/bin/sh")
+                    .args(["-c", ":"])
+                    .spawn()
+                    .unwrap()
+                    .into(),
                 sandbox_kind: SandboxKind::None,
                 mechanism: ConfinementMechanism::new(
                     SandboxKind::None,
@@ -3772,7 +3762,7 @@ mod tests {
         // Inject the verified hello; the `worker_hello_*` tests cover it.
         control.hello = Some((child.id(), [0x5a; 32]));
         let mut spawned = SandboxedWorkerChild {
-            child,
+            child: child.into(),
             sandbox_kind: SandboxKind::None,
             mechanism: ConfinementMechanism::new(
                 SandboxKind::None,
@@ -4054,7 +4044,7 @@ mod tests {
             fence: captured.clone(),
         };
         let mut worker = SandboxedWorkerChild {
-            child: process,
+            child: process.into(),
             sandbox_kind: SandboxKind::None,
             mechanism: ConfinementMechanism::new(
                 SandboxKind::None,

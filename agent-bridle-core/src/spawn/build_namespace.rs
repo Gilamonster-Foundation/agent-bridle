@@ -79,7 +79,7 @@ impl BuildNamespace {
             })),
             (Ok(relay), Err(error)) => {
                 let _ = relay.signal(Signal::KILL);
-                let _ = relay.wait();
+                let _ = relay.into_collector().collect(false);
                 Err(error)
             }
             (Err(error), members) => {
@@ -104,7 +104,7 @@ impl BuildNamespace {
         }
     }
 
-    /// The private relay's signal and collection handle.
+    /// The private relay's signaling and non-consuming observation handle.
     pub fn relay(&self) -> &PrivateRelay {
         &self.relay
     }
@@ -569,6 +569,51 @@ mod tests {
         });
     }
 
+    /// #574: a cloned public observer and the movable collector see the
+    /// same exit; cleanup cannot fall back to signaling a process number.
+    #[test]
+    fn mixed_private_observations_share_status_and_signal_target() {
+        let raw = std::process::Command::new("true").spawn().unwrap();
+        let fd = rustix::process::pidfd_open(
+            rustix::process::Pid::from_child(&raw),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .unwrap();
+        let observer = PrivateRelay::acquire(&raw).unwrap();
+        let mut child = super::super::ConfinedProcess::private(raw, observer.clone());
+        let status = observer.wait().unwrap();
+        let still_waitable = waitid(
+            WaitId::PidFd(fd.as_fd()),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        )
+        .is_ok_and(|status| status.is_some());
+        let mut numeric_signals = 0;
+        let record_numeric = |_: &mut std::process::Child| {
+            numeric_signals += 1;
+            Ok::<_, io::Error>(())
+        };
+        child.kill_with(record_numeric).unwrap();
+        let owner_status = child.try_wait();
+        assert!(
+            still_waitable
+                && matches!(owner_status, Ok(Some(value)) if value == status)
+                && numeric_signals == 0,
+            "private cleanup lost the observed status or selected a numeric signal"
+        );
+        assert!(
+            matches!(
+                waitid(
+                    WaitId::PidFd(fd.as_fd()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+                ),
+                Err(rustix::io::Errno::CHILD)
+            ),
+            "collector left a waitable relay"
+        );
+        assert_eq!(child.wait().unwrap(), status);
+        assert_eq!(observer.try_wait().unwrap(), Some(status));
+    }
+
     /// #574: simultaneous report and pidfd refusal must stop a pending relay
     /// before waiting. The independent writer releases it on regression.
     #[test]
@@ -668,7 +713,7 @@ mod tests {
         let reaped = matches!(relay.try_wait(), Err(e) if e.raw_os_error() == Some(libc::ECHILD));
         if !reaped {
             shutdown.shutdown(std::net::Shutdown::Write).unwrap();
-            let _ = relay.wait();
+            let _ = relay.into_collector().collect(false);
         }
         assert_eq!(result.unwrap_err().kind(), kind);
         assert!(reaped, "the refused relay was not reaped");
@@ -732,6 +777,7 @@ mod tests {
         // Fail the first pipe conversion while the real stdin stays open.
         relay.stdin = Some(OwnedFd::from(std::fs::File::open("/dev/null").unwrap()).into());
         use super::super::tokio_spawn::{register_pipes, register_pipes_with};
+        let relay = super::super::ConfinedProcess::private(relay, namespace.relay().clone());
         let result = match reaper {
             Some(start) => register_pipes_with(
                 relay,

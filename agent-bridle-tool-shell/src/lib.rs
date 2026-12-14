@@ -117,7 +117,12 @@ mod supervisor;
 /// command before the group's kill reaches it. Callers retain their wait/reap
 /// handling; this does not reach descendants that leave the process group.
 #[cfg(any(feature = "shell", feature = "brush", feature = "host-shell"))]
-fn kill_child_tree(child: &mut std::process::Child) {
+fn kill_child_tree(child: &mut agent_bridle_core::ConfinedProcess) {
+    #[cfg(target_os = "linux")]
+    if child.private_relay().is_some() {
+        let _ = child.kill();
+        return;
+    }
     #[cfg(unix)]
     if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::STOP);

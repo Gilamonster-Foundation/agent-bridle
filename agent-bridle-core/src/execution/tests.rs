@@ -383,8 +383,11 @@ mod real_process {
                 }))
                 .spawn_managed(&grant)
                 .unwrap();
-            let relay_fd =
-                pidfd_open(Pid::from_child(&spawned.child), PidfdFlags::empty()).unwrap();
+            let relay_fd = pidfd_open(
+                Pid::from_raw(spawned.child.id() as i32).unwrap(),
+                PidfdFlags::empty(),
+            )
+            .unwrap();
             let Some(ns) = &spawned.build_namespace else {
                 drop(spawned.child.stdin.take());
                 assert!(ready(&relay_fd, Duration::from_secs(5)));
@@ -399,6 +402,10 @@ mod real_process {
                 let substitute = std::process::Command::new("/bin/true").spawn().unwrap();
                 spawned.build_namespace.as_mut().unwrap().relay =
                     crate::PrivateRelay::for_child(&substitute);
+                let substitute = crate::ConfinedProcess::private(
+                    substitute,
+                    spawned.build_namespace.as_ref().unwrap().relay().clone(),
+                );
                 std::mem::replace(&mut spawned.child, substitute)
             });
 
