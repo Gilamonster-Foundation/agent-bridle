@@ -214,14 +214,16 @@ impl BrushShellTool {
 
     /// Start the real developer tool instead of a platform locator stub.
     ///
-    /// `dir` is the host's own selected developer-tool directory. When a command's
-    /// program resolves to a locator stub (`/usr/bin/git` typed out, or a bare
-    /// `git` that PATH finds there), the worker starts the same-named tool from
-    /// `dir` instead, if the exec grant admits it. The stub only forwards to that
-    /// tool, and often cannot do so inside the fence: it needs a per-user cache,
-    /// and sometimes `xcodebuild`, that the fence may hide. The engine never
-    /// discovers the directory itself; the host supplies it, and `None` leaves
-    /// every command unchanged.
+    /// `dir` is the host's directory of real developer tools: on macOS, the
+    /// `usr/bin` of the selected developer directory that `xcode-select -p`
+    /// prints. It must be absolute; with a relative `dir` nothing changes. When a
+    /// command's program resolves to a locator stub (`/usr/bin/git` typed out, or
+    /// a bare `git` that PATH finds there), the worker starts the same-named tool
+    /// from `dir` instead, if the exec grant admits it. The stub only forwards to
+    /// that tool, and often cannot do so inside the fence: it needs a per-user
+    /// cache, and sometimes `xcodebuild`, that the fence may hide. The engine
+    /// never discovers the directory itself; the host supplies it, and without
+    /// one every command is unchanged.
     #[must_use]
     pub fn with_launcher_image_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.launcher_image_dir = Some(dir);
