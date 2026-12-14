@@ -137,10 +137,8 @@ landlock = { version = "0.4", optional = true }
 # installs the BPF filter internally), so core keeps `unsafe_code = forbid`.
 # Linux-only; enabling the feature off-Linux does not try to build it.
 seccompiler = { version = "0.5", optional = true }
-# Linux wait flags and portable syscall/errno/address-family CONSTANTS
-# (`SYS_socket` / `AF_INET*` / `AF_PACKET` / `EACCES`) when building that seccomp
-# filter — no `unsafe` calls, so `unsafe_code = forbid` still holds. Gated with
-# seccompiler under `linux-landlock`.
+# Private relay waits need __WNOTHREAD on every Linux build. With
+# linux-landlock, the seccomp filter also uses syscall and address constants.
 libc = "0.2"
 
 [dev-dependencies]
