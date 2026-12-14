@@ -27,8 +27,10 @@ endpoint's peer serves. The receiver owns accepted descriptors and closes
 rejected descriptors, including complete ancillary batches on macOS.
 To delegate an endpoint, call `SandboxedWorker::allow_control_endpoint` before
 spawn, then call `SandboxedWorkerChild::send_payload_with_control_channel`.
-The worker receives the endpoint before its bootstrap ACK. An ordinary spawn
-refuses attachment. An opted-in spawn admits stdin as unaudited because the
+The payload must instruct the worker to receive the endpoint before sending
+its bootstrap ACK. Success confirms that the worker acknowledged the payload
+frame. If the exchange fails, close or disable the endpoint's peer because
+the worker may already hold the endpoint. An ordinary spawn refuses attachment. An opted-in spawn admits stdin as unaudited because the
 peer can serve requests after bootstrap. On Seatbelt this removes audited
 stdio credit for the network witness (ADR 0015 E9).
 
@@ -106,8 +108,8 @@ is closed. Consequently, on macOS:
 
 - **Prerequisites for every bounded projection.** The caller must not be root
   and the spawn's stdio must be audited: a pipe or `/dev/null` for each of
-  stdin/stdout/stderr, plus the trusted-worker's one-shot authenticated control
-  channel (#417), which the worker retires before any governed action, and the
+  stdin/stdout/stderr, plus the payload-only worker's one-shot authenticated
+  control channel (#417), which the worker retires before any governed action, and the
   worker's output channels (ADR 0015 amendment E8). A
   root-owned caller or unaudited stdio (an inherited or redirected descriptor)
   makes the net scope `Unknown` (`resolved_authority`, `sandbox.rs:3091-3096`),
