@@ -221,6 +221,9 @@ impl ControlSocket<'_> {
 
     /// Recheck the invocation immediately before each attempt to hand the
     /// descriptor to the kernel, including retries after backpressure.
+    /// A bounded macOS handoff requires a send low-water mark large enough for
+    /// the control record and marker. Keep the sending socket's buffer options
+    /// stable during submission. After a send error, abandon the exchange.
     /// An unbounded macOS send returns the kernel's `EMSGSIZE` immediately.
     pub fn send_descriptor_if(
         &mut self,

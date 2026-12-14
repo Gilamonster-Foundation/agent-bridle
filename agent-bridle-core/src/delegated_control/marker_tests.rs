@@ -136,3 +136,132 @@ fn marker_callback_expiry_prevents_submission() {
     );
     assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
 }
+
+#[cfg(target_os = "macos")]
+fn drain_marker(sender: &UnixStream, receiver: &UnixStream) -> (Vec<u8>, usize) {
+    sender.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut payload = Vec::new();
+    let mut rights = 0;
+    let mut bytes = [0; 512];
+    loop {
+        let fragment = receive_fragment(receiver, &mut bytes, true).unwrap();
+        if fragment.count == 0 && fragment.rights.is_empty() {
+            return (payload, rights);
+        }
+        rights += fragment.rights.len();
+        payload.extend_from_slice(&bytes[..fragment.count]);
+    }
+}
+
+/// A control-only buffer must leave the peer empty. An exact fit transfers once.
+#[cfg(target_os = "macos")]
+#[test]
+fn bounded_marker_counts_rights_at_capacity_boundary() {
+    let control = rustix::cmsg_aligned_space!(ScmRights(1));
+    for size in [control, control + MARKER.len()] {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        rustix::net::sockopt::set_socket_send_buffer_size(&sender, size).unwrap();
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let mut channel = ControlSocket::until(&sender, Instant::now() + Duration::from_secs(1));
+        let result = channel.send_descriptor(reader.as_fd());
+        let (bytes, rights) = drain_marker(&sender, &receiver);
+        if size == control {
+            assert_eq!((bytes.len(), rights), (0, 0));
+            assert!(matches!(result, Err(ToolError::Exec(e))
+                if e.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error())));
+        } else {
+            result.unwrap();
+            assert_eq!(bytes, MARKER);
+            assert_eq!(rights, 1);
+        }
+    }
+}
+
+/// Growing SO_SNDBUF leaves the earlier low-water clamp in place.
+#[cfg(target_os = "macos")]
+#[test]
+fn bounded_marker_refuses_unsafe_low_water_before_submission() {
+    use rustix::net::sockopt::set_socket_send_buffer_size;
+
+    let (sender, receiver) = UnixStream::pair().unwrap();
+    set_socket_send_buffer_size(&sender, rustix::cmsg_aligned_space!(ScmRights(1))).unwrap();
+    set_socket_send_buffer_size(&sender, 4096).unwrap();
+    let mut channel = ControlSocket::until(&sender, Instant::now() + Duration::from_secs(1));
+    let mut submissions = 0;
+    let result = channel.send_marker_at(
+        || Ok(()),
+        |_, _| {
+            submissions += 1;
+            Ok(MARKER.len())
+        },
+        Instant::now,
+    );
+    assert_eq!(submissions, 0);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(drain_marker(&sender, &receiver), (Vec::new(), 0));
+}
+
+/// A marker can fit after a small peer read while POLLOUT still stays clear.
+#[cfg(target_os = "macos")]
+#[test]
+fn bounded_marker_completes_after_partial_drain_below_low_water() {
+    use rustix::event::{poll, PollFd, PollFlags};
+
+    let control = rustix::cmsg_aligned_space!(ScmRights(1));
+    let (mut sender, receiver) = UnixStream::pair().unwrap();
+    let capacity = 4096;
+    rustix::net::sockopt::set_socket_send_buffer_size(&sender, capacity).unwrap();
+    sender.set_nonblocking(true).unwrap();
+    sender.write_all(&vec![0; capacity - control]).unwrap();
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let mut channel = ControlSocket::until(&sender, Instant::now() + Duration::from_secs(2));
+    let attempts = Cell::new(0);
+    channel
+        .send_descriptor_if(reader.as_fd(), || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 2 {
+                let mut drained = [0; MARKER.len()];
+                (&receiver).read_exact(&mut drained)?;
+                assert_eq!(drained, [0; MARKER.len()]);
+                let mut fds = [PollFd::new(&sender, PollFlags::OUT)];
+                assert_eq!(
+                    poll(&mut fds, Some(&Duration::ZERO.try_into().unwrap())).unwrap(),
+                    0
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(attempts.get(), 2);
+    let (bytes, rights) = drain_marker(&sender, &receiver);
+    let mut expected = vec![0; capacity - control - MARKER.len()];
+    expected.extend_from_slice(&MARKER);
+    assert_eq!(bytes, expected);
+    assert_eq!(rights, 1);
+}
+
+/// A stale capacity snapshot must never resubmit a possibly delivered right.
+#[cfg(target_os = "macos")]
+#[test]
+fn bounded_marker_does_not_resubmit_on_ambiguous_error() {
+    for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        let (sender, _receiver) = UnixStream::pair().unwrap();
+        let mut channel = ControlSocket::until(&sender, Instant::now() + Duration::from_secs(1));
+        let mut calls = 0;
+        let result = channel.send_marker_at(
+            || Ok(()),
+            |_, _| {
+                calls += 1;
+                if calls == 1 {
+                    Err(kind.into())
+                } else {
+                    Ok(MARKER.len())
+                }
+            },
+            Instant::now,
+        );
+        assert_eq!(calls, 1, "{kind:?} resubmitted the descriptor");
+        assert_eq!(result.unwrap_err().kind(), kind);
+    }
+}
