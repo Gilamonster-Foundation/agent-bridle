@@ -218,6 +218,11 @@ mod beneath;
 #[cfg(unix)]
 pub use beneath::{is_resolution_refusal, GrantedRoot, RootIdentity};
 
+#[cfg(target_os = "macos")]
+mod socket_info;
+#[cfg(target_os = "macos")]
+pub use socket_info::{socket_send_capacity, SocketSendCapacity};
+
 /// No-op on platforms without an enforcement leg: the CLOEXEC-convention
 /// residual remains there (see the crate docs — on Windows the confined path
 /// spawns via `agent-bridle-aclaunch`'s explicit handle allowlist instead).

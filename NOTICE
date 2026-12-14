@@ -100,7 +100,8 @@ Sapin's archived `utf-8` crate:
 The authenticated private-worker transport uses `nix` for safe Unix socket
 credential and descriptor operations and `libproc` on macOS to resolve a peer
 PID to its live executable image. The staged private Unix endpoint transport
-uses `rustix` for descriptor transfer:
+uses `rustix` for descriptor transfer and `libproc` to inspect the sending
+socket’s buffer on macOS:
 
   nix
   Copyright (c) 2015 Carl Lerche + nix-rust Authors
