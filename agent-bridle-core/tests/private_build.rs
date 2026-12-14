@@ -491,10 +491,8 @@ fn private_build_is_inert_unless_net_is_none() {
     check("inert", &fields, &[("connect", "0")]);
 }
 
-/// Terminating a private build through its namespace kills every process in
-/// it, within the teardown bound: the child, which the relay then mirrors, and
-/// a grandchild in its own process group, whose lock is free once the
-/// namespace is gone.
+/// When termination succeeds the grandchild's lock is already free, even
+/// though it led its own group. The relay then reports the payload's signal.
 #[test]
 fn terminating_a_private_build_ends_every_process_in_it() {
     if no_landlock() || hidden(USERNS) {
