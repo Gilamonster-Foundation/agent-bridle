@@ -1,7 +1,8 @@
 # agent-bridle CI.
 #
-# HOOK PARITY: This pipeline is mirrored by .githooks/pre-push and the `check` /
-# `publish-check` / `py-test` recipes in justfile. When editing this file, update
+# HOOK PARITY: .githooks/pre-push skips deletion-only pushes. For other pushes
+# it runs the justfile recipes mirrored here, including `check`, `publish-check`
+# and `py-test`. When editing this file, update
 # the push hook to match — including the REQUIRE_* environment guards
 # (BRIDLE_REQUIRE_LANDLOCK / _SEATBELT / _FD_FIXTURES / _APPCONTAINER /
 # _NATIVE_GIT / _ELEVATED), not just the commands. A
@@ -60,6 +61,9 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Test pre-push ref handling
+        run: bash scripts/test-pre-push-deletions.sh
 
       - name: Format check
         run: cargo fmt --all -- --check
