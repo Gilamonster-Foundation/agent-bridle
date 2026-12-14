@@ -1,9 +1,9 @@
 //! Host-owned command preparation and scoped helper callbacks.
 //!
 //! These contracts describe trusted host callbacks, not a host command executor.
+//! The original native command runs once inside the worker's existing fence.
 //! Implementations MUST enforce domain policy: authenticated helper messages are
-//! still untrusted input. Transport and shell activation are separate; no callback
-//! is invoked by the shell yet.
+//! still untrusted input.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
