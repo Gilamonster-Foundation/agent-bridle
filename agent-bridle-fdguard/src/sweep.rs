@@ -634,10 +634,11 @@ mod tests {
         unsafe {
             libc::close(target);
         }
-        assert_eq!(
-            bound,
-            Ok(u64::try_from(target).unwrap() + 1),
-            "the bound must still cover fd {target}, which predates the lowered limit"
+        // Other threads can hold descriptors above our target during enumeration.
+        let bound = bound.expect("the lowered allocation limit must still yield a sweep bound");
+        assert!(
+            bound > u64::try_from(target).unwrap(),
+            "bound {bound} must cover fd {target}, which predates the lowered limit"
         );
     }
 
@@ -653,8 +654,6 @@ mod tests {
     fn the_planned_bound_tracks_the_kernel_ceiling_rather_than_a_constant() {
         let _guard = fd_lock();
         let maxfiles = max_files_per_proc().expect("kern.maxfilesperproc must be readable");
-        let highest = highest_open_fd().expect("/dev/fd must be enumerable");
-        let planned = u64::try_from(plan().expect("macOS must plan a sweepable bound")).unwrap();
 
         let mut lim = libc::rlimit {
             rlim_cur: 0,
@@ -673,22 +672,18 @@ mod tests {
         };
         let expected_alloc = soft.map_or(maxfiles, |soft| soft.min(maxfiles));
 
-        // The allocation ceiling dominates the open table by orders of
-        // magnitude on any real machine (61440 vs a few dozen), so this
-        // equality is stable even though the two probes are not atomic.
-        //
-        // Note honestly what this proves: the expected value is RE-DERIVED from
-        // the same formula the implementation uses, so it establishes that the
-        // bound tracks the kernel's ceilings rather than a constant — the #352
-        // regression — and it CANNOT catch a shared misconception in which the
-        // formula itself is wrong in code and test alike. On the reference
-        // machine it discriminates for real: min(1048576, 61440) = 61440, while
-        // the pre-#352 clamp produced 1048576, which fails this assertion.
-        assert_eq!(
-            planned,
-            expected_alloc.max(highest + 1),
-            "the planned bound must be min(RLIMIT_NOFILE, kern.maxfilesperproc) \
-             widened to cover the open table — nothing else"
+        // Descriptors above the allocation ceiling can close, but new ones
+        // cannot open there. The later snapshot supplies a lower bound on the
+        // plan and the earlier snapshot an upper bound. Both equal the ceiling
+        // when it covers the open table.
+        let highest_before = highest_open_fd().expect("/dev/fd must be enumerable");
+        let planned = u64::try_from(plan().expect("macOS must plan a sweepable bound")).unwrap();
+        let highest_after = highest_open_fd().expect("/dev/fd must be enumerable");
+        let bounds = expected_alloc.max(highest_after + 1)..=expected_alloc.max(highest_before + 1);
+        assert!(
+            bounds.contains(&planned),
+            "planned bound {planned} must be in {bounds:?} for kernel ceiling {expected_alloc} \
+             and highest fds {highest_before} before planning and {highest_after} after"
         );
     }
 }
