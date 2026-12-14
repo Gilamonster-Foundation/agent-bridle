@@ -1,6 +1,6 @@
 use super::*;
 use crate::{BrokerPeer, PreparedBrokerCommand};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock, Weak};
 
 fn start(broker: Arc<dyn CommandBroker>, context: ToolContext) -> (BrokerRuntime, UnixStream) {
     BrokerRuntime::start(
@@ -330,7 +330,7 @@ fn acknowledged_exit_refuses_helpers_at_once() {
 }
 
 /// A prepared command that exits before its registration request is handled.
-struct Exits;
+struct Exits(Arc<OnceLock<Weak<Session>>>);
 impl CommandBroker for Exits {
     fn prepare(
         &self,
@@ -343,8 +343,33 @@ impl CommandBroker for Exits {
             args: None,
             env: Vec::new(),
             target_fd: 7,
-            session: Arc::new(Policy),
+            session: Arc::new(UnusedAtSpawn(self.0.clone())),
         }))
+    }
+}
+
+/// Refuses on_spawn when the recorded session is already marked used: the
+/// mark belongs to the registration, after on_spawn.
+struct UnusedAtSpawn(Arc<OnceLock<Weak<Session>>>);
+impl BrokerSession for UnusedAtSpawn {
+    fn on_spawn(&self, _: &BrokerProcess, _: &BrokerControl) -> ToolResult<()> {
+        let session = self
+            .0
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| error("session not recorded"))?;
+        if session.used.load(Ordering::Acquire) {
+            return Err(error("invocation marked used before on_spawn"));
+        }
+        Ok(())
+    }
+    fn request(
+        &self,
+        peer: &BrokerPeer,
+        payload: &[u8],
+        control: &BrokerControl,
+    ) -> ToolResult<Vec<u8>> {
+        Policy.request(peer, payload, control)
     }
 }
 
@@ -353,7 +378,8 @@ impl CommandBroker for Exits {
 fn exited_native_child_is_acknowledged_not_registered() {
     use rustix::process::{pidfd_open, waitid, Pid, PidfdFlags, WaitId, WaitIdOptions};
     let (_, context, _, _) = fixture();
-    let (runtime, endpoint) = start(Arc::new(Exits), context.clone());
+    let recorded = Arc::new(OnceLock::new());
+    let (runtime, endpoint) = start(Arc::new(Exits(recorded.clone())), context.clone());
     let client = BrokerClient::new(endpoint);
 
     // First: a live child still registers.
@@ -374,6 +400,8 @@ fn exited_native_child_is_acknowledged_not_registered() {
     let Reply::Prepared(Some((id, _))) = decode(&reply.payload).unwrap() else {
         panic!("prepared reply expected for live child");
     };
+    let session = runtime.state.sessions.lock().unwrap()[&id].clone();
+    recorded.set(Arc::downgrade(&session)).unwrap();
     let mut live = agent_bridle_core::ConfinedCommand::new("/bin/sleep")
         .args(["5"])
         .spawn(&context)
@@ -445,6 +473,24 @@ fn exited_native_child_is_acknowledged_not_registered() {
     )
     .unwrap();
     let handle = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+    // A wrong declared PID is refused before any acknowledgement, and the
+    // refusal leaves the invocation unused.
+    let mismatched = client.request_with_process(
+        &encode(&Request::Spawn {
+            invocation: id,
+            pid: child.id() + 1,
+        })
+        .unwrap(),
+        Duration::from_secs(3),
+        Some(handle.as_fd()),
+    );
+    assert!(
+        mismatched.as_ref().is_err_and(|error| error
+            .to_string()
+            .contains("does not match the admitted worker command")),
+        "an exited child with a wrong PID was not refused: {:?}",
+        mismatched.map(|_| ())
+    );
     let acknowledged = client.request_with_process(
         &encode(&Request::Spawn {
             invocation: id,
