@@ -27,16 +27,24 @@ pub(super) fn remaining_until(deadline: Instant, now: Instant) -> io::Result<Dur
 }
 
 #[cfg(target_os = "macos")]
-fn marker_backpressure(socket: &UnixStream, error: &io::Error) -> io::Result<bool> {
-    use rustix::net::{sockopt, SocketType};
-    // XNU debits unread peer bytes from the stream's high-water mark.
-    // SO_SNDBUF adds them back. A header larger than that can never fit.
-    Ok(
-        error.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error())
-            && sockopt::socket_type(socket)? == SocketType::STREAM
-            && sockopt::socket_send_buffer_size(socket)?
-                >= rustix::cmsg_aligned_space!(ScmRights(1)),
-    )
+fn marker_fits(socket: &UnixStream) -> io::Result<bool> {
+    const REQUIRED: usize = rustix::cmsg_aligned_space!(ScmRights(1)) + super::MARKER.len();
+    let capacity = agent_bridle_fdguard::socket_send_capacity(socket)?;
+    #[cfg(test)]
+    super::marker_tests::SAMPLE_OBSERVED.with(|state| state.set(true));
+    // XNU's sosendcheck admits a short stream write at its send low-water
+    // mark. Require the kernel to reserve the entire first marker even if a
+    // competing writer consumes credit after this snapshot.
+    if (capacity.low_water as usize) < REQUIRED {
+        if rustix::net::sockopt::socket_send_buffer_size(socket)? < REQUIRED {
+            return Err(rustix::io::Errno::MSGSIZE.into());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket send low-water mark cannot protect a descriptor marker",
+        ));
+    }
+    Ok(capacity.available >= REQUIRED as i32)
 }
 
 impl std::os::fd::AsFd for ControlSocket<'_> {
@@ -102,52 +110,55 @@ impl<'a> ControlSocket<'a> {
         }
     }
 
-    pub(super) fn send(
-        &mut self,
-        mut operation: impl FnMut(&UnixStream, SendFlags) -> io::Result<usize>,
-    ) -> io::Result<usize> {
+    fn send_flags(&mut self) -> io::Result<SendFlags> {
         // The stream is borrowed and may have been created outside this library.
         #[cfg(target_os = "macos")]
         if !self.nosigpipe_set {
             rustix::net::sockopt::set_socket_nosigpipe(self.stream, true)?;
             self.nosigpipe_set = true;
         }
-        self.io(PollFlags::OUT, |stream, bounded| {
-            let flags = if bounded {
-                SendFlags::DONTWAIT
-            } else {
-                SendFlags::empty()
-            };
-            #[cfg(target_os = "linux")]
-            let flags = flags | SendFlags::NOSIGNAL;
-            operation(stream, flags)
-        })
+        let flags = if self.deadline.is_some() {
+            SendFlags::DONTWAIT
+        } else {
+            SendFlags::empty()
+        };
+        #[cfg(target_os = "linux")]
+        let flags = flags | SendFlags::NOSIGNAL;
+        Ok(flags)
     }
 
-    pub(super) fn send_marker_if(
+    pub(super) fn send_marker_at(
         &mut self,
         check: impl Fn() -> io::Result<()>,
         mut send_marker: impl FnMut(&UnixStream, SendFlags) -> io::Result<usize>,
+        now: impl Fn() -> Instant,
     ) -> io::Result<usize> {
-        #[cfg(target_os = "macos")]
         let deadline = self.deadline;
-        self.send(|socket, flags| {
-            #[cfg(target_os = "macos")]
-            if let Some(deadline) = deadline {
-                loop {
-                    remaining_until(deadline, Instant::now())?;
+        let flags = self.send_flags()?;
+        #[cfg(target_os = "macos")]
+        if let Some(deadline) = deadline {
+            loop {
+                remaining_until(deadline, now())?;
+                check()?;
+                let fits = marker_fits(self.stream)?;
+                let left = remaining_until(deadline, now())?;
+                if fits {
                     check()?;
-                    match send_marker(socket, flags) {
-                        Err(error) if marker_backpressure(socket, &error)? => {
-                            // POLLOUT can stay set while the rights record cannot fit.
-                            let left = remaining_until(deadline, Instant::now())?;
-                            std::thread::sleep(left.min(Duration::from_millis(5)));
-                        }
-                        result => return result,
-                    }
+                    remaining_until(deadline, now())?;
+                    // Another holder can change the socket after the snapshot.
+                    // In XNU sosendcheck, DONTWAIT bounds the lock acquisition
+                    // and MSG_NBIO (sys/socket_private.h) bounds the space wait.
+                    const MSG_NBIO: SendFlags = SendFlags::from_bits_retain(0x20000);
+                    return send_marker(self.stream, flags | MSG_NBIO);
                 }
+                std::thread::sleep(left.min(Duration::from_millis(5)));
             }
+        }
+        self.io(PollFlags::OUT, |socket, _| {
             check()?;
+            if let Some(deadline) = deadline {
+                remaining_until(deadline, now())?;
+            }
             send_marker(socket, flags)
         })
     }
@@ -210,7 +221,10 @@ impl Read for ControlSocket<'_> {
 
 impl Write for ControlSocket<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.send(|stream, flags| rustix::net::send(stream, bytes, flags).map_err(Into::into))
+        let flags = self.send_flags()?;
+        self.io(PollFlags::OUT, |stream, _| {
+            rustix::net::send(stream, bytes, flags).map_err(Into::into)
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {

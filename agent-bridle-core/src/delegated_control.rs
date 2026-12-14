@@ -221,15 +221,20 @@ impl ControlSocket<'_> {
 
     /// Recheck the invocation immediately before each attempt to hand the
     /// descriptor to the kernel, including retries after backpressure.
+    /// A bounded macOS handoff requires a send low-water mark large enough for
+    /// the control record and marker. Keep the sending socket's buffer options
+    /// stable during submission. After a send error, abandon the exchange.
     /// An unbounded macOS send returns the kernel's `EMSGSIZE` immediately.
     pub fn send_descriptor_if(
         &mut self,
         descriptor: BorrowedFd<'_>,
         check: impl Fn() -> io::Result<()>,
     ) -> ToolResult<()> {
-        let sent = self.send_marker_if(check, |socket, flags| {
-            send_marker(socket, descriptor, flags)
-        })?;
+        let sent = self.send_marker_at(
+            check,
+            |socket, flags| send_marker(socket, descriptor, flags),
+            std::time::Instant::now,
+        )?;
         if sent == 0 || sent > MARKER.len() {
             return Err(ToolError::denied(
                 "control endpoint transfer made no progress",
