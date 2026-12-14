@@ -302,8 +302,15 @@ fn cancellation_during_admission_precedes_submission() {
             Instant::now,
         );
         assert!(cancelled.get(), "the native query must have run");
-        assert_eq!(calls.get(), 0, "submission preceded the cancellation recheck");
-        assert_eq!(result.unwrap_err().to_string(), "cancelled during admission");
+        assert_eq!(
+            calls.get(),
+            0,
+            "submission preceded the cancellation recheck"
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "cancelled during admission"
+        );
     });
 }
 

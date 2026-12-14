@@ -28,25 +28,14 @@ pub(super) fn remaining_until(deadline: Instant, now: Instant) -> io::Result<Dur
 
 #[cfg(target_os = "macos")]
 fn marker_fits(socket: &UnixStream) -> io::Result<bool> {
-    use libproc::libproc::{file_info::pidfdinfo, net_info::SocketFDInfo};
-    use std::os::fd::AsRawFd;
-
     const REQUIRED: usize = rustix::cmsg_aligned_space!(ScmRights(1)) + super::MARKER.len();
-    let info =
-        pidfdinfo::<SocketFDInfo>(rustix::process::getpid().as_raw_pid(), socket.as_raw_fd())
-            .map_err(io::Error::other)?;
-    // The peer can close while its unread bytes still consume send credit.
-    const SOI_S_CANTSENDMORE: i16 = 0x10; // <sys/proc_info.h>
-    if info.psi.soi_state & SOI_S_CANTSENDMORE != 0 {
-        return Err(rustix::io::Errno::PIPE.into());
-    }
+    let capacity = agent_bridle_fdguard::socket_send_capacity(socket)?;
     #[cfg(test)]
     super::marker_tests::SAMPLE_OBSERVED.with(|state| state.set(true));
-    let snd = info.psi.soi_snd;
     // XNU's sosendcheck admits a short stream write at its send low-water
     // mark. Require the kernel to reserve the entire first marker even if a
     // competing writer consumes credit after this snapshot.
-    if (snd.sbi_lowat as usize) < REQUIRED {
+    if (capacity.low_water as usize) < REQUIRED {
         if rustix::net::sockopt::socket_send_buffer_size(socket)? < REQUIRED {
             return Err(rustix::io::Errno::MSGSIZE.into());
         }
@@ -55,11 +44,7 @@ fn marker_fits(socket: &UnixStream) -> io::Result<bool> {
             "socket send low-water mark cannot protect a descriptor marker",
         ));
     }
-    // XNU sbspace takes the smaller signed difference. Unix-stream sends
-    // debit both limits, and reads by the peer credit them again.
-    let bytes = snd.sbi_hiwat.wrapping_sub(snd.sbi_cc) as i32;
-    let mbufs = snd.sbi_mbmax.wrapping_sub(snd.sbi_mbcnt) as i32;
-    Ok(bytes.min(mbufs) >= REQUIRED as i32)
+    Ok(capacity.available >= REQUIRED as i32)
 }
 
 impl std::os::fd::AsFd for ControlSocket<'_> {

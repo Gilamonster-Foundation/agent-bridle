@@ -55,7 +55,6 @@ dependencies = [
  "ed25519-dalek",
  "landlock",
  "libc",
- "libproc",
  "p256",
  "rustix",
  "seccompiler",

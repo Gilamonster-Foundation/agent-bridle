@@ -130,10 +130,6 @@ tokio = { workspace = true, optional = true, features = ["net", "io-util"] }
 rustix = { version = "1", features = ["process", "fs", "net", "event"] }
 agent-bridle-fdguard = { workspace = true }
 
-# Darwin's Unix stream keeps its available send credit in the sender sockbuf.
-[target.'cfg(target_os = "macos")'.dependencies]
-libproc = "0.14.11"
-
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = { version = "0.4", optional = true }
 # The seccomp `socket()`-family egress deny for `ChildNetworkPolicy::DenyDirect`,
