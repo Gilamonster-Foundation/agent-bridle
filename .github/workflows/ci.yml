@@ -63,6 +63,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Test pre-push ref handling
+        # Reproduce the hook environment of a push with an explicit work tree.
+        env:
+          GIT_DIR: ${{ github.workspace }}/.git
+          GIT_WORK_TREE: ${{ github.workspace }}
         run: bash scripts/test-pre-push-deletions.sh
 
       - name: Format check
