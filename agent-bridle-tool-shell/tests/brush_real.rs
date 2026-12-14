@@ -30,6 +30,10 @@ use agent_bridle_tool_shell::{
 #[path = "support/posix_discovery.rs"]
 mod posix_discovery;
 
+#[cfg(target_os = "linux")]
+#[path = "support/broker_round_trip.rs"]
+mod broker_round_trip;
+
 fn tool() -> BrushShellTool {
     BrushShellTool::new()
 }
@@ -89,12 +93,24 @@ fn main() {
     if let Some(code) = agent_bridle_tool_shell::maybe_dispatch() {
         std::process::exit(code);
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--broker-reply-fixture"))
+    {
+        broker_round_trip::helper();
+        return;
+    }
     run_platform();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_platform() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    #[cfg(target_os = "linux")]
+    run_async_case(
+        &runtime,
+        "broker_prepares_registers_and_replies",
+        broker_round_trip::exercise,
+    );
     run_async_case(&runtime, "posix_command_discovery", || async {
         posix_discovery::exercise(&tool()).await;
     });
