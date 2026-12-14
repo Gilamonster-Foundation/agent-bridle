@@ -360,17 +360,47 @@ mod tests {
         }
     }
 
+    /// A forked child can keep the pipe readable after this process closes the right.
     #[test]
     fn byte_receive_refuses_and_closes_attached_rights() {
+        use rustix::fs::{fstat, open, stat, Mode, OFlags, Stat};
+        use rustix::io::Errno;
+        use std::os::fd::AsRawFd;
+
         let (sender, receiver) = UnixStream::pair().unwrap();
-        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        let identity = |s: Stat| (s.st_dev, s.st_ino);
+        let read_end = identity(fstat(&reader).unwrap());
+        // macOS can report a shorter inode through /dev/fd than through fstat.
+        // Filter by the directory's view, then fstat only a matching descriptor.
+        let listed = identity(stat(format!("/dev/fd/{}", reader.as_raw_fd())).unwrap());
         send_raw(&sender, &[reader.as_fd()], b"x");
         drop(reader);
         assert!(receive_bytes_refusing_rights(&receiver, &mut [0]).is_err());
-        assert_eq!(
-            writer.write(b"x").unwrap_err().kind(),
-            std::io::ErrorKind::BrokenPipe
-        );
+        let inspect = |fd| -> rustix::io::Result<()> {
+            let path = format!("/dev/fd/{fd}");
+            if identity(stat(&path)?) == listed {
+                let copy = open(
+                    &path,
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                assert_ne!(
+                    identity(fstat(copy)?),
+                    read_end,
+                    "refusal leaked pipe read end at fd {fd}"
+                );
+            }
+            Ok(())
+        };
+        for fd in open_descriptors() {
+            if fd != writer.as_raw_fd() {
+                match inspect(fd) {
+                    Ok(()) | Err(Errno::BADF | Errno::NOENT) => {}
+                    Err(error) => panic!("could not inspect fd {fd}: {error}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -541,9 +571,6 @@ mod tests {
 
     fn open_descriptors() -> std::collections::BTreeSet<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
-        #[cfg(target_os = "linux")]
-        let path = "/proc/self/fd";
-        #[cfg(target_os = "macos")]
         let path = "/dev/fd";
         let directory = rustix::fs::Dir::new(std::fs::File::open(path).unwrap()).unwrap();
         let directory_fd = directory.fd().unwrap().as_raw_fd();
