@@ -104,25 +104,16 @@
 //! is exactly how a stale binary once looked like a flaky guard. Treat the test
 //! count as a first-class wrong-binary signal — but **derive it from the
 //! checkout you are about to build** (`cargo test -p agent-bridle-fdguard --
-//! --list`), never from a number quoted in prose. This crate is a stacking
-//! point, so any absolute written down here is wrong by the next merge.
-//!
-//! **State the mechanism, derive the arithmetic.** What is durable is *which
-//! tests are platform-gated and why*; the resulting count difference is a
-//! consequence that changes whenever a gated test is added on either side. On
-//! this branch the lib target has exactly one gated test —
-//! `sweep::tests::the_planned_bound_tracks_the_kernel_ceiling_rather_than_a_constant`,
-//! macOS-only because it reads `kern.maxfilesperproc`, which Linux does not
-//! have — so macOS lists one more lib test than Linux *here*. That arithmetic
-//! does not survive the #351/#354 stack merge, which adds a Linux-only
-//! `beneath` test and removes a Linux-only test this rework superseded: the two
-//! gates then cancel and both platforms list the same number. Enumerate the
-//! gates in the checkout in front of you and derive the delta from them; a
-//! transported number turns a correct run into a false alarm.
+//! --list`). The production planner and its sysctl fixtures run on macOS.
+//! Linux has separate kernel-specific fixtures. Enumerate the gates in the
+//! checkout under test to derive the count for each platform.
 //!
 //! This file is platform-independent and must list the same number on both.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+
+#[path = "common/isolated.rs"]
+mod isolated;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -138,10 +129,7 @@ const PROBE_ENV: &str = "BRIDLE_FDGUARD_PROBE";
 /// created and owns. Unset means report-only.
 const PROBE_WRITE_ENV: &str = "BRIDLE_FDGUARD_PROBE_WRITE";
 
-/// `cargo test` runs a test binary's tests as threads of one process, so
-/// descriptor-table surgery has to be serialized: two tests must not choose the
-/// same free descriptor number, and an unguarded control must not observe an
-/// ambient descriptor another test is in the middle of closing.
+/// Keep other ambient placements out of the band probed by the churn test.
 static FD_LOCK: Mutex<()> = Mutex::new(());
 
 fn fd_lock() -> MutexGuard<'static, ()> {
@@ -281,7 +269,7 @@ fn assert_guard_closes(fd: RawFd, what: &str) {
     );
 }
 
-/// One past the highest descriptor currently open in this process.
+/// The highest descriptor currently open in this process.
 fn highest_open_fd() -> RawFd {
     let mut highest = 0;
     for entry in std::fs::read_dir("/dev/fd").expect("/dev/fd") {
@@ -297,37 +285,22 @@ fn highest_open_fd() -> RawFd {
     highest
 }
 
-/// Move `source` to a descriptor number this test OWNS: above everything
-/// currently open, so no harness or concurrent-test descriptor is ever probed.
-/// `dup2` clears `FD_CLOEXEC` on the target, which is what makes it ambient.
+/// Allocate an inheritable duplicate at least 16 above the sampled maximum.
 fn place_ambient(source: RawFd) -> RawFd {
-    let target = highest_open_fd() + 16;
-    // The FIXTURE needs headroom the product code does not: it places a
-    // descriptor 16 above the table on purpose. Under a lowered soft limit
-    // (`ulimit -n 64` in a container or a hardened runner) that placement
-    // fails, which would read as a guard defect and is not one.
-    if let Some(soft) = soft_fd_limit() {
-        assert!(
-            u64::try_from(target).is_ok_and(|t| t < soft),
-            "this fixture needs a free descriptor at {target}, but the soft \
-             RLIMIT_NOFILE is {soft}; raise it (ulimit -n) to run this suite"
-        );
-    }
-    // SAFETY: `dup2` onto a descriptor number proven free immediately below.
-    unsafe {
-        assert_eq!(
-            libc::fcntl(target, libc::F_GETFD),
-            -1,
-            "fd {target} must be free for this test"
-        );
-        assert!(libc::dup2(source, target) >= 0, "dup2 to {target}");
-        assert_eq!(
-            libc::fcntl(target, libc::F_GETFD) & libc::FD_CLOEXEC,
-            0,
-            "dup2 must leave the new descriptor inheritable"
-        );
-    }
-    target
+    let minimum = highest_open_fd() + 16;
+    // SAFETY: F_DUPFD allocates a fresh descriptor referring to the live source.
+    let fd = unsafe { libc::fcntl(source, libc::F_DUPFD, minimum) };
+    assert!(
+        fd >= 0,
+        "fixture needs a free fd at or above {minimum} (check ulimit -n): {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: reading the flags of the duplicate this fixture owns.
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+        0
+    );
+    fd
 }
 
 /// Clear `FD_CLOEXEC`, turning a descriptor into an ambient (inheritable) one.
@@ -489,30 +462,24 @@ fn probe_fd_ceiling() -> u64 {
 /// `kern.maxfilesperproc`, the highest number `dup2` accepts there.
 #[test]
 fn a_descriptor_near_the_top_of_the_table_is_closed_in_the_confined_child() {
-    let _guard = fd_lock();
+    if !isolated::in_child(
+        "a_descriptor_near_the_top_of_the_table_is_closed_in_the_confined_child",
+        agent_bridle_fdguard::deny_inherited_fds,
+    ) {
+        return;
+    }
     let (path, file) = temp_file("high");
 
     let target = RawFd::try_from(probe_fd_ceiling().saturating_sub(1)).expect("fd fits in c_int");
-    // SAFETY: `dup2` onto a descriptor number proven free immediately below;
-    // `dup2` clears `FD_CLOEXEC`, producing the ambient descriptor under test.
-    unsafe {
-        assert_eq!(
-            libc::fcntl(target, libc::F_GETFD),
-            -1,
-            "fd {target} must be free for this test"
-        );
-        assert!(
-            libc::dup2(file.as_raw_fd(), target) >= 0,
-            "dup2 to {target}"
-        );
-    }
-
-    assert_guard_closes(target, "descriptor at the top of the table");
-
-    // SAFETY: closing the descriptor this test created.
-    unsafe {
-        libc::close(target);
-    }
+    // SAFETY: F_DUPFD allocates a fresh inheritable descriptor. The isolated
+    // child has no competing placement at the requested ceiling-adjacent slot.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, target) };
+    assert_eq!(
+        fd, target,
+        "fixture must hold the ceiling-adjacent descriptor"
+    );
+    assert_guard_closes(fd, "descriptor at the top of the table");
+    close_fd(fd);
     drop(file);
     let _ = std::fs::remove_file(path);
 }
@@ -529,7 +496,12 @@ fn a_descriptor_near_the_top_of_the_table_is_closed_in_the_confined_child() {
 /// `RLIMIT_NOFILE` of 1048576 — which is why the guard mins the two.
 #[test]
 fn the_kernel_refuses_a_descriptor_at_or_above_the_derived_ceiling() {
-    let _guard = fd_lock();
+    if !isolated::in_child(
+        "the_kernel_refuses_a_descriptor_at_or_above_the_derived_ceiling",
+        agent_bridle_fdguard::deny_inherited_fds,
+    ) {
+        return;
+    }
     let Ok(ceiling) = RawFd::try_from(kernel_fd_ceiling()) else {
         // No finite ceiling to probe. The guard treats an unbounded allocation
         // limit as UNKNOWN and refuses the spawn, which is the point.
