@@ -352,13 +352,15 @@ mod tests {
         ])
         .env(PROBE_ENV, fd.to_string())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
         install(&mut cmd, plan);
         let out = cmd.output().expect("spawn the probe child");
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            text.contains("PROBE_DONE"),
-            "the probe child did not run to completion — a vacuous result:\n{text}"
+            out.status.success() && text.contains("PROBE_DONE"),
+            "expected a successful probe and PROBE_DONE ({}).\nstdout:\n{text}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
         );
         text.contains(&format!("FDPROBE {fd} open"))
     }
@@ -607,6 +609,26 @@ mod tests {
         );
     }
 
+    /// Read the test expectation independently of the planner's sysctl reader.
+    #[cfg(target_os = "macos")]
+    fn observed_kernel_ceiling() -> u64 {
+        let out = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.maxfilesperproc"])
+            .output()
+            .expect("run sysctl for kern.maxfilesperproc");
+        assert!(
+            out.status.success(),
+            "sysctl kern.maxfilesperproc failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::str::from_utf8(&out.stdout)
+            .expect("sysctl output must be UTF-8")
+            .trim()
+            .parse()
+            .expect("kern.maxfilesperproc must be an unsigned integer")
+    }
+
     #[cfg(target_os = "macos")]
     fn nofile_limit() -> libc::rlimit {
         let mut limit = libc::rlimit {
@@ -678,7 +700,7 @@ mod tests {
         if !isolated::in_child(TEST, crate::deny_inherited_fds) {
             return;
         }
-        let maxfiles = max_files_per_proc().expect("kern.maxfilesperproc must be readable");
+        let maxfiles = observed_kernel_ceiling();
         if maxfiles >= SWEEP_CAP {
             skip_or_fail_fixture(TEST, "kern.maxfilesperproc must be below SWEEP_CAP");
             return;
@@ -700,7 +722,7 @@ mod tests {
     #[test]
     fn the_planned_bound_tracks_the_kernel_ceiling_rather_than_a_constant() {
         let _guard = fd_lock();
-        let maxfiles = max_files_per_proc().expect("kern.maxfilesperproc must be readable");
+        let maxfiles = observed_kernel_ceiling();
         let lim = nofile_limit();
         let soft = if lim.rlim_cur == libc::RLIM_INFINITY {
             None
