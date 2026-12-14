@@ -7,7 +7,7 @@
 //! confined** Rust tools. The server speaks newline-delimited JSON-RPC 2.0 and
 //! handles `initialize`, `tools/list`, `tools/call`, and `shutdown`/`exit`.
 //!
-//! The leash is real and configurable: the session's granted [`Caveats`] are
+//! The leash is real and configurable: the session's granted `Caveats` are
 //! sourced from `$AGENT_BRIDLE_CAVEATS` (JSON), else
 //! `~/.agent-bridle/config.toml` `[caveats]`, else deny-all (fail-closed): no
 //! grant means no authority on any axis. Every `tools/call` is dispatched through the registry against that
