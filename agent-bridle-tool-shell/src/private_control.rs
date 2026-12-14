@@ -13,8 +13,6 @@ use std::ffi::{OsStr, OsString};
 use std::io::BufReader;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
-#[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
 #[cfg(feature = "carried-coreutils")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -390,54 +388,93 @@ fn prepare_receiver(stream: &UnixStream) -> Result<(), String> {
     Ok(())
 }
 
+/// Enable per-message credentials before the peer writes its handshake.
+pub(crate) fn prepare_broker_receiver(stream: &UnixStream) -> agent_bridle_core::ToolResult<()> {
+    prepare_receiver(stream).map_err(|error| {
+        agent_bridle_core::ToolError::denied(format!("broker RPC socket prepare receiver: {error}"))
+    })
+}
+
+/// Read the handshake then inspect the actual writer, not the socketpair creator.
+pub(crate) fn read_broker_peer(
+    stream: &UnixStream,
+    bytes: &mut [u8],
+) -> agent_bridle_core::ToolResult<u32> {
+    use agent_bridle_core::ToolError;
+    let credentials = recv_exact_frame(stream, bytes).map_err(|error| {
+        ToolError::denied(format!("broker RPC socket read peer handshake: {error}"))
+    })?;
+    #[cfg(target_os = "linux")]
+    let pid = {
+        if credentials.uid != nix::unistd::getuid().as_raw() {
+            return Err(ToolError::denied(
+                "broker writer has a different user identity",
+            ));
+        }
+        credentials.pid
+    };
+    #[cfg(target_os = "macos")]
+    let pid = {
+        let _ = credentials;
+        let pid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
+            .map_err(|error| crate::broker_codec::broker_io("LOCAL_PEERPID", error.into()))?;
+        let token = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerToken)
+            .map_err(|error| crate::broker_codec::broker_io("LOCAL_PEERTOKEN", error.into()))?;
+        // audit_token: auid,euid,egid,ruid,rgid,pid,asid,pidversion.
+        if token.val[1] != nix::unistd::geteuid().as_raw() || token.val[5] != pid as u32 {
+            return Err(ToolError::denied("broker writer audit identity mismatch"));
+        }
+        pid
+    };
+    u32::try_from(pid).map_err(|_| ToolError::denied("invalid broker writer PID"))
+}
+
+/// Preserve syscall metadata before contextual wrappers turn an I/O error into text.
+pub(crate) fn io_diagnostic(operation: &str, error: std::io::Error) -> String {
+    format!(
+        "{operation}: {error} (kind={:?}, raw_os_error={:?})",
+        error.kind(),
+        error.raw_os_error(),
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn recv_exact_frame(stream: &UnixStream, bytes: &mut [u8]) -> Result<FrameCredentials, String> {
-    use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, UnixCredentials};
-    use std::io::IoSliceMut;
-
-    let expected_len = bytes.len();
-    let (received_len, credentials) = {
-        let mut iov = [IoSliceMut::new(bytes)];
-        let mut cmsgspace = nix::cmsg_space!(UnixCredentials);
-        let message = recvmsg::<()>(
-            stream.as_raw_fd(),
-            &mut iov,
-            Some(&mut cmsgspace),
-            MsgFlags::MSG_WAITALL,
-        )
-        .map_err(|error| format!("receive authenticated control frame: {error}"))?;
-        let mut credentials = None;
-        for control in message
-            .cmsgs()
-            .map_err(|error| format!("decode control-frame credentials: {error}"))?
-        {
-            if let ControlMessageOwned::ScmCredentials(seen) = control {
-                if credentials.replace(seen).is_some() {
-                    return Err("control frame carried duplicate credentials".to_string());
-                }
-            }
+    let mut offset = 0;
+    let mut credentials = None;
+    while offset < bytes.len() {
+        let message =
+            agent_bridle_fdguard::receive_message(stream.as_fd(), &mut bytes[offset..])
+                .map_err(|error| io_diagnostic("receive authenticated control frame", error))?;
+        if !message.rights.is_empty() {
+            return Err("unexpected descriptor on authenticated control frame".into());
         }
-        (message.bytes, credentials)
-    };
-    if received_len != expected_len {
-        return Err(format!(
-            "authenticated control frame was truncated ({} of {} bytes)",
-            received_len, expected_len
-        ));
+        if message.len == 0 {
+            return Err(format!(
+                "authenticated control frame was truncated ({offset} of {} bytes)",
+                bytes.len()
+            ));
+        }
+        let sender = message
+            .credentials
+            .ok_or("control frame carried no SCM_CREDENTIALS")?;
+        if credentials
+            .replace(sender)
+            .is_some_and(|prior| prior != sender)
+        {
+            return Err("control frame sender changed between fragments".into());
+        }
+        offset += message.len;
     }
-    let credentials =
-        credentials.ok_or_else(|| "control frame carried no SCM_CREDENTIALS".to_string())?;
-    Ok(FrameCredentials {
-        pid: credentials.pid(),
-        uid: credentials.uid(),
-    })
+    let (pid, uid) = credentials.ok_or("control frame carried no SCM_CREDENTIALS")?;
+    Ok(FrameCredentials { pid, uid })
 }
 
 #[cfg(target_os = "macos")]
 fn recv_exact_frame(stream: &UnixStream, bytes: &mut [u8]) -> Result<FrameCredentials, String> {
-    (&*stream)
+    crate::broker_transport::BrokerReader(stream)
         .read_exact(bytes)
-        .map_err(|error| format!("receive authenticated control frame: {error}"))?;
+        .map_err(|error| io_diagnostic("receive authenticated control frame", error))?;
     Ok(FrameCredentials {})
 }
 

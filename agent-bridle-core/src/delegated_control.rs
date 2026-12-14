@@ -90,57 +90,79 @@ pub fn receive_control_endpoint(channel: &UnixStream) -> ToolResult<UnixStream> 
     Ok(endpoint)
 }
 
+/// Receive one live pidfd using the same bounded owned-descriptor transport.
+/// This attests only the kernel handle; callers still check parent/image/birth
+/// and compare its namespace translation with the declared child coordinate.
+#[cfg(target_os = "linux")]
+pub fn receive_process_handle(channel: &UnixStream) -> ToolResult<OwnedFd> {
+    let descriptor = receive_descriptor(channel)?;
+    crate::process_handle_pid(descriptor.as_fd())?;
+    Ok(descriptor)
+}
+
 // On Linux, fdguard's `receive_message` reads the kernel's credentials as plain
 // integers. A sender outside this PID namespace reads as pid 0, which rustix's
 // `UCred` cannot hold (rustix#1698). They are not checked here: the caller has
 // authenticated the channel. fdguard refuses any other ancillary data, after it
 // owns every descriptor the message carried.
+#[cfg(target_os = "linux")]
+fn receive_fragment(channel: &UnixStream, buf: &mut [u8]) -> ToolResult<(usize, Vec<OwnedFd>)> {
+    let message = agent_bridle_fdguard::receive_message(channel.as_fd(), buf)?;
+    Ok((message.len, message.rights))
+}
+
+#[cfg(target_os = "macos")]
+fn receive_fragment(channel: &UnixStream, buf: &mut [u8]) -> ToolResult<(usize, Vec<OwnedFd>)> {
+    let mut space = [MaybeUninit::uninit(); RECEIVE_CONTROL_SPACE];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let received = rustix::net::recvmsg(
+        channel,
+        &mut [IoSliceMut::new(buf)],
+        &mut ancillary,
+        RecvFlags::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let mut rights = Vec::new();
+    for item in ancillary.drain() {
+        match item {
+            RecvAncillaryMessage::ScmRights(fds) => rights.extend(fds),
+            _ => {
+                return Err(ToolError::denied(
+                    "unexpected control endpoint ancillary data",
+                ))
+            }
+        }
+    }
+    if received
+        .flags
+        .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC)
+    {
+        return Err(ToolError::denied(
+            "truncated control endpoint ancillary data",
+        ));
+    }
+    Ok((received.bytes, rights))
+}
+
+/// Read one byte fragment, closing and refusing any attached descriptors.
+/// Linux sender credentials are allowed on a credential-enabled channel.
+pub fn receive_bytes_refusing_rights(channel: &UnixStream, buf: &mut [u8]) -> ToolResult<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let (count, rights) = receive_fragment(channel, buf)?;
+    if !rights.is_empty() {
+        return Err(ToolError::denied("unexpected descriptor on byte stream"));
+    }
+    Ok(count)
+}
+
 fn receive_descriptor(channel: &UnixStream) -> ToolResult<OwnedFd> {
     let mut marker = [0; MARKER.len()];
-    #[cfg(target_os = "macos")]
-    let mut space = [MaybeUninit::uninit(); RECEIVE_CONTROL_SPACE];
     let mut descriptors = Vec::new();
     let mut offset = 0;
     while offset < marker.len() {
-        #[cfg(target_os = "linux")]
-        let (count, rights) = {
-            let agent_bridle_fdguard::ReceivedMessage { len, rights, .. } =
-                agent_bridle_fdguard::receive_message(channel.as_fd(), &mut marker[offset..])?;
-            (len, rights)
-        };
-        // macOS cannot make received descriptors close-on-exec atomically; its
-        // confined spawn funnel scrubs ambient fds.
-        #[cfg(target_os = "macos")]
-        let (count, rights) = {
-            let mut ancillary = RecvAncillaryBuffer::new(&mut space);
-            let received = rustix::net::recvmsg(
-                channel,
-                &mut [IoSliceMut::new(&mut marker[offset..])],
-                &mut ancillary,
-                RecvFlags::empty(),
-            )
-            .map_err(std::io::Error::from)?;
-            let mut rights = Vec::new();
-            for item in ancillary.drain() {
-                match item {
-                    RecvAncillaryMessage::ScmRights(fds) => rights.extend(fds),
-                    _ => {
-                        return Err(ToolError::denied(
-                            "unexpected control endpoint ancillary data",
-                        ))
-                    }
-                }
-            }
-            if received
-                .flags
-                .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC)
-            {
-                return Err(ToolError::denied(
-                    "truncated control endpoint ancillary data",
-                ));
-            }
-            (received.bytes, rights)
-        };
+        let (count, rights) = receive_fragment(channel, &mut marker[offset..])?;
         descriptors.extend(rights);
         if count == 0 || count > marker.len() - offset || descriptors.len() != 1 {
             return Err(ToolError::denied(
@@ -166,6 +188,45 @@ fn receive_descriptor(channel: &UnixStream) -> ToolResult<OwnedFd> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn byte_receive_refuses_and_closes_attached_rights() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        send_raw(&sender, &[reader.as_fd()], b"x");
+        drop(reader);
+        assert!(receive_bytes_refusing_rights(&receiver, &mut [0]).is_err());
+        assert_eq!(
+            writer.write(b"x").unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn byte_receive_accepts_ordinary_bytes() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        sender.write_all(b"x").unwrap();
+        let mut bytes = [0];
+        assert_eq!(
+            receive_bytes_refusing_rights(&receiver, &mut bytes).unwrap(),
+            1
+        );
+        assert_eq!(&bytes, b"x");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn byte_receive_accepts_credentials() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        rustix::net::sockopt::set_socket_passcred(&receiver, true).unwrap();
+        sender.write_all(b"x").unwrap();
+        let mut bytes = [0];
+        assert_eq!(
+            receive_bytes_refusing_rights(&receiver, &mut bytes).unwrap(),
+            1
+        );
+        assert_eq!(&bytes, b"x");
+    }
 
     #[test]
     fn separate_endpoint_is_usable_and_close_on_exec() {

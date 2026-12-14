@@ -88,7 +88,6 @@ fn wrong_identity_challenge_parents_version_and_request_roles_refuse() {
             2 => frame.node.parents = [request(Vec::new()).id].into(),
             3 => frame.node.payload.version = 2,
             4 => frame.node.payload.error = Some("untrusted-error".into()),
-            5 => frame.node.payload.endpoint = true,
             _ => frame.node.payload.challenge.truncate(31),
         }
         if case != 0 {
@@ -100,6 +99,21 @@ fn wrong_identity_challenge_parents_version_and_request_roles_refuse() {
             "case {case}"
         );
     }
+}
+
+#[test]
+fn request_endpoint_flag_announces_one_following_process_handle() {
+    let frame = make_frame(
+        b"request".to_vec(),
+        vec![7; 32],
+        BTreeSet::new(),
+        None,
+        true,
+    )
+    .unwrap();
+    let received = read_request(&mut wire(&frame).as_slice(), &[7; 32]).unwrap();
+    assert!(received.node.payload().endpoint);
+    assert_eq!(received.node.payload().payload, b"request");
 }
 
 #[test]

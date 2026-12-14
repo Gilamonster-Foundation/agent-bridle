@@ -49,8 +49,19 @@ pub fn with_posix_command_discovery(command: &str) -> String {
     )
 )]
 mod broker_codec;
+#[cfg(all(feature = "brush", any(target_os = "linux", target_os = "macos")))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the server half has no caller until the command broker runs it"
+    )
+)]
+mod broker_transport;
 #[cfg(feature = "brush")]
 mod command_broker;
+#[cfg(all(feature = "brush", any(target_os = "linux", target_os = "macos")))]
+pub use broker_transport::BrokerClient;
 #[cfg(feature = "brush")]
 pub use command_broker::{
     BrokerCommand, BrokerControl, BrokerPeer, BrokerProcess, BrokerSession, CommandBroker,
