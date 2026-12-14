@@ -246,77 +246,73 @@ pub(crate) fn install_refusal(cmd: &mut Command, refusal: Refusal) {
     }
 }
 
-/// Serializes the tests that place a descriptor at a *specific* number.
-///
-/// `cargo test` runs the unit tests of a crate as threads of one process, and
-/// `dup2` onto a chosen descriptor number is a process-wide operation: without
-/// this lock two tests can pick the same free slot, or one can close the other's
-/// descriptor. Poisoning is ignored deliberately — a panicking test must not
-/// cascade into unrelated failures.
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../tests/common/isolated.rs"]
+mod isolated;
+
 #[cfg(test)]
-pub(crate) static FD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[path = "../tests/common/probe_report.rs"]
+mod probe_report;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
+    use probe_report::parse_probe_report;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::process::Stdio;
 
+    // Keep concurrent high placements from consuming each other's headroom.
     fn fd_lock() -> std::sync::MutexGuard<'static, ()> {
-        FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Report a fixture that cannot run here — and FAIL instead when the
-    /// caller demands it.
-    ///
-    /// A silently-skipping test is a passing test that checked nothing, which
-    /// is the same vacuity this suite just finished removing from its harness
-    /// entrypoints; libtest captures a passing test's output, so the message
-    /// below is invisible without `--nocapture`. Set
-    /// `BRIDLE_REQUIRE_FD_FIXTURES=1` (CI, and any run being used as evidence)
-    /// to turn the skip into a hard failure, mirroring
-    /// `BRIDLE_REQUIRE_SEATBELT` / `BRIDLE_REQUIRE_LANDLOCK` elsewhere in this
-    /// repo. SKIP IS NOT PASS.
-    fn skip_or_fail_fixture(test: &str, offset: u64) {
-        let why = format!(
-            "the soft RLIMIT_NOFILE leaves no free descriptor {offset} above the \
-             open table, so the FIXTURE cannot place one (the guard itself is \
-             unaffected — raise `ulimit -n` to run it)"
-        );
-        // The two paths must not read alike in a log: a FAILURE whose message
-        // opens with "skipping" is unreadable at a glance.
+    /// Optional fixtures report the prerequisite. Strict runs count its
+    /// absence as a failure so a skipped fixture cannot supply evidence.
+    fn skip_or_fail_fixture(test: &str, why: &str) {
         assert!(
             std::env::var_os("BRIDLE_REQUIRE_FD_FIXTURES").is_none(),
-            "REQUIRED FIXTURE UNAVAILABLE: {test} could not run because {why}"
+            "REQUIRED FIXTURE UNAVAILABLE: {test}: {why}"
         );
         eprintln!("skipping {test}: {why}");
     }
 
-    /// A free descriptor number `offset` above the current table, or `None`
-    /// when the soft `RLIMIT_NOFILE` leaves no room for one.
-    ///
-    /// The FIXTURE needs headroom the product code does not: these tests place
-    /// a descriptor high in the table on purpose. Under a lowered limit
-    /// (`ulimit -n 64` in a container, a hardened runner, a launchd job) the
-    /// placement itself fails, which reads as a guard defect and is not one.
-    /// Callers report a named skip instead.
-    fn owned_slot_above_table(offset: u64) -> Option<libc::c_int> {
-        let base = highest_open_fd().expect("/dev/fd must be enumerable");
-        let target = base + offset;
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `getrlimit` writes only into the stack struct above.
-        let soft = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
-            lim.rlim_cur
-        } else {
-            u64::MAX
-        };
-        if target >= soft {
-            return None;
+    #[repr(i32)]
+    enum OnExec {
+        Close = libc::F_DUPFD_CLOEXEC,
+        Inherit = libc::F_DUPFD,
+    }
+
+    fn duplicate_at_least(minimum: libc::c_int, on_exec: OnExec) -> io::Result<OwnedFd> {
+        let file = std::fs::File::open("/dev/null")?;
+        // SAFETY: F_DUPFD and F_DUPFD_CLOEXEC allocate a new descriptor
+        // referring to the open file. Only the caller owns that duplicate.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), on_exec as libc::c_int, minimum) };
+        if fd == -1 {
+            return Err(io::Error::last_os_error());
         }
-        libc::c_int::try_from(target).ok()
+        // SAFETY: fcntl returned a fresh descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn duplicate_above_table(test: &str, offset: u64, on_exec: OnExec) -> Option<OwnedFd> {
+        let highest = highest_open_fd().expect("/dev/fd must be enumerable");
+        let Ok(minimum) = libc::c_int::try_from(highest + offset) else {
+            skip_or_fail_fixture(test, "the requested descriptor number does not fit");
+            return None;
+        };
+        match duplicate_at_least(minimum, on_exec) {
+            Ok(fd) => Some(fd),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EMFILE)) => {
+                skip_or_fail_fixture(
+                    test,
+                    &format!("need a free fd at or above {minimum}: {error}"),
+                );
+                None
+            }
+            Err(error) => panic!("allocating a descriptor at or above {minimum}: {error}"),
+        }
     }
 
     /// Descriptor number the re-exec'd child must report on.
@@ -351,6 +347,15 @@ mod tests {
     /// Spawn the probe child with `plan` installed; `true` if the child found
     /// `fd` still open (i.e. the descriptor was inherited).
     fn probe_child(fd: libc::c_int, plan: Result<libc::c_int, Refusal>) -> bool {
+        probe_child_open(fd, probe_child_reported(fd, plan))
+    }
+
+    /// The child's stdout, exit status, and stderr after its exit status and
+    /// completion marker passed.
+    fn probe_child_reported(
+        fd: libc::c_int,
+        plan: Result<libc::c_int, Refusal>,
+    ) -> (String, std::process::ExitStatus, String) {
         let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
         cmd.args([
             "--exact",
@@ -361,15 +366,40 @@ mod tests {
         ])
         .env(PROBE_ENV, fd.to_string())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
         install(&mut cmd, plan);
         let out = cmd.output().expect("spawn the probe child");
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
-            text.contains("PROBE_DONE"),
-            "the probe child did not run to completion — a vacuous result:\n{text}"
+            out.status.success() && text.contains("PROBE_DONE"),
+            "expected a successful probe and PROBE_DONE ({}).\nstdout:\n{text}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
         );
-        text.contains(&format!("FDPROBE {fd} open"))
+        (
+            text,
+            out.status,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// Parse the child's report for the requested `fd`; `true` if the child
+    /// found it still open (i.e. the descriptor was inherited). A report the
+    /// parser rejects fails the test with the child's exit status and both
+    /// streams, never passes silently.
+    fn probe_child_open(
+        fd: libc::c_int,
+        reported: (String, std::process::ExitStatus, String),
+    ) -> bool {
+        let (text, status, stderr) = reported;
+        parse_probe_report(&text, &[fd])
+            .unwrap_or_else(|err| {
+                panic!(
+                "incomplete probe report ({err}) ({status}).\nstdout:\n{text}\nstderr:\n{stderr}"
+            )
+            })
+            .get(&fd)
+            .is_some_and(Option::is_some)
     }
 
     /// The bound covers the descriptors already open even when they sit above
@@ -457,33 +487,36 @@ mod tests {
         }
     }
 
+    /// Regression for #577. If another opener already owns the requested
+    /// minimum, the fixture must take a higher slot and preserve the owner's fd.
+    #[test]
+    fn an_occupied_minimum_is_left_with_its_owner() {
+        let owner = std::fs::File::open("/dev/null").unwrap();
+        let minimum = owner.as_raw_fd();
+        let duplicate = duplicate_at_least(minimum, OnExec::Inherit).unwrap();
+        assert!(
+            duplicate.as_raw_fd() > minimum,
+            "the fixture reused the occupied minimum"
+        );
+        // SAFETY: reading the flags of the original File while it is alive.
+        let flags = unsafe { libc::fcntl(minimum, libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+    }
+
     /// The enumeration leg actually sees a descriptor placed near the top of the
     /// table — it is not silently reporting only the low, dense range.
     #[test]
     fn the_enumeration_leg_sees_a_descriptor_high_in_the_table() {
         let _guard = fd_lock();
-        let Some(target) = owned_slot_above_table(64) else {
-            skip_or_fail_fixture(
-                "the_enumeration_leg_sees_a_descriptor_high_in_the_table",
-                64,
-            );
+        let Some(held) = duplicate_above_table(
+            "the_enumeration_leg_sees_a_descriptor_high_in_the_table",
+            64,
+            OnExec::Close,
+        ) else {
             return;
         };
-        let file = std::fs::File::open("/dev/null").unwrap();
-        // SAFETY: test-only `dup2` onto a descriptor number proven free below.
-        unsafe {
-            assert_eq!(
-                libc::fcntl(target, libc::F_GETFD),
-                -1,
-                "target must be free"
-            );
-            assert!(libc::dup2(file.as_raw_fd(), target) >= 0, "dup2 failed");
-        }
+        let target = held.as_raw_fd();
         let seen = highest_open_fd().expect("/dev/fd must be enumerable");
-        // SAFETY: closing the descriptor this test created.
-        unsafe {
-            libc::close(target);
-        }
         assert!(
             seen >= u64::try_from(target).unwrap(),
             "enumeration must see fd {target}, saw a maximum of {seen}"
@@ -544,33 +577,17 @@ mod tests {
     #[test]
     fn a_truncated_sweep_bound_leaks_a_descriptor_the_honest_bound_closes() {
         let _guard = fd_lock();
-        let Some(target) = owned_slot_above_table(32) else {
-            skip_or_fail_fixture(
-                "a_truncated_sweep_bound_leaks_a_descriptor_the_honest_bound_closes",
-                32,
-            );
+        let Some(held) = duplicate_above_table(
+            "a_truncated_sweep_bound_leaks_a_descriptor_the_honest_bound_closes",
+            32,
+            OnExec::Inherit,
+        ) else {
             return;
         };
-        let file = std::fs::File::open("/dev/null").unwrap();
-        // SAFETY: test-only `dup2` onto a descriptor number proven free; `dup2`
-        // clears `FD_CLOEXEC` on the new descriptor, which is exactly the
-        // ambient (inheritable) descriptor being modelled.
-        unsafe {
-            assert_eq!(
-                libc::fcntl(target, libc::F_GETFD),
-                -1,
-                "target must be free"
-            );
-            assert!(libc::dup2(file.as_raw_fd(), target) >= 0, "dup2 failed");
-        }
-
+        let target = held.as_raw_fd();
         let leaked = probe_child(target, Ok(4));
         let closed = !probe_child(target, Ok(target + 1));
 
-        // SAFETY: closing the descriptor this test created.
-        unsafe {
-            libc::close(target);
-        }
         assert!(
             leaked,
             "a bound truncated below fd {target} must leak it — otherwise this \
@@ -612,60 +629,138 @@ mod tests {
     #[test]
     fn a_lowered_allocation_limit_never_shrinks_the_bound_below_the_open_table() {
         let _guard = fd_lock();
-        let Some(target) = owned_slot_above_table(16) else {
-            skip_or_fail_fixture(
-                "a_lowered_allocation_limit_never_shrinks_the_bound_below_the_open_table",
-                16,
-            );
+        let Some(held) = duplicate_above_table(
+            "a_lowered_allocation_limit_never_shrinks_the_bound_below_the_open_table",
+            16,
+            OnExec::Close,
+        ) else {
             return;
         };
-        let file = std::fs::File::open("/dev/null").unwrap();
-        // SAFETY: test-only `dup2` onto a descriptor number proven free below.
-        unsafe {
-            assert_eq!(
-                libc::fcntl(target, libc::F_GETFD),
-                -1,
-                "target must be free"
-            );
-            assert!(libc::dup2(file.as_raw_fd(), target) >= 0, "dup2 failed");
-        }
+        let target = held.as_raw_fd();
         let bound = plan_sweep_bound(Some(4), highest_open_fd());
-        // SAFETY: closing the descriptor this test created.
-        unsafe {
-            libc::close(target);
-        }
-        assert_eq!(
-            bound,
-            Ok(u64::try_from(target).unwrap() + 1),
-            "the bound must still cover fd {target}, which predates the lowered limit"
+        // Other threads can hold descriptors above our target during enumeration.
+        let bound = bound.expect("the lowered allocation limit must still yield a sweep bound");
+        assert!(
+            bound > u64::try_from(target).unwrap(),
+            "bound {bound} must cover fd {target}, which predates the lowered limit"
         );
     }
 
-    /// The bound is *derived from the kernel's own per-process ceiling*, not a
-    /// constant. On the reference machine (macOS 26.5.2, arm64, xnu-12377):
-    /// soft `RLIMIT_NOFILE` = 1048576 — numerically identical to `SWEEP_CAP` —
-    /// while `kern.maxfilesperproc` = 61440 and `dup2` to 61440 fails `EBADF`.
-    /// The pre-#352 implementation planned 1048576 there; this assertion fails
-    /// on that value and passes on 61440, so it discriminates the fix from the
-    /// clamp on exactly the configuration that would otherwise pass vacuously.
+    /// Read the test expectation independently of the planner's sysctl reader.
+    #[cfg(target_os = "macos")]
+    fn observed_kernel_ceiling() -> u64 {
+        let out = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.maxfilesperproc"])
+            .output()
+            .expect("run sysctl for kern.maxfilesperproc");
+        assert!(
+            out.status.success(),
+            "sysctl kern.maxfilesperproc failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::str::from_utf8(&out.stdout)
+            .expect("sysctl output must be UTF-8")
+            .trim()
+            .parse()
+            .expect("kern.maxfilesperproc must be an unsigned integer")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn nofile_limit() -> libc::rlimit {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes the limit into this stack struct.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_soft_limit(test: &str, soft: u64) -> bool {
+        let mut limit = nofile_limit();
+        limit.rlim_cur = soft;
+        // SAFETY: setrlimit reads the initialized struct. Only the fixture
+        // child changes its limit, and the hard limit is preserved.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == -1 {
+            let error = io::Error::last_os_error();
+            skip_or_fail_fixture(
+                test,
+                &format!(
+                    "need soft RLIMIT_NOFILE {soft} (hard {}): {error}",
+                    limit.rlim_max
+                ),
+            );
+            return false;
+        }
+        assert_eq!(nofile_limit().rlim_cur, soft, "fixture soft limit");
+        true
+    }
+
+    /// Regression for #577. Hold an fd across a real soft-limit reduction
+    /// so a planner that omits enumeration necessarily misses it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_covers_an_fd_held_across_a_soft_limit_reduction() {
+        const TEST: &str = "sweep::tests::plan_covers_an_fd_held_across_a_soft_limit_reduction";
+        if !isolated::in_child(TEST, crate::deny_inherited_fds) {
+            return;
+        }
+        const LOW: u64 = 8;
+        if nofile_limit().rlim_cur < LOW + 2 && !set_soft_limit(TEST, LOW + 2) {
+            return;
+        }
+        let held = duplicate_at_least(LOW as libc::c_int + 1, OnExec::Close)
+            .expect("fixture needs a free descriptor above the reduced soft limit");
+        if !set_soft_limit(TEST, LOW) {
+            return;
+        }
+        let bound = plan().expect("plan after lowering the soft limit");
+        let target = held.as_raw_fd();
+        assert!(
+            bound > target,
+            "bound {bound} must cover held fd {target} above soft limit {LOW}"
+        );
+    }
+
+    /// Regression for #577. The historical clamp differs from the kernel
+    /// ceiling when kern.maxfilesperproc is below SWEEP_CAP and the child
+    /// can set a soft RLIMIT_NOFILE above kern.maxfilesperproc.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_uses_the_kernel_ceiling_with_a_higher_soft_limit() {
+        const TEST: &str = "sweep::tests::plan_uses_the_kernel_ceiling_with_a_higher_soft_limit";
+        if !isolated::in_child(TEST, crate::deny_inherited_fds) {
+            return;
+        }
+        let maxfiles = observed_kernel_ceiling();
+        if maxfiles >= SWEEP_CAP {
+            skip_or_fail_fixture(TEST, "kern.maxfilesperproc must be below SWEEP_CAP");
+            return;
+        }
+        if nofile_limit().rlim_cur <= maxfiles && !set_soft_limit(TEST, maxfiles + 1) {
+            return;
+        }
+        assert!(highest_open_fd().expect("enumerate the child's table") < maxfiles);
+        assert_eq!(
+            plan(),
+            Ok(maxfiles as libc::c_int),
+            "plan must use kern.maxfilesperproc with a higher soft limit"
+        );
+    }
+
+    /// Check the plan against the allocation ceiling and the live table on
+    /// this runner with its ordinary limits and concurrent descriptor use.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_planned_bound_tracks_the_kernel_ceiling_rather_than_a_constant() {
         let _guard = fd_lock();
-        let maxfiles = max_files_per_proc().expect("kern.maxfilesperproc must be readable");
-        let highest = highest_open_fd().expect("/dev/fd must be enumerable");
-        let planned = u64::try_from(plan().expect("macOS must plan a sweepable bound")).unwrap();
-
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `getrlimit` writes only into the stack struct above.
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) },
-            0,
-            "getrlimit"
-        );
+        let maxfiles = observed_kernel_ceiling();
+        let lim = nofile_limit();
         let soft = if lim.rlim_cur == libc::RLIM_INFINITY {
             None
         } else {
@@ -673,22 +768,19 @@ mod tests {
         };
         let expected_alloc = soft.map_or(maxfiles, |soft| soft.min(maxfiles));
 
-        // The allocation ceiling dominates the open table by orders of
-        // magnitude on any real machine (61440 vs a few dozen), so this
-        // equality is stable even though the two probes are not atomic.
-        //
-        // Note honestly what this proves: the expected value is RE-DERIVED from
-        // the same formula the implementation uses, so it establishes that the
-        // bound tracks the kernel's ceilings rather than a constant — the #352
-        // regression — and it CANNOT catch a shared misconception in which the
-        // formula itself is wrong in code and test alike. On the reference
-        // machine it discriminates for real: min(1048576, 61440) = 61440, while
-        // the pre-#352 clamp produced 1048576, which fails this assertion.
-        assert_eq!(
-            planned,
-            expected_alloc.max(highest + 1),
-            "the planned bound must be min(RLIMIT_NOFILE, kern.maxfilesperproc) \
-             widened to cover the open table — nothing else"
+        // Descriptors above the allocation ceiling can close, but new ones
+        // cannot open there. The later snapshot supplies a lower bound on the
+        // plan and the earlier snapshot an upper bound. Both equal the ceiling
+        // when it covers the open table. If fd 80 survives planning at ceiling
+        // 64 but closes before the last sample, this range also admits 64.
+        let highest_before = highest_open_fd().expect("/dev/fd must be enumerable");
+        let planned = u64::try_from(plan().expect("macOS must plan a sweepable bound")).unwrap();
+        let highest_after = highest_open_fd().expect("/dev/fd must be enumerable");
+        let bounds = expected_alloc.max(highest_after + 1)..=expected_alloc.max(highest_before + 1);
+        assert!(
+            bounds.contains(&planned),
+            "planned bound {planned} must be in {bounds:?} for kernel ceiling {expected_alloc} \
+             and highest fds {highest_before} before planning and {highest_after} after"
         );
     }
 }
