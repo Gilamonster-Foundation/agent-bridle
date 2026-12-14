@@ -37,7 +37,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -639,17 +639,12 @@ enum ConnOutcome {
 /// unblock instead of hanging finalization forever. Registered per active
 /// worker; `client` is fixed at construction, `origin` is set once the worker
 /// actually dials out (CONNECT/HTTP paths only reach that after an allow-list
-/// pass). Every field is behind a `Mutex` purely so `Arc<ConnCloser>` is `Sync`
-/// (`Box<dyn Conn>` is `Send` but not `Sync`) — `close_all` is the only method
-/// that ever touches them after construction, and it is safe to call more than
-/// once (shutting down an already-shut-down socket is a harmless error we
-/// discard).
+/// pass).
 struct ConnCloser {
     client: Mutex<Box<dyn Conn>>,
     origin: Mutex<Option<Box<dyn Conn>>>,
-    /// Set by `close_all`; read by the owning worker after `handle_conn`
-    /// returns to classify its own outcome as [`ConnOutcome::Aborted`].
-    aborted: AtomicBool,
+    /// Natural completion and forced shutdown compete to set this exactly once.
+    outcome: Mutex<Option<ConnOutcome>>,
 }
 
 impl ConnCloser {
@@ -657,8 +652,24 @@ impl ConnCloser {
         Self {
             client: Mutex::new(client),
             origin: Mutex::new(None),
-            aborted: AtomicBool::new(false),
+            outcome: Mutex::new(None),
         }
+    }
+
+    /// Commit natural completion before a final client shutdown can expose EOF.
+    fn finish(&self) -> ConnOutcome {
+        *lock(&self.outcome).get_or_insert(ConnOutcome::Completed)
+    }
+
+    fn finish_client(&self, client: &dyn Conn) {
+        self.finish();
+        let _ = client.shutdown(Shutdown::Both);
+    }
+
+    fn respond(&self, client: &dyn Conn, code: u16, reason: &str) -> io::Result<()> {
+        write_response(client, code, reason)?;
+        self.finish_client(client);
+        Ok(())
     }
 
     fn set_origin(&self, origin: Box<dyn Conn>) {
@@ -668,7 +679,8 @@ impl ConnCloser {
     /// Force-close every proxy-owned socket end for this connection. Idempotent
     /// and safe to call from a thread other than the one running `handle_conn`.
     fn close_all(&self) {
-        self.aborted.store(true, Ordering::SeqCst);
+        let mut outcome = lock(&self.outcome);
+        outcome.get_or_insert(ConnOutcome::Aborted);
         let _ = lock(&self.client).shutdown(Shutdown::Both);
         if let Some(o) = lock(&self.origin).as_deref() {
             let _ = o.shutdown(Shutdown::Both);
@@ -1143,18 +1155,13 @@ fn start_internal(
                                 resolver: resolver.as_ref(),
                                 sink: sink.as_ref(),
                             };
-                            let _ = handle_conn(
+                            run_worker(
                                 client,
                                 &env,
                                 &shared_for_worker.evidence,
                                 &closer_for_worker,
                                 &hooks_for_worker,
-                            );
-                            if closer_for_worker.aborted.load(Ordering::SeqCst) {
-                                ConnOutcome::Aborted
-                            } else {
-                                ConnOutcome::Completed
-                            }
+                            )
                         });
                     match spawn_result {
                         Ok(handle) => {
@@ -1206,6 +1213,17 @@ struct ConnEnv<'a> {
     sink: &'a dyn AuditSink,
 }
 
+fn run_worker(
+    client: Box<dyn Conn>,
+    env: &ConnEnv<'_>,
+    evidence: &Mutex<Evidence>,
+    closer: &ConnCloser,
+    hooks: &ConnHooks,
+) -> ConnOutcome {
+    let _ = handle_conn(client, env, evidence, closer, hooks);
+    closer.finish()
+}
+
 fn handle_conn(
     client: Box<dyn Conn>,
     env: &ConnEnv<'_>,
@@ -1221,7 +1239,7 @@ fn handle_conn(
     let line = read_line_bounded(&mut reader)?;
     let Some(target) = parse_request_line(&line) else {
         // No host to attribute — a malformed request is not an egress event.
-        return respond(client.as_ref(), 400, "Bad Request");
+        return closer.respond(client.as_ref(), 400, "Bad Request");
     };
 
     let (host, port, kind) = match &target {
@@ -1249,7 +1267,7 @@ fn handle_conn(
                                           // of the opt-in audit sink.
         lock(evidence).record_refused(&host);
         hooks.fire_decided();
-        return respond(client.as_ref(), 403, "Forbidden");
+        return closer.respond(client.as_ref(), 403, "Forbidden");
     }
 
     match target {
@@ -1267,7 +1285,7 @@ fn handle_conn(
                 Err(_) => {
                     audit(NetDecision::Error, 0, 0);
                     hooks.fire_decided();
-                    return respond(client.as_ref(), 502, "Bad Gateway");
+                    return closer.respond(client.as_ref(), 502, "Bad Gateway");
                 }
             };
             // #372: register the dialed origin so shutdown can force-close it
@@ -1290,7 +1308,7 @@ fn handle_conn(
             // client already pipelined past the CONNECT header block — buffered in
             // `reader` — reach the origin (a TLS ClientHello sent with the CONNECT;
             // #138). The up-copy reads the BufReader, which drains its buffer first.
-            let (up, down) = splice_buffered(reader, client, origin)?;
+            let (up, down) = splice_buffered(reader, client, origin, closer)?;
             audit(NetDecision::Allowed, up, down);
             Ok(())
         }
@@ -1315,7 +1333,7 @@ fn handle_conn(
                 Err(_) => {
                     audit(NetDecision::Error, 0, 0);
                     hooks.fire_decided();
-                    return respond(client.as_ref(), 502, "Bad Gateway");
+                    return closer.respond(client.as_ref(), 502, "Bad Gateway");
                 }
             };
             if let Ok(dup) = origin.dup() {
@@ -1335,7 +1353,7 @@ fn handle_conn(
                 }
             }
             origin.write_all(b"\r\n")?; // end of the (rewritten) header block
-            let (up, down) = splice_buffered(reader, client, origin)?; // forward the body
+            let (up, down) = splice_buffered(reader, client, origin, closer)?; // forward the body
             audit(NetDecision::Allowed, up, down);
             Ok(())
         }
@@ -1380,6 +1398,12 @@ fn drain_headers<R: Read>(reader: &mut BufReader<R>) -> io::Result<()> {
 
 /// Write a minimal HTTP/1.1 status response and close.
 fn respond(client: &dyn Conn, code: u16, reason: &str) -> io::Result<()> {
+    write_response(client, code, reason)?;
+    let _ = client.shutdown(Shutdown::Both);
+    Ok(())
+}
+
+fn write_response(client: &dyn Conn, code: u16, reason: &str) -> io::Result<()> {
     let mut c = client.dup()?;
     let body = format!("{code} {reason}\n");
     write!(
@@ -1388,7 +1412,6 @@ fn respond(client: &dyn Conn, code: u16, reason: &str) -> io::Result<()> {
         body.len()
     )?;
     let _ = c.flush();
-    let _ = client.shutdown(Shutdown::Both);
     Ok(())
 }
 
@@ -1491,6 +1514,7 @@ fn splice_buffered(
     mut client_reader: BufReader<Box<dyn Conn>>,
     client: Box<dyn Conn>,
     origin: Box<dyn Conn>,
+    closer: &ConnCloser,
 ) -> io::Result<(u64, u64)> {
     let mut o_write = origin.dup()?;
     let up = thread::spawn(move || {
@@ -1509,7 +1533,7 @@ fn splice_buffered(
     // ~30s deadlock on every forward/tunnel (surfaced by the flaky `audit_records_*`
     // test, since the audit fires only once `up` joins). `Both` gives `up`'s read
     // on the shared socket an immediate EOF.
-    let _ = c_write.shutdown(Shutdown::Both);
+    closer.finish_client(c_write.as_ref());
     // #372 §7: a panic on the `up` copy thread must not be silently folded into
     // "0 bytes forwarded" — that would let a splice-worker panic produce
     // apparently-complete evidence. Resume it on THIS thread (the owning
@@ -1756,7 +1780,7 @@ mod tests {
     /// A scripted in-memory [`Conn`]: `read` drains a preset script then returns
     /// EOF (never blocks); `write` captures bytes for assertions; `dup` shares
     /// both (as `TcpStream::try_clone` shares one socket). `shutdown`/timeouts
-    /// are no-ops — the fake EOFs on script exhaustion, so nothing can block.
+    /// are no-ops unless a test installs a shutdown hook.
     #[derive(Clone, Default)]
     struct ScriptedConn {
         /// Bytes the proxy reads FROM this endpoint (the client's request, or the
@@ -1765,13 +1789,15 @@ mod tests {
         /// Bytes the proxy WROTE to this endpoint (its client response, or the
         /// request it forwarded to the origin). Captured for assertions.
         written: Arc<Mutex<Vec<u8>>>,
+        /// Optional rendezvous when this endpoint sends EOF to its peer.
+        on_eof: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     impl ScriptedConn {
         fn with_script(bytes: &[u8]) -> Self {
             Self {
                 to_read: Arc::new(Mutex::new(bytes.iter().copied().collect())),
-                written: Arc::new(Mutex::new(Vec::new())),
+                ..Self::default()
             }
         }
         /// The bytes the proxy wrote to this endpoint.
@@ -1809,7 +1835,12 @@ mod tests {
         fn dup(&self) -> io::Result<Box<dyn Conn>> {
             Ok(Box::new(self.clone()))
         }
-        fn shutdown(&self, _how: Shutdown) -> io::Result<()> {
+        fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            if matches!(how, Shutdown::Both | Shutdown::Write) {
+                if let Some(hook) = &self.on_eof {
+                    hook();
+                }
+            }
             Ok(())
         }
         fn set_timeouts(&self, _dur: Duration) -> io::Result<()> {
@@ -2629,6 +2660,45 @@ mod tests {
         );
     }
 
+    /// Teardown after a denied response sent EOF used to count a forced abort
+    /// while the worker was still returning from its own socket shutdown.
+    #[test]
+    fn completed_denial_is_not_a_shutdown_abort() {
+        let gate = Gate::default();
+        let client = ScriptedConn::with_script(b"CONNECT denied.test:443 HTTP/1.1\r\n\r\n");
+        let closer = ConnCloser::new(Box::new(client.clone()));
+        let worker_client = ScriptedConn {
+            on_eof: Some(gate.as_hook()),
+            ..client.clone()
+        };
+        let shared = Shared::new(1);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let env = ConnEnv {
+                    policy: &HostPolicy::new([] as [String; 0]),
+                    connector: &FailingConnector,
+                    resolver: &StdResolver,
+                    sink: &NullSink,
+                };
+                run_worker(
+                    Box::new(worker_client),
+                    &env,
+                    &shared.evidence,
+                    &closer,
+                    &ConnHooks::default(),
+                )
+            });
+            gate.wait_arrived(1);
+            closer.close_all();
+            gate.release();
+            tally_join(&shared, worker.join());
+        });
+        assert!(client.written_str().starts_with("HTTP/1.1 403"));
+        let evidence = lock(&shared.evidence);
+        assert_eq!(evidence.completed, 1);
+        assert_eq!(evidence.shutdown_aborts, 0);
+    }
+
     /// #372 §2 acceptance ("occupied/idle tunnel shutdown"): finalizing while an
     /// allow-listed CONNECT tunnel sits idle (no data flowing either way) must
     /// not hang. Shutdown force-closes the proxy-owned socket ends, the splice
@@ -2837,7 +2907,8 @@ mod tests {
         let client_reader = BufReader::new(Box::new(PanicOnRead) as Box<dyn Conn>);
         let client: Box<dyn Conn> = Box::new(PanicOnRead);
         let origin: Box<dyn Conn> = Box::new(ScriptedConn::default());
-        let _ = splice_buffered(client_reader, client, origin);
+        let closer = ConnCloser::new(client.dup().unwrap());
+        let _ = splice_buffered(client_reader, client, origin, &closer);
     }
 
     /// #372 §3/acceptance ("hostile oversized evidence deserialization"): too
