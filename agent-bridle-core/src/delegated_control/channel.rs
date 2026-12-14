@@ -116,7 +116,9 @@ impl<'a> ControlSocket<'a> {
             receive_fragment(stream, bytes, bounded)
         })?;
         #[cfg(target_os = "linux")]
-        super::verify_writer(self.writer, fragment.credentials)?;
+        if fragment.count != 0 || !fragment.rights.is_empty() {
+            super::verify_writer(self.writer, fragment.credentials)?;
+        }
         Ok(fragment)
     }
 

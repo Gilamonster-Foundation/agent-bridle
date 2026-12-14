@@ -34,6 +34,48 @@ fn server_hello(stream: &mut UnixStream, attach: bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn with_pinned_reader(payload: &[u8], inspect: impl FnOnce(&mut ControlSocket<'_>)) {
+    let (mut sender, receiver) = UnixStream::pair().unwrap();
+    crate::private_control::prepare_broker_receiver(&receiver).unwrap();
+    server_hello(&mut sender, false);
+    sender.write_all(payload).unwrap();
+    drop(sender);
+
+    let mut reader = ControlSocket::new(&receiver);
+    let mut hello = [0; 44];
+    let pid = crate::private_control::read_broker_peer(&mut reader, &mut hello).unwrap();
+    assert_eq!(pid, std::process::id());
+    assert_eq!(&hello[..8], HELLO);
+    inspect(&mut reader);
+}
+
+/// Linux may attach PID zero at EOF after valid data from the pinned writer.
+#[cfg(target_os = "linux")]
+#[test]
+fn pinned_reader_accepts_orderly_eof() {
+    with_pinned_reader(b"reply", |reader| {
+        let mut bytes = Vec::new();
+        let count = reader.read_to_end(&mut bytes);
+        assert!(matches!(count, Ok(5)), "{count:?}");
+        assert_eq!(bytes, b"reply");
+    });
+}
+
+/// An incomplete body through the authenticated reader must retain its EOF kind.
+#[cfg(target_os = "linux")]
+#[test]
+fn pinned_reader_reports_truncated_frame() {
+    with_pinned_reader(&[2, 0, 0, 0, 42], |reader| {
+        let error = read_frame(reader).err().expect("truncated body accepted");
+        assert!(
+            matches!(&error, ToolError::Exec(e) if e.kind() == ErrorKind::UnexpectedEof),
+            "{error}"
+        );
+        assert!(error.to_string().contains("read frame body"), "{error}");
+    });
+}
+
 #[test]
 fn client_refuses_rights_at_hello_and_linked_reply() {
     for at_hello in [true, false] {
