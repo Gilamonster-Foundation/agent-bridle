@@ -395,13 +395,14 @@ pub(crate) fn prepare_broker_receiver(stream: &UnixStream) -> agent_bridle_core:
     })
 }
 
-/// Read the handshake then inspect the actual writer, not the socketpair creator.
+/// Read the handshake. Linux pins its message credentials for later reads.
+/// macOS checks the selected server endpoint's peer PID and audit token.
 pub(crate) fn read_broker_peer(
-    stream: &UnixStream,
+    stream: &mut agent_bridle_core::ControlSocket<'_>,
     bytes: &mut [u8],
 ) -> agent_bridle_core::ToolResult<u32> {
     use agent_bridle_core::ToolError;
-    let credentials = recv_exact_frame(stream, bytes).map_err(|error| {
+    let credentials = read_credentials(stream, bytes).map_err(|error| {
         ToolError::denied(format!("broker RPC socket read peer handshake: {error}"))
     })?;
     #[cfg(target_os = "linux")]
@@ -438,44 +439,28 @@ pub(crate) fn io_diagnostic(operation: &str, error: std::io::Error) -> String {
     )
 }
 
-#[cfg(target_os = "linux")]
 fn recv_exact_frame(stream: &UnixStream, bytes: &mut [u8]) -> Result<FrameCredentials, String> {
-    let mut offset = 0;
-    let mut credentials = None;
-    while offset < bytes.len() {
-        let message =
-            agent_bridle_fdguard::receive_message(stream.as_fd(), &mut bytes[offset..])
-                .map_err(|error| io_diagnostic("receive authenticated control frame", error))?;
-        if !message.rights.is_empty() {
-            return Err("unexpected descriptor on authenticated control frame".into());
-        }
-        if message.len == 0 {
-            return Err(format!(
-                "authenticated control frame was truncated ({offset} of {} bytes)",
-                bytes.len()
-            ));
-        }
-        let sender = message
-            .credentials
-            .ok_or("control frame carried no SCM_CREDENTIALS")?;
-        if credentials
-            .replace(sender)
-            .is_some_and(|prior| prior != sender)
-        {
-            return Err("control frame sender changed between fragments".into());
-        }
-        offset += message.len;
-    }
-    let (pid, uid) = credentials.ok_or("control frame carried no SCM_CREDENTIALS")?;
-    Ok(FrameCredentials { pid, uid })
+    read_credentials(&mut agent_bridle_core::ControlSocket::new(stream), bytes)
 }
 
-#[cfg(target_os = "macos")]
-fn recv_exact_frame(stream: &UnixStream, bytes: &mut [u8]) -> Result<FrameCredentials, String> {
-    crate::broker_transport::BrokerReader(stream)
-        .read_exact(bytes)
-        .map_err(|error| io_diagnostic("receive authenticated control frame", error))?;
-    Ok(FrameCredentials {})
+fn read_credentials(
+    stream: &mut agent_bridle_core::ControlSocket<'_>,
+    bytes: &mut [u8],
+) -> Result<FrameCredentials, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let (pid, uid, _) = stream
+            .read_sender(bytes)
+            .map_err(|error| io_diagnostic("receive authenticated control frame", error))?;
+        Ok(FrameCredentials { pid, uid })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        stream
+            .read_exact(bytes)
+            .map_err(|error| io_diagnostic("receive authenticated control frame", error))?;
+        Ok(FrameCredentials {})
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

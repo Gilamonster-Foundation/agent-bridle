@@ -325,16 +325,16 @@ pub fn duplicate_control_socket(
 /// One message from [`receive_message`].
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
-pub struct ReceivedMessage {
+pub struct ReceivedMessage<C = (i32, u32)> {
     /// The bytes received: 0 at end of stream.
     pub len: usize,
     /// Every right that came with the message, owned and close-on-exec.
     pub rights: Vec<std::os::fd::OwnedFd>,
-    /// The sender's `(pid, uid)` from `SCM_CREDENTIALS`, present only when the
+    /// Kernel sender credentials (PID and UID by default), present only when the
     /// socket has `SO_PASSCRED` on. The pid is 0 for a sender outside the
     /// receiver's PID namespace, and at end of stream. The uid is as the
     /// receiver's user namespace sees it.
-    pub credentials: Option<(i32, u32)>,
+    pub credentials: Option<C>,
 }
 
 /// `SCM_PIDFD` from the kernel's `include/linux/socket.h`, which libc lacks.
@@ -361,6 +361,24 @@ pub fn receive_message(
     channel: std::os::fd::BorrowedFd<'_>,
     bytes: &mut [u8],
 ) -> std::io::Result<ReceivedMessage> {
+    let message = receive_message_with_credentials(channel, bytes, false)?;
+    Ok(ReceivedMessage {
+        len: message.len,
+        rights: message.rights,
+        credentials: message.credentials.map(|(pid, uid, _)| (pid, uid)),
+    })
+}
+
+/// Receive one fragment with the full kernel (PID, UID, GID) credentials.
+/// With `nonblocking` the call uses MSG_DONTWAIT and returns EINTR and
+/// EAGAIN to its caller, leaving all shared socket options intact.
+#[cfg(target_os = "linux")]
+pub fn receive_message_with_credentials(
+    channel: std::os::fd::BorrowedFd<'_>,
+    bytes: &mut [u8],
+    nonblocking: bool,
+) -> std::io::Result<ReceivedMessage<(i32, u32, u32)>> {
+    let flags = if nonblocking { libc::MSG_DONTWAIT } else { 0 };
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     // Linux allows at most 253 rights per message. This aligned buffer exceeds
     // the full rights record plus credentials on both 32- and 64-bit ABIs.
@@ -380,13 +398,18 @@ pub fn receive_message(
         // SAFETY: the borrowed socket stays live and both buffers have their
         // stated lengths. The kernel creates fresh owned descriptors, atomically
         // CLOEXEC. A call that fails receives nothing, so it can be repeated.
-        let received =
-            unsafe { libc::recvmsg(channel.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
+        let received = unsafe {
+            libc::recvmsg(
+                channel.as_raw_fd(),
+                &mut message,
+                libc::MSG_CMSG_CLOEXEC | flags,
+            )
+        };
         if received >= 0 {
             break received as usize;
         }
         let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
+        if flags != 0 || error.kind() != std::io::ErrorKind::Interrupted {
             return Err(error);
         }
     };
@@ -443,7 +466,7 @@ pub fn receive_message(
                             .cast::<libc::ucred>()
                             .read_unaligned()
                     };
-                    sender = Some((ucred.pid, ucred.uid));
+                    sender = Some((ucred.pid, ucred.uid, ucred.gid));
                 }
             }
             _ => invalid = true,

@@ -1,19 +1,22 @@
 //! One bounded, authenticated, content-addressed RPC per fresh socket.
 //!
-//! An inherited endpoint only accepts delegated reply sockets. Helper frames
-//! therefore cannot interleave with another helper's request or response. The
+//! An inherited endpoint accepts a fresh RPC socket for each exchange. The
 //! server challenge is a freshness locator; MerkleNode content IDs identify the
 //! actual request/reply, and replies commit to the exact request ID.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use agent_bridle_core::{receive_control_endpoint, send_control_endpoint, ToolError, ToolResult};
+#[cfg(test)]
+use agent_bridle_core::receive_control_endpoint;
+#[cfg(all(test, target_os = "linux"))]
+use agent_bridle_core::send_control_endpoint;
+use agent_bridle_core::{ControlSocket, ToolError, ToolResult};
 
 use crate::broker_codec::{
     broker_io, make_frame, read_frame, read_request, verify_frame, write_frame, MAX_PAYLOAD,
@@ -21,17 +24,6 @@ use crate::broker_codec::{
 use crate::command_broker::{BrokerControl, BrokerPeer, BrokerProcess};
 
 const HELLO: &[u8; 8] = b"ABBR-H1\0";
-
-pub(super) struct BrokerReader<'a>(pub(super) &'a UnixStream);
-
-impl Read for BrokerReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        agent_bridle_core::receive_bytes_refusing_rights(self.0, buf).map_err(|error| match error {
-            ToolError::Exec(io_error) => io_error,
-            other => std::io::Error::new(std::io::ErrorKind::InvalidData, other),
-        })
-    }
-}
 
 pub(crate) struct RpcReply {
     pub payload: Vec<u8>,
@@ -41,8 +33,10 @@ pub(crate) struct RpcReply {
 /// A client for one explicitly delegated, invocation-scoped helper endpoint.
 ///
 /// The descriptor is duplicated safely and is never authority by its number or
-/// by a message kind. The host authenticates the helper and independently checks
-/// the registered native parent and domain policy before answering a request.
+/// by a message kind. The trusted launcher's endpoint selects the server.
+/// A zero Linux server credential PID in a nested namespace indicates that
+/// the server has no locally visible PID. It supplies no ancestry evidence.
+/// The staged host callback must apply its domain policy to the request.
 pub struct BrokerClient {
     endpoint: UnixStream,
 }
@@ -90,25 +84,30 @@ impl BrokerClient {
                 "broker request exceeds its bounded payload budget",
             ));
         }
-        let (mut local, remote) =
+        #[cfg(target_os = "macos")]
+        if process.is_some() {
+            return Err(ToolError::denied(
+                "process handle delegation is unavailable on this platform",
+            ));
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| ToolError::denied("broker timeout exceeds the monotonic clock range"))?;
+        let (local, remote) =
             UnixStream::pair().map_err(|error| broker_io("create pair", error))?;
-        local
-            .set_read_timeout(Some(timeout))
-            .map_err(|error| broker_io("set read timeout", error))?;
-        local
-            .set_write_timeout(Some(timeout))
-            .map_err(|error| broker_io("set write timeout", error))?;
+        let mut rpc = ControlSocket::until(&local, deadline);
         crate::private_control::prepare_broker_receiver(&local)?;
-        send_control_endpoint(&self.endpoint, &remote).map_err(|error| {
-            ToolError::denied(format!(
-                "broker delegation socket send RPC endpoint: {error}"
-            ))
-        })?;
+        ControlSocket::until(&self.endpoint, deadline)
+            .send_descriptor(remote.as_fd())
+            .map_err(|error| {
+                ToolError::denied(format!(
+                    "broker delegation socket send RPC endpoint: {error}"
+                ))
+            })?;
         let challenge = read_server_hello(remote, |hello| {
-            crate::private_control::read_broker_peer(&local, hello)
+            crate::private_control::read_broker_peer(&mut rpc, hello)
         })?;
-        local
-            .write_all(&std::process::id().to_le_bytes())
+        rpc.write_all(&std::process::id().to_le_bytes())
             .map_err(|error| broker_io("write client PID", error))?;
         let request = make_frame(
             payload.to_vec(),
@@ -117,26 +116,26 @@ impl BrokerClient {
             None,
             process.is_some(),
         )?;
-        write_frame(&mut local, &request)?;
+        write_frame(&mut rpc, &request)?;
         if let Some(process) = process {
-            agent_bridle_core::send_descriptor(&local, process)?;
+            rpc.send_descriptor(process)?;
         }
-        let response = read_frame(&mut BrokerReader(&local))?;
+        let response = read_frame(&mut rpc)?;
         verify_frame(&response, &challenge, [request.id].into_iter().collect())?;
         if let Some(error) = response.node.payload().error.as_ref() {
             return Err(ToolError::denied(error.clone()));
         }
         let endpoint = if response.node.payload().endpoint {
-            let endpoint = receive_control_endpoint(&local).map_err(|error| {
+            let endpoint = rpc.receive_endpoint().map_err(|error| {
                 ToolError::denied(format!("broker RPC socket receive reply endpoint: {error}"))
             })?;
-            local
-                .write_all(&[1])
+            rpc.write_all(&[1])
                 .map_err(|error| broker_io("acknowledge reply endpoint", error))?;
             Some(endpoint)
         } else {
             None
         };
+        rpc.check_deadline()?;
         Ok(RpcReply {
             payload: response.node.payload().payload.clone(),
             endpoint,
@@ -148,8 +147,7 @@ fn read_server_hello(
     remote: impl Sized,
     read_peer: impl FnOnce(&mut [u8; 44]) -> ToolResult<u32>,
 ) -> ToolResult<Vec<u8>> {
-    // The server names itself in a kernel-attested message. Endpoint
-    // delegation, not this claimed PID, selected the server capability.
+    // The trusted launcher selected the server by delegating the endpoint.
     let mut hello = [0; 44];
     let server_pid = read_peer(&mut hello)
         .map_err(|error| ToolError::denied(format!("broker server hello: {error}")))?;
@@ -184,12 +182,12 @@ fn read_server_hello(
 
 fn server_pid_matches(declared: u32, credential: u32, namespace: Option<&str>) -> bool {
     const INITIAL_PID_NAMESPACE: u64 = 4026531836;
-    let ancestor = credential == 0
+    let invisible_in_nested_namespace = credential == 0
         && namespace
             .and_then(|link| link.strip_prefix("pid:[")?.strip_suffix(']'))
             .and_then(|inode| inode.parse::<u64>().ok())
             .is_some_and(|inode| inode != 0 && inode != INITIAL_PID_NAMESPACE);
-    declared != 0 && (declared == credential || ancestor)
+    declared != 0 && (declared == credential || invisible_in_nested_namespace)
 }
 
 fn client_pid_matches(credential: u32, declared: u32, translated: u32) -> bool {
@@ -213,11 +211,10 @@ pub(crate) fn serve_request(
     expected_peer: Option<u32>,
     callback: impl FnOnce(&RequestPeer, &[u8], Option<OwnedFd>) -> ToolResult<RpcReply>,
 ) -> ToolResult<()> {
+    let now = Instant::now();
     with_request_timeout(
-        control
-            .deadline()
-            .saturating_duration_since(std::time::Instant::now()),
-        |timeout| serve_request_inner(stream, control, expected_peer, callback, timeout),
+        control.deadline().saturating_duration_since(now),
+        |timeout| serve_request_inner(stream, control, expected_peer, callback, now + timeout),
     )
 }
 
@@ -244,19 +241,19 @@ fn with_request_timeout(
 }
 
 fn serve_request_inner(
-    mut stream: UnixStream,
+    stream: UnixStream,
     control: &BrokerControl,
     expected_peer: Option<u32>,
     callback: impl FnOnce(&RequestPeer, &[u8], Option<OwnedFd>) -> ToolResult<RpcReply>,
-    timeout: Duration,
+    deadline: Instant,
 ) -> ToolResult<()> {
     control.check()?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|error| broker_io("set read timeout", error))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|error| broker_io("set write timeout", error))?;
+    if cfg!(target_os = "macos") {
+        return Err(ToolError::denied(
+            "broker request attribution requires per-message credentials",
+        ));
+    }
+    let mut rpc = ControlSocket::until(&stream, deadline);
     crate::private_control::prepare_broker_receiver(&stream)?;
     let mut challenge = [0; 32];
     getrandom::getrandom(&mut challenge).map_err(|error| ToolError::denied(error.to_string()))?;
@@ -265,11 +262,10 @@ fn serve_request_inner(
     hello.extend_from_slice(&challenge);
     // Setup can consume the remaining budget; never announce an expired request.
     control.check()?;
-    stream
-        .write_all(&hello)
+    rpc.write_all(&hello)
         .map_err(|error| broker_io("write server hello", error))?;
     let mut declared_pid = [0; 4];
-    let peer_pid = crate::private_control::read_broker_peer(&stream, &mut declared_pid)
+    let peer_pid = crate::private_control::read_broker_peer(&mut rpc, &mut declared_pid)
         .map_err(|error| ToolError::denied(format!("broker client identity: {error}")))?;
     if !client_pid_matches(
         peer_pid,
@@ -282,11 +278,13 @@ fn serve_request_inner(
         ));
     }
     let peer = request_identity(peer_pid, expected_peer.is_some())?;
-    let request = read_broker_request(&stream, &challenge)?;
+    let request = read_request(&mut rpc, &challenge)?;
     let process = if request.node.payload().endpoint {
         #[cfg(target_os = "linux")]
         {
-            Some(agent_bridle_core::receive_process_handle(&stream)?)
+            Some(rpc.receive_process_handle().map_err(|error| {
+                ToolError::denied(format!("broker request pidfd endpoint: {error}"))
+            })?)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -301,6 +299,7 @@ fn serve_request_inner(
         return Err(ToolError::denied("broker peer changed during request"));
     }
     control.check()?;
+    rpc.check_deadline()?;
     let result = callback(&peer, &request.node.payload().payload, process);
     control.check()?;
     let (payload, error, endpoint) = match result {
@@ -314,21 +313,19 @@ fn serve_request_inner(
         error,
         endpoint.is_some(),
     )?;
-    write_frame(&mut stream, &response)?;
+    write_frame(&mut rpc, &response)?;
     if let Some(endpoint) = endpoint {
-        send_control_endpoint(&stream, &endpoint).map_err(|error| {
+        rpc.send_descriptor_if(endpoint.as_fd(), || {
+            control.check().map_err(std::io::Error::other)
+        })
+        .map_err(|error| {
             ToolError::denied(format!("broker RPC socket send reply endpoint: {error}"))
         })?;
-        read_endpoint_ack(endpoint, &mut BrokerReader(&stream))?;
+        read_endpoint_ack(endpoint, &mut rpc)?;
     }
+    control.check()?;
+    rpc.check_deadline()?;
     Ok(())
-}
-
-fn read_broker_request(
-    stream: &UnixStream,
-    challenge: &[u8],
-) -> ToolResult<crate::broker_codec::Frame> {
-    read_request(&mut BrokerReader(stream), challenge)
 }
 
 fn read_endpoint_ack(endpoint: impl Sized, stream: &mut impl Read) -> ToolResult<()> {
@@ -362,13 +359,13 @@ fn request_identity(pid: u32, bound_worker: bool) -> ToolResult<RequestPeer> {
     let (parent, process_birth) = process_parent_and_birth(pid)?;
     let (_, parent_birth) = process_parent_and_birth(parent)?;
     let executable = executable_path(pid)?;
-    let own = std::fs::metadata(std::env::current_exe()?)?;
-    let other = std::fs::metadata(&executable)?;
-    if own.dev() != other.dev() || own.ino() != other.ino() {
-        return Err(ToolError::denied(
-            "broker helper is not the harness executable image",
-        ));
-    }
+    #[cfg(target_os = "linux")]
+    check_running_image(pid, |path| std::fs::metadata(path))?;
+    #[cfg(target_os = "macos")]
+    compare_images(
+        std::fs::metadata(std::env::current_exe()?)?,
+        std::fs::metadata(&executable)?,
+    )?;
     if bound_worker {
         Ok(RequestPeer::Worker {
             process: BrokerProcess {
@@ -396,6 +393,26 @@ fn request_identity(pid: u32, bound_worker: bool) -> ToolResult<RequestPeer> {
             parent_birth,
         }))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn check_running_image(
+    pid: u32,
+    mut metadata: impl FnMut(&std::path::Path) -> std::io::Result<std::fs::Metadata>,
+) -> ToolResult<()> {
+    compare_images(
+        metadata(std::path::Path::new("/proc/self/exe"))?,
+        metadata(std::path::Path::new(&format!("/proc/{pid}/exe")))?,
+    )
+}
+
+fn compare_images(own: std::fs::Metadata, other: std::fs::Metadata) -> ToolResult<()> {
+    if own.dev() != other.dev() || own.ino() != other.ino() {
+        return Err(ToolError::denied(
+            "broker helper is not the harness executable image",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -475,14 +492,14 @@ mod tests {
             .unwrap();
             assert_eq!(sent, fragment.len());
             assert!(
-                read_broker_request(&receiver, &challenge).is_err(),
+                read_request(&mut ControlSocket::new(&receiver), &challenge).is_err(),
                 "offset {offset}"
             );
         }
     }
 
     #[test]
-    fn pidns_server_hello_accepts_only_the_explicit_ancestor_coordinate() {
+    fn delegated_server_may_have_no_pid_visible_in_a_nested_namespace() {
         assert!(server_pid_matches(42, 42, None));
         assert!(server_pid_matches(42, 0, Some("pid:[4026533000]")));
         for (declared, peer, namespace) in [
@@ -707,6 +724,7 @@ mod tests {
     /// Grounds the message-credential check against a real child and a reply
     /// socket created in that child then transferred to its parent. In
     /// particular, the socketpair creator is not the server's identity.
+    #[cfg(target_os = "linux")]
     #[test]
     fn actual_writer_identity_survives_endpoint_transfer_and_rejects_forgery() {
         for forged in [false, true] {
@@ -782,6 +800,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "self-exec fixture, run by the positive/forgery parent test"]
     fn broker_peer_child() {
@@ -799,13 +818,17 @@ mod tests {
             crate::private_control::prepare_broker_receiver(&local).unwrap();
             send_control_endpoint(&endpoint, &remote).unwrap();
             let mut hello = [0; 44];
-            let server = crate::private_control::read_broker_peer(&local, &mut hello).unwrap();
+            let server = crate::private_control::read_broker_peer(
+                &mut ControlSocket::new(&local),
+                &mut hello,
+            )
+            .unwrap();
             assert_eq!(server, nix::unistd::getppid().as_raw() as u32);
             drop(remote);
             // Claim the server's PID; kernel credentials still name this child.
             local.write_all(&server.to_le_bytes()).unwrap();
             let mut byte = [0];
-            assert_eq!(BrokerReader(&local).read(&mut byte).unwrap(), 0);
+            assert_eq!(ControlSocket::new(&local).read(&mut byte).unwrap(), 0);
         }
     }
 }

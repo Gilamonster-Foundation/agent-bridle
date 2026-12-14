@@ -32,7 +32,8 @@ mod delegated_control;
 pub use delegated_control::receive_process_handle;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use delegated_control::{
-    receive_bytes_refusing_rights, receive_control_endpoint, send_control_endpoint, send_descriptor,
+    receive_bytes_refusing_rights, receive_control_endpoint, send_control_endpoint,
+    send_descriptor, ControlSocket,
 };
 
 mod config;

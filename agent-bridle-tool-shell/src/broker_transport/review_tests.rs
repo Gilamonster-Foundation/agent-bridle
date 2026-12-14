@@ -1,7 +1,6 @@
 use super::*;
 use std::io::{ErrorKind, IoSlice};
 use std::os::fd::{AsFd, AsRawFd};
-use std::time::Instant;
 
 fn control() -> BrokerControl {
     BrokerControl {
@@ -19,7 +18,8 @@ fn attach_right(stream: &UnixStream, bytes: &[u8]) {
         &[ControlMessage::ScmRights(&[harmless.as_raw_fd()])],
         MsgFlags::empty(),
         None,
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(n, bytes.len());
 }
 
@@ -47,15 +47,26 @@ fn client_refuses_rights_at_hello_and_linked_reply() {
                     let mut pid = [0; 4];
                     rpc.read_exact(&mut pid).unwrap();
                     let request = read_request(&mut rpc, &[7; 32]).unwrap();
-                    let reply = make_frame(vec![], vec![7; 32], [request.id].into(), None, false).unwrap();
+                    let reply =
+                        make_frame(vec![], vec![7; 32], [request.id].into(), None, false).unwrap();
                     let mut wire = vec![];
                     write_frame(&mut wire, &reply).unwrap();
                     attach_right(&rpc, &wire);
                 }
             });
-            let error = BrokerClient::new(client).request(b"request").unwrap_err().to_string();
+            let error = BrokerClient::new(client)
+                .request(b"request")
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("descriptor"), "{error}");
-            assert!(error.contains(if at_hello { "handshake" } else { "read frame length" }), "{error}");
+            assert!(
+                error.contains(if at_hello {
+                    "handshake"
+                } else {
+                    "read frame length"
+                }),
+                "{error}"
+            );
         });
     }
 }
@@ -67,7 +78,9 @@ fn client_preflights_literal_payload_limit_before_delegating() {
     let error = broker.request(&vec![0; 524_289]).unwrap_err().to_string();
     assert!(error.contains("bounded payload budget"), "{error}");
     host.set_nonblocking(true).unwrap();
-    assert!(matches!(receive_control_endpoint(&host), Err(ToolError::Exec(e)) if e.kind() == ErrorKind::WouldBlock));
+    assert!(
+        matches!(receive_control_endpoint(&host), Err(ToolError::Exec(e)) if e.kind() == ErrorKind::WouldBlock)
+    );
     host.set_nonblocking(false).unwrap();
     // A boundary-sized payload proceeds to delegation.
     drop(host);
@@ -79,12 +92,26 @@ fn client_preflights_literal_payload_limit_before_delegating() {
 fn delegation_backpressure_consumes_the_exchange_budget() {
     let (mut client, _undrained) = UnixStream::pair().unwrap();
     client.set_nonblocking(true).unwrap();
-    while client.write(&[0; 4096]).is_ok() {}
-    while client.write(&[0]).is_ok() {}
+    for bytes in [&[0; 4096][..], &[0][..]] {
+        loop {
+            match client.write(bytes) {
+                Ok(0) => panic!("socket write made no progress"),
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("could not fill delegation socket: {e}"),
+            }
+        }
+    }
     let shared = client.try_clone().unwrap();
     let error = BrokerClient::new(client)
-        .request_inner(&[], Duration::from_millis(10)).err().unwrap().to_string();
-    assert!(error.contains("send RPC endpoint") && error.contains("timed out"), "{error}");
+        .request_inner(&[], Duration::from_millis(10))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("send RPC endpoint") && error.contains("timed out"),
+        "{error}"
+    );
     assert_eq!(shared.write_timeout().unwrap(), None);
 }
 
@@ -94,9 +121,24 @@ fn image_comparison_stats_both_live_proc_links() {
     let mut paths = Vec::new();
     check_running_image(17, |path| {
         paths.push(path.to_owned());
-        std::fs::metadata("/proc/self/exe")
-    }).unwrap();
-    assert_eq!(paths, [PathBuf::from("/proc/self/exe"), PathBuf::from("/proc/17/exe")]);
+        std::fs::metadata("Cargo.toml")
+    })
+    .unwrap();
+    assert_eq!(
+        paths,
+        [
+            PathBuf::from("/proc/self/exe"),
+            PathBuf::from("/proc/17/exe")
+        ]
+    );
+    let mismatch = check_running_image(17, |path| {
+        std::fs::metadata(if path == std::path::Path::new("/proc/self/exe") {
+            "Cargo.toml"
+        } else {
+            "README.md"
+        })
+    });
+    assert!(matches!(mismatch, Err(ToolError::Denied { .. })));
 }
 
 #[cfg(target_os = "linux")]
@@ -106,14 +148,33 @@ fn live_pidfd_reaches_the_callback() {
     std::thread::scope(|scope| {
         let server = scope.spawn(|| {
             let rpc = receive_control_endpoint(&host).unwrap();
-            serve_request(rpc, &control(), Some(std::process::id()), |_, bytes, handle| {
-                assert_eq!(bytes, b"pidfd");
-                assert_eq!(agent_bridle_core::process_handle_pid(handle.unwrap().as_fd())?, std::process::id());
-                Ok(RpcReply { payload: vec![1], endpoint: None })
-            })
+            serve_request(
+                rpc,
+                &control(),
+                Some(std::process::id()),
+                |_, bytes, handle| {
+                    assert_eq!(bytes, b"pidfd");
+                    assert_eq!(
+                        agent_bridle_core::process_handle_pid(handle.unwrap().as_fd())?,
+                        std::process::id()
+                    );
+                    Ok(RpcReply {
+                        payload: vec![1],
+                        endpoint: None,
+                    })
+                },
+            )
         });
-        let pidfd = rustix::process::pidfd_open(rustix::process::getpid(), rustix::process::PidfdFlags::empty()).unwrap();
-        let reply = BrokerClient::new(client).request_with_process(b"pidfd", Duration::from_secs(5), Some(pidfd.as_fd()));
+        let pidfd = rustix::process::pidfd_open(
+            rustix::process::getpid(),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .unwrap();
+        let reply = BrokerClient::new(client).request_with_process(
+            b"pidfd",
+            Duration::from_secs(5),
+            Some(pidfd.as_fd()),
+        );
         server.join().unwrap().unwrap();
         assert_eq!(reply.unwrap().payload, [1]);
     });
@@ -125,11 +186,16 @@ fn announced_missing_or_invalid_pidfd_refused_before_callback() {
     for missing in [true, false] {
         let (mut client, server) = UnixStream::pair().unwrap();
         std::thread::scope(|scope| {
-            let served = scope.spawn(|| serve_request(server, &control(), Some(std::process::id()), |_, _, _| panic!("invalid handle reached callback")));
+            let served = scope.spawn(|| {
+                serve_request(server, &control(), Some(std::process::id()), |_, _, _| {
+                    panic!("invalid handle reached callback")
+                })
+            });
             let mut hello = [0; 44];
             client.read_exact(&mut hello).unwrap();
             client.write_all(&std::process::id().to_le_bytes()).unwrap();
-            let frame = make_frame(vec![], hello[12..].to_vec(), BTreeSet::new(), None, true).unwrap();
+            let frame =
+                make_frame(vec![], hello[12..].to_vec(), BTreeSet::new(), None, true).unwrap();
             write_frame(&mut client, &frame).unwrap();
             if !missing {
                 let file = std::fs::File::open("/dev/null").unwrap();
@@ -137,7 +203,10 @@ fn announced_missing_or_invalid_pidfd_refused_before_callback() {
             }
             client.shutdown(std::net::Shutdown::Write).unwrap();
             let error = served.join().unwrap().unwrap_err().to_string();
-            assert!(error.contains(if missing { "endpoint" } else { "pidfd" }), "{error}");
+            assert!(
+                error.contains(if missing { "endpoint" } else { "pidfd" }),
+                "{error}"
+            );
         });
     }
 }
@@ -147,9 +216,14 @@ fn announced_missing_or_invalid_pidfd_refused_before_callback() {
 fn server_refuses_rights_on_endpoint_receipt() {
     let (mut client, server) = UnixStream::pair().unwrap();
     std::thread::scope(|scope| {
-        let served = scope.spawn(|| serve_request(server, &control(), Some(std::process::id()), |_, _, _| {
-            Ok(RpcReply { payload: vec![], endpoint: Some(UnixStream::pair()?.0) })
-        }));
+        let served = scope.spawn(|| {
+            serve_request(server, &control(), Some(std::process::id()), |_, _, _| {
+                Ok(RpcReply {
+                    payload: vec![],
+                    endpoint: Some(UnixStream::pair()?.0),
+                })
+            })
+        });
         let mut hello = [0; 44];
         client.read_exact(&mut hello).unwrap();
         client.write_all(&std::process::id().to_le_bytes()).unwrap();
@@ -159,7 +233,10 @@ fn server_refuses_rights_on_endpoint_receipt() {
         let _endpoint = receive_control_endpoint(&client).unwrap();
         attach_right(&client, &[1]);
         let error = served.join().unwrap().unwrap_err().to_string();
-        assert!(error.contains("acknowledgment") && error.contains("descriptor"), "{error}");
+        assert!(
+            error.contains("acknowledgment") && error.contains("descriptor"),
+            "{error}"
+        );
     });
 }
 
@@ -168,8 +245,14 @@ fn server_refuses_rights_on_endpoint_receipt() {
 fn server_refuses_process_attribution_without_message_credentials() {
     for expected in [None, Some(std::process::id())] {
         let (_client, server) = UnixStream::pair().unwrap();
-        let error = serve_request(server, &control(), expected, |_, _, _| panic!("unattributed callback")).unwrap_err();
-        assert!(error.to_string().contains("per-message credentials"), "{error}");
+        let error = serve_request(server, &control(), expected, |_, _, _| {
+            panic!("unattributed callback")
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("per-message credentials"),
+            "{error}"
+        );
     }
 }
 
@@ -178,8 +261,16 @@ fn server_refuses_process_attribution_without_message_credentials() {
 fn client_refuses_process_handle_before_delegation() {
     let (host, client) = UnixStream::pair().unwrap();
     let handle = std::fs::File::open("/dev/null").unwrap();
-    let error = BrokerClient::new(client).request_with_process(&[], Duration::from_secs(1), Some(handle.as_fd())).err().unwrap();
-    assert!(error.to_string().contains("process handle delegation is unavailable"), "{error}");
+    let error = BrokerClient::new(client)
+        .request_with_process(&[], Duration::from_secs(1), Some(handle.as_fd()))
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("process handle delegation is unavailable"),
+        "{error}"
+    );
     // The client dropped the only sender. A queued marker would return an endpoint.
     assert!(receive_control_endpoint(&host).is_err());
 }
