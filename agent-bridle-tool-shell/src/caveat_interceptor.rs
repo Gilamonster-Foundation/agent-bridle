@@ -665,6 +665,9 @@ mod tests {
         );
         std::fs::remove_file(real.join("clang")).unwrap();
         assert_eq!(launcher_image(&alias, &real, is_stub, yes), None);
+        // A directory named like the tool is not a tool: the stub is kept.
+        std::fs::create_dir_all(real.join("clang")).unwrap();
+        assert_eq!(launcher_image(&alias, &real, is_stub, yes), None);
         // A path with no file name has no same-named tool.
         assert_eq!(launcher_image(Path::new("/"), &real, |_| true, yes), None);
         let _ = std::fs::remove_dir_all(&root);
