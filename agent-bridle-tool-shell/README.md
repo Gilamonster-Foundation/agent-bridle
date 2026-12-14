@@ -18,11 +18,15 @@ explicitly delegated Unix socket and exchange up to 512 KiB of request bytes
 for a reply linked to its request's canonical MerkleNode CID. One 30-second
 deadline bounds the public call, including socket delegation and receipt.
 
-The server transport is staged for command broker integration. On Linux it
-checks the helper's kernel PID, UID and GID on every request fragment and optional
-pidfd marker before invoking a callback. On macOS it refuses process-attributed
-callbacks because the socket peer lookup cannot identify each fragment's writer.
-Shell dispatch does not yet start a broker. The host owns callback policy.
+On Linux, `BrushShellTool::with_command_broker` starts a broker after the
+worker authenticates. Its declared read-only resources enter worker admission.
+It receives the invocation's effective context and can prepare a native command
+and delegate a scoped helper socket. The final Brush filter checks the prepared
+launch. The transport checks the writer's kernel PID, UID and GID on each
+request fragment and optional pidfd marker. The invocation owns the broker
+through worker reaping and joins its services before releasing resources.
+The host supplies callback policy. macOS lacks per-fragment writer attribution,
+so Brush refuses brokered invocations there, as on other unsupported targets.
 
 The `brush` feature consumes the `brush-ocap-*` prereleases based on the
 upstream static-filter API. Its final command policy checks the transformed
