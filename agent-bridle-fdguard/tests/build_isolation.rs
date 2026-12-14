@@ -44,6 +44,7 @@ const HOST: &str = "BRIDLE_BUILD_ISOLATION_HOST";
 /// that holds a lock on `LOCK`).
 const THEN: &str = "BRIDLE_BUILD_ISOLATION_THEN";
 const LOCK: &str = "BRIDLE_BUILD_ISOLATION_LOCK";
+const PROBE_STDERR_TO_STDOUT: &str = "BRIDLE_BUILD_ISOLATION_PROBE_STDERR_TO_STDOUT";
 const LANDLOCK: &str = "BRIDLE_REQUIRE_LANDLOCK";
 const USERNS: &str = "BRIDLE_REQUIRE_USERNS";
 /// The rights the private /tmp and /dev/shm are granted.
@@ -66,6 +67,15 @@ const SCRATCH: u64 = (ll::LANDLOCK_ACCESS_FS_READ_FILE
 #[test]
 #[ignore = "child-process entrypoint run by the legs below"]
 fn child() {
+    if std::env::var_os(PROBE_STDERR_TO_STDOUT).is_some() {
+        // Exec has succeeded. Send the probe's diagnostics, including those
+        // from exit handlers, to captured stdout so only startup uses the pipe.
+        // SAFETY: dup2 copies the probe's live stdout onto its own stderr.
+        assert_eq!(
+            unsafe { libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) },
+            libc::STDERR_FILENO
+        );
+    }
     let (Ok(port), Some(alias), Ok(host)) = (
         std::env::var(PORT),
         std::env::var_os(ALIAS),
@@ -898,7 +908,7 @@ fn private_exec_under_pressure(mode: &str) {
         return;
     };
     let (stderr, rescue) = pressure::delegated_stderr(mode);
-    command.stderr(stderr);
+    command.env(PROBE_STDERR_TO_STDOUT, "1").stderr(stderr);
     let Some(mut child) = spawn_private(&mut command, &fallback) else {
         return;
     };
