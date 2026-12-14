@@ -212,7 +212,7 @@ fn probe_child(targets: &[RawFd], owned: Option<RawFd>, guarded: bool) -> ProbeR
     .env(PROBE_ENV, list)
     .env_remove(PROBE_WRITE_ENV)
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     if let Some(fd) = owned {
         cmd.env(PROBE_WRITE_ENV, fd.to_string());
     }
@@ -220,10 +220,12 @@ fn probe_child(targets: &[RawFd], owned: Option<RawFd>, guarded: bool) -> ProbeR
         agent_bridle_fdguard::deny_inherited_fds(&mut cmd);
     }
     let out = cmd.output().expect("spawn the probe child");
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("PROBE_DONE"),
-        "the probe child did not run to completion — a vacuous result, not a pass:\n{text}"
+        out.status.success() && text.contains("PROBE_DONE"),
+        "expected a successful probe and PROBE_DONE ({}).\nstdout:\n{text}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
 
     let mut report = ProbeReport::new();
