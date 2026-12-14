@@ -44,6 +44,22 @@ let child = cmd.spawn()?;
   the descriptor universe cannot be proven sweepable — the pre-exec hook returns
   an error, so `spawn` fails and the child never runs.
 
+## Linux private build startup
+
+The relay uses raw `clone3` to create namespace init and the payload with a
+pidfd for each. Init and the relay both retain the harness image and never
+exec. They use libc calls such as `waitpid` alongside raw syscalls. Each
+disables dumpability and core dumps, installs the fallback network and
+filesystem fences, and clears the effective, permitted and inheritable
+capability sets. The capability bounding set is retained. Init zero-fills
+its inherited argument bytes. Their original length can remain visible in
+`/proc/1/cmdline`.
+
+The relay completes its descriptor sweep before sending the startup report
+and releasing the payload. A relay setup or report failure closes the gate.
+The payload then returns a spawn error through its copy of the exec-status
+channel. The relay collects the payload before it waits for namespace init.
+
 ## Delegated control sockets
 
 On Linux and macOS, `duplicate_control_socket(raw_fd)` duplicates an explicitly

@@ -181,7 +181,7 @@ impl SameObjectBind {
 
 /// Install the prepared filesystem fence after new user, network and mount
 /// namespaces, with private tmpfs/devpts grants bound after mounting, in a
-/// private PID namespace with its own read-only `/proc`. Setup errors
+/// private PID namespace with its own read-only `/proc`. Namespace setup errors
 /// return RETRY_DENY_ALL before exec; the caller sets the returned flag and
 /// spawns a fresh child under the `fallback` fences. Fence installation
 /// errors refuse exec entirely. Host terminals and non-AF_UNIX sockets on stdio
@@ -192,8 +192,11 @@ impl SameObjectBind {
 ///
 /// In private mode the spawned process is a relay: it stays in the caller's
 /// PID namespace under both `fallback` fences, never execs, and exits as the
-/// payload (PID 2, the process that execs the program) did. Before the spawn
-/// returns, the relay sends one record on the returned receiver, which carries
+/// payload (PID 2, the process that execs the program) did. After hardening
+/// and closing its ambient descriptors, the relay sends one record, then lets
+/// the payload proceed toward exec. If setup or reporting fails at this point,
+/// the gated payload returns `ECANCELED` through the spawn error channel.
+/// The startup record on the returned receiver carries
 /// the relay's kernel credentials: [`STARTUP_REPORT_TAG`], init's and the
 /// payload's pids as native-endian `u32`s, and a pidfd for each. The receiver
 /// is `None` when the fallback is chosen here, before fork.
@@ -276,7 +279,7 @@ pub fn confine<'a>(
                 }
                 banner
             });
-    // SAFETY: the hook uses only raw syscalls, stack storage and preallocated
+    // SAFETY: the hook uses fork-safe operations, stack storage and preallocated
     // rules/maps. Owned rule fds outlive the hook and remain CLOEXEC. No locks,
     // allocation, environment mutation or Rust stdio occur after fork.
     unsafe {
@@ -314,8 +317,8 @@ pub fn confine<'a>(
             }
             let private_mode = !child_fallback.load(Ordering::Relaxed);
             let ruleset = fences.private.filesystem.as_raw_fd();
-            if private_mode
-                && namespace(&uid_map, &gid_map)
+            if private_mode {
+                namespace(&uid_map, &gid_map)
                     .and_then(|()| private_filesystems(ruleset, scratch_access, &empty_dirs))
                     .and_then(|()| {
                         let files = identity
@@ -324,20 +327,13 @@ pub fn confine<'a>(
                         private_identity(ruleset, scratch_access, files)
                     })
                     .and_then(|()| fences.private_binds.iter().try_for_each(bind_same_object))
-                    .and_then(|()| {
-                        // `Ok` only in the payload. An error before the payload
-                        // exists leaves no namespace; a payload error ends it.
-                        let missing = || io::Error::from_raw_os_error(libc::EINVAL);
-                        let sender = sender.as_ref().ok_or_else(missing)?;
-                        let argv = argv.as_ref().ok_or_else(missing)?;
-                        pid_namespace::private_pids(&fences.fallback, sender.as_raw_fd(), argv)?;
-                        pid_namespace::private_proc(ruleset, scratch_access)
-                    })
-                    .is_err()
-            {
-                // A partial user namespace cannot be undone. Exit before exec;
-                // the parent retries with a fresh child under deny-all.
-                return Err(io::Error::from_raw_os_error(RETRY_DENY_ALL));
+                    .map_err(|_| io::Error::from_raw_os_error(RETRY_DENY_ALL))?;
+                let missing = || io::Error::from_raw_os_error(RETRY_DENY_ALL);
+                let sender = sender.as_ref().ok_or_else(missing)?;
+                let argv = argv.as_ref().ok_or_else(missing)?;
+                pid_namespace::private_pids(&fences.fallback, sender.as_raw_fd(), argv)?;
+                pid_namespace::private_proc(ruleset, scratch_access)
+                    .map_err(|_| io::Error::from_raw_os_error(RETRY_DENY_ALL))?;
             }
             let fences = if private_mode {
                 &fences.private

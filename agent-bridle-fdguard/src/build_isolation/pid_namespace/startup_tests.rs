@@ -110,7 +110,8 @@ unsafe fn fixture_init(life: i32, ready: i32, journal: i32) {
             libc::_exit(2);
         }
         if close_all_except(&mut [life, ready]).is_err()
-            || libc::write(ready, b"R".as_ptr().cast(), 1) != 1 {
+            || libc::write(ready, b"R".as_ptr().cast(), 1) != 1
+        {
             libc::_exit(3);
         }
         libc::close(ready);
