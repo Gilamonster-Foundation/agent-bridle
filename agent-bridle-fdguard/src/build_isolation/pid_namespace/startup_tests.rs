@@ -73,10 +73,13 @@ fn stopped_payload_dispatches_sigkill_to_its_handle() {
         Ok(())
     };
     let stopped = (libc::SIGSTOP << 8) | 0x7f;
-    assert_eq!(dispatch_status(stopped, 23, kill), None);
+    assert_eq!(dispatch_status(stopped, 23, kill).unwrap(), None);
     assert_eq!(*sent.borrow(), [(23, libc::SIGKILL)]);
     sent.borrow_mut().clear();
-    assert_eq!(dispatch_status(7 << 8, 23, kill), Some(Mirror::Exit(7)));
+    assert_eq!(
+        dispatch_status(7 << 8, 23, kill).unwrap(),
+        Some(Mirror::Exit(7))
+    );
     assert!(sent.borrow().is_empty());
 
     // Exercise the production wait loop with distinct pid and handle values.
@@ -293,13 +296,18 @@ fn fixture() {
                 term_mask(libc::SIG_BLOCK)?;
             }
             let killed = std::cell::Cell::new(false);
+            let payload_handle = std::cell::Cell::new(-1);
+            let init_handle = std::cell::Cell::new(-1);
+            let init_killed = std::cell::Cell::new(false);
             spawn_members(
                 sender.raw(),
                 |life, ready| fixture_init(life, ready, writer.as_raw_fd()),
                 |keep| {
+                    init_handle.set(keep[1]);
+                    payload_handle.set(keep[2]);
                     if pressure {
                         // Run the production hardening path with a non-ruleset fd.
-                        return setup_relay(keep, || harden(&invalid_fences));
+                        return setup_relay(keep, &invalid_fences);
                     }
                     if matches!(mode, "stopped" | "lost") {
                         let (sig, flags) = if mode == "stopped" {
@@ -333,11 +341,19 @@ fn fixture() {
                     Ok(())
                 },
                 |fd, sig| {
-                    killed.set(true);
+                    if sig == libc::SIGKILL && fd == payload_handle.get() {
+                        killed.set(true);
+                    }
+                    if sig == libc::SIGKILL && fd == init_handle.get() {
+                        init_killed.set(true);
+                    }
                     signal_pidfd(fd, sig)
                 },
                 |pid, fd, teardown| {
-                    if mode == "stopped" && !killed.get() {
+                    if fd == init_handle.get() && !init_killed.get() {
+                        record_pid(writer.as_raw_fd(), -2);
+                    }
+                    if mode == "stopped" && fd == payload_handle.get() && !killed.get() {
                         // Rescue this fixture at the first wait on the old implementation.
                         record_pid(writer.as_raw_fd(), -1);
                         signal_pidfd(fd, libc::SIGKILL).unwrap();

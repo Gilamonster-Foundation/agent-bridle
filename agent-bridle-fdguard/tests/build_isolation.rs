@@ -718,6 +718,7 @@ fn private_mode_runs_the_child_in_its_own_pid_namespace_and_proc() {
     };
     let report = report.unwrap().released(&mut child).unwrap();
     let run = finish(child).unwrap();
+    assert!(run.stderr.starts_with(PRIVATE), "{}", run.stderr);
     let (eperm, eacces) = (libc::EPERM.to_string(), libc::EACCES.to_string());
     let flags = libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC;
     check(

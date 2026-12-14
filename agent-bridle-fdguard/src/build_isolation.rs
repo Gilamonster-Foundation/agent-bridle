@@ -194,9 +194,11 @@ impl SameObjectBind {
 /// PID namespace under both `fallback` fences, never execs, and exits as the
 /// payload (PID 2, the process that execs the program) did. After hardening
 /// and closing its ambient descriptors, the relay sends one record, then lets
-/// the payload proceed toward exec. If setup or reporting fails at this point,
-/// the gated payload returns `ECANCELED` through the spawn error channel.
-/// The startup record on the returned receiver carries
+/// the payload proceed toward exec. The caller must consume the returned
+/// [`StartupReport`] with the spawned relay before accepting the pidfds.
+/// The relay confirms release on an independent socket. On startup failure
+/// it kills and collects the payload, collects init, and reports the refusal.
+/// The startup record on the confirmed receiver carries
 /// the relay's kernel credentials: [`STARTUP_REPORT_TAG`], init's and the
 /// payload's pids as native-endian `u32`s, and a pidfd for each. The receiver
 /// is `None` when the fallback is chosen here, before fork.
@@ -209,8 +211,8 @@ impl SameObjectBind {
 ///   a variable set later is not judged;
 /// - `private.filesystem` serves one command only: each private child adds its
 ///   private mounts' rules to it, so a reused ruleset carries them along;
-/// - the receiver stays open until the spawn returns: a relay that cannot send
-///   its record stops the build.
+/// - keep the receiver open through release confirmation. A private launch
+///   requires a waitable SIGCHLD disposition from preparation through spawn.
 ///
 /// The fallback choice is a heuristic over the working directory, the roots and
 /// the directory variables [`is_path_env`] names. A /tmp input named anywhere

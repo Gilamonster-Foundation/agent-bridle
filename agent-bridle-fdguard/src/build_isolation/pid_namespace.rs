@@ -175,23 +175,19 @@ pub(super) fn private_pids(
         spawn_members(
             report,
             |lifeline, ready| init_main(lifeline, ready, fallback, argv),
-            |keep| setup_relay(keep, || harden(fallback)),
+            |keep| setup_relay(keep, fallback),
             signal_pidfd,
             |pid, fd, teardown| wait_member(pid, fd, teardown),
         )
     }
 }
 
-unsafe fn setup_relay(
-    keep: &mut [i32],
-    hardening: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    if let Err(error) = hardening() {
-        let message = b"Build supervisor could not be confined; build stopped.\n";
-        unsafe { libc::write(2, message.as_ptr().cast(), message.len()) };
-        return Err(error);
+unsafe fn setup_relay(keep: &mut [i32], fallback: &Fences) -> io::Result<()> {
+    // SAFETY: only the relay hardens and sweeps its own descriptor table.
+    unsafe {
+        harden(fallback)?;
+        close_all_except(keep)
     }
-    unsafe { close_all_except(keep) }
 }
 
 /// Start and supervise the two children. Only init runs `run_init`; only
@@ -200,7 +196,7 @@ unsafe fn spawn_members(
     report: RelayChannels<i32>,
     run_init: impl FnOnce(i32, i32),
     setup_relay: impl FnOnce(&mut [i32]) -> io::Result<()>,
-    _signal: impl FnMut(i32, i32) -> io::Result<()>,
+    signal: impl Fn(i32, i32) -> io::Result<()>,
     mut wait: impl FnMut(i32, i32, &mut dyn FnMut()) -> Mirror,
 ) -> io::Result<()> {
     // SAFETY: called in the single-threaded pre-exec child.
@@ -225,7 +221,13 @@ unsafe fn spawn_members(
         .map_err(retry)?;
         let mut lifeline = [0; 2];
         let mut ready = [0; 2];
-        check(libc::pipe2(lifeline.as_mut_ptr(), libc::O_CLOEXEC)).map_err(retry)?;
+        check(libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            lifeline.as_mut_ptr(),
+        ))
+        .map_err(retry)?;
         check(libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC)).map_err(retry)?;
         let mut initfd = -1;
         let init = fork_raw(&mut initfd).map_err(retry)?;
@@ -237,7 +239,7 @@ unsafe fn spawn_members(
         libc::close(lifeline[0]);
         libc::close(ready[1]);
         // One byte: init is hardened and waiting. EOF: init died in setup.
-        let started = read_byte(ready[0]) == Some(b'R');
+        let started = matches!(read_byte(ready[0]), Ok(Some(b'R')));
         libc::close(ready[0]);
         let mut payloadfd = -1;
         let payload = if started {
@@ -251,9 +253,10 @@ unsafe fn spawn_members(
                 libc::close(initfd);
                 libc::close(lifeline[1]);
                 libc::close(gate[1]);
-                // This copy of std's exec-status channel survives even a
-                // partial relay descriptor sweep. EOF refuses exec.
-                let permitted = read_byte(gate[0]) == Some(b'G');
+                // The byte authorizes release. EOF follows its receipt. On a
+                // failed receipt the relay kills this child before closing.
+                let permitted = matches!(read_byte(gate[0]), Ok(Some(b'G')))
+                    && matches!(read_byte(gate[0]), Ok(None));
                 libc::close(gate[0]);
                 if !permitted {
                     return Err(io::Error::from_raw_os_error(libc::ECANCELED));
@@ -271,23 +274,50 @@ unsafe fn spawn_members(
                     lifeline[1],
                     report.status,
                 ])
-                .and_then(|()| send_startup(report.handles, [init, payload], [initfd, payloadfd]))
-                .and_then(|()| permit_payload(gate[1]));
-                report.close();
-                // On failure EOF asks the still-gated payload to return a
-                // pre-exec error. Keep init alive until that child is reaped:
-                // namespace destruction itself can wait on the payload zombie.
-                libc::close(gate[1]);
-                let outcome = wait(payload, payloadfd, &mut || {});
-                libc::close(payloadfd);
-                stop_init(init, initfd, lifeline[1], wait);
+                .map_err(|_| startup::SETUP_FAILED)
+                .and_then(|()| {
+                    send_startup(report.handles, [init, payload], [initfd, payloadfd])
+                        .and_then(|()| send_byte(gate[1], b'G'))
+                        .and_then(|()| send_byte(report.status, startup::RELEASED))
+                        .map_err(|_| startup::CANCELED)
+                });
+                libc::close(report.handles);
+                let mut life = Some(lifeline[1]);
+                let mut teardown = || {
+                    if let Some(fd) = life.take() {
+                        end_namespace(initfd, fd, &signal);
+                    }
+                };
                 if startup.is_err() {
+                    // Keep the gate open until the payload is dead. Its
+                    // cooperation and std's private exec-status fd are optional.
+                    if signal(payloadfd, libc::SIGKILL)
+                        .as_ref()
+                        .is_err_and(hard_signal_error)
+                    {
+                        teardown();
+                    }
+                } else {
+                    libc::close(gate[1]);
+                    libc::close(report.status);
+                }
+                let outcome = wait(payload, payloadfd, &mut teardown);
+                libc::close(payloadfd);
+                teardown();
+                wait(init, initfd, &mut || {});
+                libc::close(initfd);
+                if let Err(reason) = startup {
+                    libc::close(gate[1]);
+                    let _ = send_byte(report.status, reason);
+                    libc::close(report.status);
                     libc::_exit(1);
                 }
                 finish(outcome);
             }
             Err(error) => {
-                stop_init(init, initfd, lifeline[1], wait);
+                end_namespace(initfd, lifeline[1], signal);
+                wait(init, initfd, &mut || {});
+                libc::close(initfd);
                 return Err(retry(error));
             }
         }
@@ -303,22 +333,35 @@ fn retry(_: io::Error) -> io::Error {
     io::Error::from_raw_os_error(super::RETRY_DENY_ALL)
 }
 
-unsafe fn read_byte(fd: i32) -> Option<u8> {
+unsafe fn read_byte(fd: i32) -> io::Result<Option<u8>> {
     let mut byte = 0u8;
     loop {
         // SAFETY: valid storage for the one byte read.
-        let count = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
-        if count >= 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return (count == 1).then_some(byte);
+        match unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) } {
+            1 => return Ok(Some(byte)),
+            0 => return Ok(None),
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
         }
     }
 }
 
-unsafe fn permit_payload(fd: i32) -> io::Result<()> {
+unsafe fn send_byte(fd: i32, byte: u8) -> io::Result<()> {
     loop {
         // SAFETY: one byte on the relay's private socket. A dead payload
         // must leave the relay able to reap both children even with SIGPIPE default.
-        let sent = unsafe { libc::send(fd, b"G".as_ptr().cast(), 1, libc::MSG_NOSIGNAL) };
+        let sent = unsafe {
+            libc::send(
+                fd,
+                (&byte as *const u8).cast(),
+                1,
+                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            )
+        };
         if sent == 1 {
             return Ok(());
         }
@@ -421,17 +464,21 @@ unsafe fn init_main(lifeline: i32, ready: i32, fallback: &Fences, argv: &Range<u
     }
 }
 
+fn hard_signal_error(error: &io::Error) -> bool {
+    error.raw_os_error() != Some(libc::ESRCH)
+}
+
 fn dispatch_status(
     status: i32,
-    payloadfd: i32,
+    pidfd: i32,
     kill: impl FnOnce(i32, i32) -> io::Result<()>,
-) -> Option<Mirror> {
+) -> io::Result<Option<Mirror>> {
     match mirror(status) {
         Mirror::KillTraced => {
-            let _ = kill(payloadfd, libc::SIGKILL);
-            None
+            kill(pidfd, libc::SIGKILL)?;
+            Ok(None)
         }
-        outcome => Some(outcome),
+        outcome => Ok(Some(outcome)),
     }
 }
 
@@ -453,15 +500,15 @@ fn wait_member_with(
     pidfd: i32,
     mut status: impl FnMut(i32) -> io::Result<i32>,
     mut signal: impl FnMut(i32, i32) -> io::Result<()>,
-    _teardown: impl FnMut(),
+    mut teardown: impl FnMut(),
 ) -> Mirror {
     loop {
         match status(pid) {
-            Ok(status) => {
-                if let Some(outcome) = dispatch_status(status, pidfd, &mut signal) {
-                    return outcome;
-                }
-            }
+            Ok(status) => match dispatch_status(status, pidfd, &mut signal) {
+                Ok(Some(outcome)) => return outcome,
+                Err(error) if hard_signal_error(&error) => teardown(),
+                _ => (),
+            },
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Mirror::Exit(1),
         }
@@ -482,19 +529,19 @@ unsafe fn wait_member(pid: i32, pidfd: i32, teardown: &mut dyn FnMut()) -> Mirro
     )
 }
 
-unsafe fn stop_init(
-    init: libc::pid_t,
+/// Initiate namespace destruction without waiting for init. Even a filter
+/// that denies pidfd signaling cannot keep the lifeline writer open.
+unsafe fn end_namespace(
     initfd: i32,
     lifeline: i32,
-    wait: impl FnOnce(i32, i32, &mut dyn FnMut()) -> Mirror,
+    signal: impl FnOnce(i32, i32) -> io::Result<()>,
 ) {
-    // SAFETY: the relay owns both descriptors and is init's reaper.
-    unsafe {
-        let _ = signal_pidfd(initfd, libc::SIGKILL);
-        libc::close(lifeline);
-        wait(init, initfd, &mut || {});
-        libc::close(initfd);
-    }
+    let _ = signal(initfd, libc::SIGKILL);
+    // A stopped clone might still have its inherited writer. Shutdown
+    // signals EOF to init even while another process holds that alias.
+    unsafe { libc::shutdown(lifeline, libc::SHUT_WR) };
+    // SAFETY: this is the relay's last copy of the lifeline writer.
+    unsafe { libc::close(lifeline) };
 }
 
 unsafe fn finish(outcome: Mirror) -> ! {
