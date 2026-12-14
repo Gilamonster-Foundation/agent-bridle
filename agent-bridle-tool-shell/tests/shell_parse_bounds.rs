@@ -245,7 +245,7 @@ fn the_bounds_are_pinned() {
 }
 
 /// Each `(` token still open at a `;` or the end doubled brush-parser's
-/// parse: `( ` ×24 took 7.6 s.
+/// parse: `( ` ×24 took 4.9 s in a debug build and 0.40 s in a release build.
 #[test]
 fn open_groups_are_refused_before_parsing() {
     let open = |count: usize| format!("{}x", "( ".repeat(count));
@@ -259,7 +259,7 @@ fn open_groups_are_refused_before_parsing() {
 
 /// brush-parser parses a `case` item's body twice when the item ends in
 /// nothing (no `;;`, legal sh) or anything inside it fails, so each nesting
-/// level doubles the work: the shape below at depth 24 took 42.7 s in a
+/// level doubles the work: the shape below at depth 24 took about 53 s in a
 /// release build, inside every bound.
 #[test]
 fn nested_cases_are_refused_before_parsing() {
@@ -315,7 +315,7 @@ fn nested_cases_are_refused_before_parsing() {
 /// pattern's `)` closes only the pattern's own leading `(`. So no `in` and no
 /// pattern can hide an open group from the `(` bound: when an argument `in`
 /// stopped `(` being counted, `case x in x) echo in; ` and `( ` ×24 took
-/// 1.6 s to parse in a release build, doubling with each `(`.
+/// about 0.96 s to parse in a release build, doubling with each `(`.
 #[test]
 fn case_patterns_hide_no_open_group() {
     let refused = |source: &str, needle: &str| {
@@ -413,7 +413,8 @@ fn esac_read_as_a_word_closes_no_case() {
 
 /// Inside `$(`, a comment or a here-document hides a `)` from brush-parser,
 /// which then tries each `$(` to the end: 1,024 commented `$(` lines in a
-/// here-document took 3.5 s to parse. The scan now leaves each one open.
+/// here-document took 3.2 s to parse in a debug build (0.54 s in a release
+/// build). The scan now leaves each one open.
 #[test]
 fn hidden_closers_stay_open_in_the_scan() {
     for line in ["$(echo # )\n", "$(cat <<X\n)\nX\n"] {
