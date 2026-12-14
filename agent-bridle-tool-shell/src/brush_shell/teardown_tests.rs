@@ -216,3 +216,47 @@ fn collector_retries_confirmation_after_reader_eof() {
     drop(worker);
     assert!(held.upgrade().is_none());
 }
+
+/// Merging #581: once the worker is reaped, its broker stops and joins its
+/// service threads before the outcome is reported. A worker still running
+/// keeps its broker until Drop has reaped it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn broker_stops_before_the_reply_only_for_a_reaped_worker() {
+    struct Unused;
+    impl crate::CommandBroker for Unused {
+        fn prepare(
+            &self,
+            _: &crate::BrokerCommand,
+            _: &ToolContext,
+            _: &crate::BrokerControl,
+        ) -> ToolResult<Option<crate::PreparedBrokerCommand>> {
+            unreachable!("no request reaches this broker")
+        }
+    }
+    for reap in [true, false] {
+        // The runtime's Drop sets the cancellation flag it was started with.
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (runtime, _endpoint) = crate::broker_runtime::BrokerRuntime::start(
+            Arc::new(Unused),
+            ctx(Caveats::top()),
+            std::process::id(),
+            stopped.clone(),
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+        let mut worker = teardown_worker(None);
+        worker.broker_runtime = Some(runtime);
+        let mut at_reply = None;
+        report_supervision(
+            worker,
+            |worker| if reap { worker.terminate(None) } else { Ok(()) },
+            |outcome| {
+                outcome.unwrap();
+                at_reply = Some(stopped.load(Ordering::Acquire));
+            },
+        );
+        assert_eq!(at_reply, Some(reap), "reaped: {reap}");
+        assert!(stopped.load(Ordering::Acquire), "reaped: {reap}");
+    }
+}
