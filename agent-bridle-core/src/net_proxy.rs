@@ -656,19 +656,15 @@ impl ConnCloser {
         }
     }
 
-    /// Commit natural completion before a final client shutdown can expose EOF.
     fn finish(&self) -> ConnOutcome {
         *lock(&self.outcome).get_or_insert(ConnOutcome::Completed)
     }
 
-    fn finish_client(&self, client: &dyn Conn) {
-        self.finish();
-        let _ = client.shutdown(Shutdown::Both);
-    }
-
     fn respond(&self, client: &dyn Conn, code: u16, reason: &str) -> io::Result<()> {
         write_response(client, code, reason)?;
-        self.finish_client(client);
+        // A status reply counts as completed once its worker begins its own final shutdown.
+        self.finish();
+        let _ = client.shutdown(Shutdown::Both);
         Ok(())
     }
 
@@ -679,8 +675,7 @@ impl ConnCloser {
     /// Force-close every proxy-owned socket end for this connection. Idempotent
     /// and safe to call from a thread other than the one running `handle_conn`.
     fn close_all(&self) {
-        let mut outcome = lock(&self.outcome);
-        outcome.get_or_insert(ConnOutcome::Aborted);
+        lock(&self.outcome).get_or_insert(ConnOutcome::Aborted);
         let _ = lock(&self.client).shutdown(Shutdown::Both);
         if let Some(o) = lock(&self.origin).as_deref() {
             let _ = o.shutdown(Shutdown::Both);
@@ -1308,7 +1303,7 @@ fn handle_conn(
             // client already pipelined past the CONNECT header block — buffered in
             // `reader` — reach the origin (a TLS ClientHello sent with the CONNECT;
             // #138). The up-copy reads the BufReader, which drains its buffer first.
-            let (up, down) = splice_buffered(reader, client, origin, closer)?;
+            let (up, down) = splice_buffered(reader, client, origin)?;
             audit(NetDecision::Allowed, up, down);
             Ok(())
         }
@@ -1353,7 +1348,7 @@ fn handle_conn(
                 }
             }
             origin.write_all(b"\r\n")?; // end of the (rewritten) header block
-            let (up, down) = splice_buffered(reader, client, origin, closer)?; // forward the body
+            let (up, down) = splice_buffered(reader, client, origin)?; // forward the body
             audit(NetDecision::Allowed, up, down);
             Ok(())
         }
@@ -1514,7 +1509,6 @@ fn splice_buffered(
     mut client_reader: BufReader<Box<dyn Conn>>,
     client: Box<dyn Conn>,
     origin: Box<dyn Conn>,
-    closer: &ConnCloser,
 ) -> io::Result<(u64, u64)> {
     let mut o_write = origin.dup()?;
     let up = thread::spawn(move || {
@@ -1533,7 +1527,7 @@ fn splice_buffered(
     // ~30s deadlock on every forward/tunnel (surfaced by the flaky `audit_records_*`
     // test, since the audit fires only once `up` joins). `Both` gives `up`'s read
     // on the shared socket an immediate EOF.
-    closer.finish_client(c_write.as_ref());
+    let _ = c_write.shutdown(Shutdown::Both);
     // #372 §7: a panic on the `up` copy thread must not be silently folded into
     // "0 bytes forwarded" — that would let a splice-worker panic produce
     // apparently-complete evidence. Resume it on THIS thread (the owning
@@ -2699,6 +2693,123 @@ mod tests {
         assert_eq!(evidence.shutdown_aborts, 0);
     }
 
+    #[derive(Clone, Default)]
+    struct BlockedUploadOrigin {
+        blocked_write: Gate,
+        interrupted_writes: Arc<AtomicUsize>,
+    }
+
+    impl Read for BlockedUploadOrigin {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.blocked_write.wait_arrived(1);
+            Ok(0) // Origin half-closed its response while upload is outstanding.
+        }
+    }
+    impl Write for BlockedUploadOrigin {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes == b"body" {
+                self.blocked_write.wait();
+                self.interrupted_writes.fetch_add(1, Ordering::SeqCst);
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(bytes.len()) // HTTP request headers.
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Conn for BlockedUploadOrigin {
+        fn dup(&self) -> io::Result<Box<dyn Conn>> {
+            Ok(Box::new(self.clone()))
+        }
+        fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            if how == Shutdown::Both {
+                self.blocked_write.release();
+            }
+            Ok(())
+        }
+        fn set_timeouts(&self, _: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Connector for BlockedUploadOrigin {
+        fn connect(&self, _: SocketAddr) -> io::Result<Box<dyn Conn>> {
+            self.dup()
+        }
+    }
+
+    fn assert_interrupted_upload_counts(request: &[u8]) {
+        let eof = Gate::default();
+        let origin = BlockedUploadOrigin::default();
+        let client = ScriptedConn::with_script(request);
+        let closer = ConnCloser::new(Box::new(client.clone()));
+        let worker_client = ScriptedConn {
+            on_eof: Some(eof.as_hook()),
+            ..client
+        };
+        let shared = Shared::new(1);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let env = ConnEnv {
+                    policy: &HostPolicy::new(["ok.test".to_string()]),
+                    resolver: &FixedResolver("127.0.0.1:9".parse().unwrap()),
+                    connector: &origin,
+                    sink: &NullSink,
+                };
+                run_worker(
+                    Box::new(worker_client),
+                    &env,
+                    &shared.evidence,
+                    &closer,
+                    &ConnHooks::default(),
+                )
+            });
+            eof.wait_arrived(1); // Down-copy ended only after the upload entered origin.write.
+            eof.release();
+            assert_eq!(origin.interrupted_writes.load(Ordering::SeqCst), 0);
+            assert!(!worker.is_finished());
+            closer.close_all(); // Only shutdown(Both) on the origin can release the writer.
+            tally_join(&shared, worker.join());
+        });
+        assert_eq!(origin.interrupted_writes.load(Ordering::SeqCst), 1);
+        let ev = lock(&shared.evidence);
+        assert_eq!(ev.completed, 1);
+        assert_eq!(
+            ev.shutdown_aborts, 1,
+            "the sweep interrupted the pending origin write"
+        );
+    }
+
+    /// A CONNECT upload blocked in an origin write still needs the sweep after client EOF.
+    #[test]
+    fn interrupted_connect_upload_counts_as_an_abort() {
+        assert_interrupted_upload_counts(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\nbody");
+    }
+
+    /// A forwarded POST body can also outlive the origin response and need a forced close.
+    #[test]
+    fn interrupted_http_upload_counts_as_an_abort() {
+        assert_interrupted_upload_counts(
+            b"POST http://ok.test/ HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody",
+        );
+    }
+
+    /// A sweep and the worker can race. Once finish returns an outcome,
+    /// a competing claim must never change what the join will report.
+    #[test]
+    fn first_connection_outcome_wins() {
+        let closer = ConnCloser::new(Box::new(ScriptedConn::default()));
+        let first = thread::scope(|s| {
+            s.spawn(|| closer.close_all());
+            closer.finish()
+        });
+        assert_eq!(
+            closer.finish(),
+            first,
+            "the first outcome must survive the sweep"
+        );
+    }
+
     /// #372 §2 acceptance ("occupied/idle tunnel shutdown"): finalizing while an
     /// allow-listed CONNECT tunnel sits idle (no data flowing either way) must
     /// not hang. Shutdown force-closes the proxy-owned socket ends, the splice
@@ -2907,8 +3018,7 @@ mod tests {
         let client_reader = BufReader::new(Box::new(PanicOnRead) as Box<dyn Conn>);
         let client: Box<dyn Conn> = Box::new(PanicOnRead);
         let origin: Box<dyn Conn> = Box::new(ScriptedConn::default());
-        let closer = ConnCloser::new(client.dup().unwrap());
-        let _ = splice_buffered(client_reader, client, origin, &closer);
+        let _ = splice_buffered(client_reader, client, origin);
     }
 
     /// #372 §3/acceptance ("hostile oversized evidence deserialization"): too
