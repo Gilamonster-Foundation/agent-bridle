@@ -299,7 +299,7 @@ fn child_sees(fd: libc::c_int, guard: Guard) -> bool {
     text.contains(&format!("FDPROBE {fd} open"))
 }
 
-/// An inheritable duplicate of `file`, placed 32 above every descriptor open now so that the
+/// An inheritable duplicate of `file`, placed at least 32 above the sampled maximum so that the
 /// child's own start-up cannot take its number.
 fn place_ambient(file: &File) -> libc::c_int {
     let highest = std::fs::read_dir("/dev/fd")
@@ -314,46 +314,20 @@ fn place_ambient(file: &File) -> libc::c_int {
         })
         .max()
         .unwrap_or(2);
-    let target = highest + 32;
-    // The fixture needs headroom the product code does not. Under a lowered soft limit
-    // (`ulimit -n 32`) placing the descriptor fails, which would read as a guard defect.
-    if let Some(soft) = soft_fd_limit() {
-        assert!(
-            u64::try_from(target).is_ok_and(|t| t < soft),
-            "this fixture needs a free descriptor at {target}, but the soft \
-             RLIMIT_NOFILE is {soft}; raise it (ulimit -n) to run this suite"
-        );
-    }
-    // SAFETY: `fcntl` and `dup2` on descriptor numbers; the target is checked free first, and
-    // `dup2` leaves the new descriptor inheritable.
-    unsafe {
-        assert_eq!(
-            libc::fcntl(target, libc::F_GETFD),
-            -1,
-            "fd {target} must be free"
-        );
-        assert!(
-            libc::dup2(file.as_raw_fd(), target) >= 0,
-            "dup2 to {target}"
-        );
-        assert_eq!(libc::fcntl(target, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
-    }
-    target
-}
-
-/// The soft `RLIMIT_NOFILE` limit, or `None` if it is unlimited.
-fn soft_fd_limit() -> Option<u64> {
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `getrlimit` writes only into the stack struct above.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) },
-        0,
-        "getrlimit"
+    let minimum = highest + 32;
+    // SAFETY: F_DUPFD allocates a fresh inheritable duplicate of the open file.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, minimum) };
+    assert!(
+        fd >= 0,
+        "fixture needs a free fd at or above {minimum} (check ulimit -n): {}",
+        io::Error::last_os_error()
     );
-    (lim.rlim_cur != libc::RLIM_INFINITY).then_some(lim.rlim_cur)
+    // SAFETY: reading the flags of the duplicate this fixture owns.
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+        0
+    );
+    fd
 }
 
 /// Grounds the guard's refusal contract with a real child: an unguarded control inherits
