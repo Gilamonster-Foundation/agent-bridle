@@ -25,6 +25,7 @@ default:
 # `seatbelt_impl` module only compiles on macOS, so run `just check` on a Mac to
 # exercise it.
 check:
+    bash scripts/test-publish-check.sh
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo clippy --workspace --all-targets --no-default-features -- -D warnings
@@ -252,7 +253,7 @@ cov-ci:
 # update both.
 publish-check:
     #!/usr/bin/env bash
-    set -uo pipefail
+    set -euo pipefail
     err="$(mktemp)"
     trap 'rm -f "${err}"' EXIT
     if cargo publish --dry-run --allow-dirty -p agent-bridle-core 2>"${err}"; then
@@ -277,10 +278,19 @@ publish-check:
     # PIPELINE PARITY: `.github/workflows/release.yml` and the publishability gate
     # in `.github/workflows/ci.yml` recognize this exact error class and run the
     # same `cargo package`, so the local gate and the pipelines agree about what
-    # it means.
+    # it means. CI runners start clean. Only the local gate needs to discard
+    # source and build artifacts Cargo reuses for the same package version.
     if grep -qiE 'no matching package named|failed to select a version for the requirement' "${err}"; then
         echo "publish-check: an INTERNAL dependency is not on crates.io at the workspace version yet (a lockstep bump)." >&2
         echo "publish-check: packaging agent-bridle-fdguard and agent-bridle-core together instead." >&2
+        pkgid="$(cargo pkgid -p agent-bridle-core)"
+        version="${pkgid##*#}"
+        version="${version##*@}"
+        src="${CARGO_HOME:-$HOME/.cargo}/registry/src"
+        debug="${CARGO_TARGET_DIR:-target}/debug"
+        rm -rf -- "$src"/-*/agent-bridle-{fdguard,core}-"$version" \
+            "$debug"/.fingerprint/*agent*bridle*fdguard* \
+            "$debug"/deps/*agent*bridle*fdguard*
         # Not `exec`: the EXIT trap must still remove "${err}".
         cargo package --allow-dirty --locked -p agent-bridle-fdguard -p agent-bridle-core
         exit $?
