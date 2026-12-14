@@ -251,8 +251,13 @@ pub(crate) fn install_refusal(cmd: &mut Command, refusal: Refusal) {
 mod isolated;
 
 #[cfg(test)]
+#[path = "../tests/common/probe_report.rs"]
+mod probe_report;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use probe_report::parse_probe_report;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::process::Stdio;
@@ -342,6 +347,15 @@ mod tests {
     /// Spawn the probe child with `plan` installed; `true` if the child found
     /// `fd` still open (i.e. the descriptor was inherited).
     fn probe_child(fd: libc::c_int, plan: Result<libc::c_int, Refusal>) -> bool {
+        probe_child_open(fd, probe_child_reported(fd, plan))
+    }
+
+    /// The child's stdout, exit status, and stderr after its exit status and
+    /// completion marker passed.
+    fn probe_child_reported(
+        fd: libc::c_int,
+        plan: Result<libc::c_int, Refusal>,
+    ) -> (String, std::process::ExitStatus, String) {
         let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
         cmd.args([
             "--exact",
@@ -355,14 +369,37 @@ mod tests {
         .stderr(Stdio::piped());
         install(&mut cmd, plan);
         let out = cmd.output().expect("spawn the probe child");
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
             out.status.success() && text.contains("PROBE_DONE"),
             "expected a successful probe and PROBE_DONE ({}).\nstdout:\n{text}\nstderr:\n{}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
-        text.contains(&format!("FDPROBE {fd} open"))
+        (
+            text,
+            out.status,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// Parse the child's report for the requested `fd`; `true` if the child
+    /// found it still open (i.e. the descriptor was inherited). A report the
+    /// parser rejects fails the test with the child's exit status and both
+    /// streams, never passes silently.
+    fn probe_child_open(
+        fd: libc::c_int,
+        reported: (String, std::process::ExitStatus, String),
+    ) -> bool {
+        let (text, status, stderr) = reported;
+        parse_probe_report(&text, &[fd])
+            .unwrap_or_else(|err| {
+                panic!(
+                "incomplete probe report ({err}) ({status}).\nstdout:\n{text}\nstderr:\n{stderr}"
+            )
+            })
+            .get(&fd)
+            .is_some_and(Option::is_some)
     }
 
     /// The bound covers the descriptors already open even when they sit above
