@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct BuildNamespace {
     pub(crate) relay: PrivateRelay,
+    /// Keep the parent shutdown endpoint open while init is owned here.
+    _shutdown: std::os::unix::net::UnixStream,
     init: OwnedFd,
     payload: OwnedFd,
     waited: AtomicBool,
@@ -46,19 +48,30 @@ impl BuildNamespace {
     /// Finish a private spawn only with a validated report. On error the
     /// caller must regain control only after its relay has been reaped.
     pub(super) fn from_spawn(
-        child: &mut std::process::Child,
+        child: &std::process::Child,
         isolation: super::BuildIsolation,
         report: Option<OwnedFd>,
+        shutdown: std::os::unix::net::UnixStream,
     ) -> io::Result<Option<Self>> {
         if isolation != super::BuildIsolation::Private {
             return Ok(None);
         }
+        Self::finish_startup(child, report, shutdown, PrivateRelay::acquire)
+    }
+
+    fn finish_startup(
+        child: &std::process::Child,
+        report: Option<OwnedFd>,
+        shutdown: std::os::unix::net::UnixStream,
+        acquire: impl FnOnce(&std::process::Child) -> io::Result<PrivateRelay>,
+    ) -> io::Result<Option<Self>> {
         let members = report
             .ok_or_else(|| io::Error::other("private build has no startup report"))
             .and_then(|report| Self::receive(report, child.id()));
-        match (PrivateRelay::acquire(child), members) {
+        match (acquire(child), members) {
             (Ok(relay), Ok((init, payload, payload_pid))) => Ok(Some(Self {
                 relay,
+                _shutdown: shutdown,
                 init,
                 payload,
                 payload_pid,
@@ -70,6 +83,10 @@ impl BuildNamespace {
                 Err(error)
             }
             (Err(error), members) => {
+                // The socket was paired before spawn. EOF at init ends the
+                // namespace and releases the relay's payload wait, even if
+                // neither the report nor the relay descriptor is usable.
+                let _ = shutdown.shutdown(std::net::Shutdown::Write);
                 // Collection may already have happened. If the descriptor
                 // could not be opened, the authenticated init still owns
                 // teardown. Only collect children of this spawning thread.
@@ -523,6 +540,7 @@ mod tests {
         let handle = || rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty());
         let namespace = BuildNamespace {
             relay: PrivateRelay::acquire(&child.0).unwrap(),
+            _shutdown: std::os::unix::net::UnixStream::pair().unwrap().0,
             init: handle().unwrap(),
             payload: handle().unwrap(),
             waited: AtomicBool::new(false),
@@ -544,6 +562,42 @@ mod tests {
             assert!(
                 matches!(result, Err(e) if e.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())),
                 "accepted another spawning thread's child as the relay"
+            );
+        });
+    }
+
+    /// #574: simultaneous report and pidfd refusal must stop a pending relay
+    /// before waiting. The independent writer releases it on regression.
+    #[test]
+    fn joint_startup_refusal_stops_the_pending_relay() {
+        use std::os::unix::net::UnixStream;
+        let (input, stop) = UnixStream::pair().unwrap();
+        let rescue = stop.try_clone().unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let mut child = std::process::Command::new("cat")
+                    .stdin(OwnedFd::from(input))
+                    .spawn()
+                    .unwrap();
+                let failure = BuildNamespace::finish_startup(&child, None, stop, |_| {
+                    Err(io::Error::from_raw_os_error(libc::EMFILE))
+                })
+                .unwrap_err();
+                let reaped =
+                    matches!(child.try_wait(), Err(e) if e.raw_os_error() == Some(libc::ECHILD));
+                if !reaped {
+                    let _ = child.wait();
+                }
+                done.send((failure.raw_os_error(), reaped)).unwrap();
+            });
+            let observed = result.recv_timeout(Duration::from_secs(3));
+            rescue.shutdown(std::net::Shutdown::Write).unwrap();
+            worker.join().unwrap();
+            assert_eq!(
+                observed,
+                Ok((Some(libc::EMFILE), true)),
+                "refusal waited for an independent release"
             );
         });
     }
@@ -597,29 +651,24 @@ mod tests {
     /// Private startup must refuse a missing or invalid record and reap its
     /// relay before returning. An open stdin keeps this stand-in relay live.
     fn assert_report_refusal(report: Option<OwnedFd>, kind: io::ErrorKind) {
-        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
-        let mut relay = Owned(
-            std::process::Command::new("cat")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap(),
+        let (input, shutdown) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut relay = std::process::Command::new("cat")
+            .stdin(OwnedFd::from(input))
+            .spawn()
+            .unwrap();
+        let result = BuildNamespace::from_spawn(
+            &relay,
+            super::super::BuildIsolation::Private,
+            report,
+            shutdown.try_clone().unwrap(),
         );
-        let _input = relay.0.stdin.take().unwrap();
-        let pid = Pid::from_child(&relay.0);
-        let result =
-            BuildNamespace::from_spawn(&mut relay.0, super::super::BuildIsolation::Private, report);
+        let reaped = matches!(relay.try_wait(), Err(e) if e.raw_os_error() == Some(libc::ECHILD));
+        if !reaped {
+            shutdown.shutdown(std::net::Shutdown::Write).unwrap();
+            let _ = relay.wait();
+        }
         assert_eq!(result.unwrap_err().kind(), kind);
-        // Using the kernel here distinguishes a reaped relay from a zombie.
-        assert!(
-            matches!(
-                waitid(
-                    WaitId::Pid(pid),
-                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT
-                ),
-                Err(rustix::io::Errno::CHILD)
-            ),
-            "the refused relay was not reaped"
-        );
+        assert!(reaped, "the refused relay was not reaped");
     }
 
     #[test]

@@ -154,7 +154,12 @@ unsafe fn fork_raw(pidfd: &mut i32) -> io::Result<libc::pid_t> {
 /// with no init left; one in the payload ends the build through the relay.
 /// `fallback` hardens the relay and init; `report` is the startup report's
 /// sender and `argv` the bytes init clears in its copy of this image.
-pub(super) fn private_pids(fallback: &Fences, report: i32, argv: &Range<usize>) -> io::Result<()> {
+pub(super) fn private_pids(
+    fallback: &Fences,
+    report: i32,
+    argv: &Range<usize>,
+    shutdown: Option<i32>,
+) -> io::Result<()> {
     // SAFETY: raw syscalls on this fork child only. Every descriptor created
     // here is CLOEXEC and is closed explicitly in the processes that must not
     // hold it. No allocation, locks or Rust stdio.
@@ -170,7 +175,7 @@ pub(super) fn private_pids(fallback: &Fences, report: i32, argv: &Range<usize>) 
         let init = fork_raw(&mut initfd)?;
         if init == 0 {
             libc::close(report); // First syscall after clone: init can never report.
-            init_main(lifeline[0], ready[1], fallback, argv);
+            init_main(lifeline[0], ready[1], shutdown, fallback, argv);
         }
         libc::close(lifeline[0]);
         libc::close(ready[1]);
@@ -282,7 +287,13 @@ unsafe fn send_startup(channel: i32, pids: [i32; 2], descriptors: [i32; 2]) -> i
 /// PID 1 of the build's namespace: a sibling of the payload with no duties.
 /// It holds the namespace open until the relay is gone, then exits, and the
 /// kernel kills every remaining member. Never returns, never execs.
-unsafe fn init_main(lifeline: i32, ready: i32, fallback: &Fences, argv: &Range<usize>) -> ! {
+unsafe fn init_main(
+    lifeline: i32,
+    ready: i32,
+    shutdown: Option<i32>,
+    fallback: &Fences,
+    argv: &Range<usize>,
+) -> ! {
     // SAFETY: raw syscalls only; the fences were prepared before fork.
     unsafe {
         let hardened = (|| {
@@ -300,21 +311,39 @@ unsafe fn init_main(lifeline: i32, ready: i32, fallback: &Fences, argv: &Range<u
             std::ptr::write_bytes(argv.start as *mut u8, 0, argv.end - argv.start);
             // The kernel reaps init's children, adopted orphans included.
             check(disposition(libc::SIGCHLD, libc::SIG_IGN))?;
-            close_all_except(lifeline.min(ready), lifeline.max(ready))
+            close_all_except([lifeline, ready, shutdown.unwrap_or(ready)])
         })();
         if hardened.is_err() || libc::write(ready, b"R".as_ptr().cast(), 1) != 1 {
             libc::_exit(1);
         }
         libc::close(ready);
-        let mut byte = 0u8;
-        loop {
-            let count = libc::read(lifeline, (&mut byte as *mut u8).cast(), 1);
-            if count == 0 {
-                libc::_exit(0);
-            }
-            if count < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                libc::_exit(1);
-            }
+        libc::_exit(if wait_for_teardown(lifeline, shutdown).is_ok() {
+            0
+        } else {
+            1
+        });
+    }
+}
+
+/// Only the relay holds a writer for the original lifeline. A concurrent
+/// fork of the harness cannot keep init alive after the relay dies. The
+/// optional second endpoint lets the parent independently request teardown.
+fn wait_for_teardown(lifeline: i32, shutdown: Option<i32>) -> io::Result<()> {
+    let watch = |fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut inputs = [watch(lifeline), watch(shutdown.unwrap_or(-1))];
+    loop {
+        // SAFETY: both entries live on the stack for the duration of poll.
+        let rc = unsafe { libc::poll(inputs.as_mut_ptr(), inputs.len() as _, -1) };
+        if rc > 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
         }
     }
 }
@@ -337,7 +366,7 @@ unsafe fn relay_main(
         }
         // Drops std's exec-status pipe, so `spawn` returns at the payload's
         // exec, and this process's copies of the delegated stdio.
-        if close_all_except(lifeline, lifeline).is_err() {
+        if close_all_except([lifeline]).is_err() {
             libc::_exit(1);
         }
         let mut status = 0;
@@ -443,8 +472,8 @@ unsafe fn disposition(signal: i32, handler: libc::sighandler_t) -> i32 {
     }
 }
 
-/// Close every descriptor except `low` and `high` (`low <= high`).
-unsafe fn close_all_except(low: i32, high: i32) -> io::Result<()> {
+/// Close all descriptors except the supplied stack-held set.
+unsafe fn close_all_except<const N: usize>(mut keep: [i32; N]) -> io::Result<()> {
     let close = |first: i64, last: i64| {
         if first > last {
             return Ok(());
@@ -454,9 +483,13 @@ unsafe fn close_all_except(low: i32, high: i32) -> io::Result<()> {
             unsafe { libc::syscall(libc::SYS_close_range, first as u32, last as u32, 0u32) } as i32,
         )
     };
-    close(0, i64::from(low) - 1)?;
-    close(i64::from(low) + 1, i64::from(high) - 1)?;
-    close(i64::from(high) + 1, i64::from(u32::MAX))
+    keep.sort_unstable();
+    let mut first = 0;
+    for fd in keep {
+        close(first, i64::from(fd) - 1)?;
+        first = i64::from(fd) + 1;
+    }
+    close(first, i64::from(u32::MAX))
 }
 
 unsafe fn reap(pid: libc::pid_t) {
@@ -471,6 +504,44 @@ unsafe fn reap(pid: libc::pid_t) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #574: either owner can end init even while the other lifeline is open.
+    #[test]
+    fn init_observes_parent_refusal_and_independent_relay_exit() {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for parent_stops in [true, false] {
+            let (life, relay) = std::io::pipe().unwrap();
+            let (request, parent) = UnixStream::pair().unwrap();
+            let (done, completion) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    done.send(wait_for_teardown(
+                        life.as_raw_fd(),
+                        Some(request.as_raw_fd()),
+                    ))
+                    .unwrap();
+                });
+                let mut relay = Some(relay);
+                if parent_stops {
+                    parent.shutdown(Shutdown::Write).unwrap();
+                } else {
+                    drop(relay.take());
+                }
+                let result = completion.recv_timeout(Duration::from_secs(3));
+                drop(relay);
+                parent.shutdown(Shutdown::Write).unwrap();
+                worker.join().unwrap();
+                assert!(
+                    matches!(result, Ok(Ok(()))),
+                    "init ignored a teardown endpoint while its peer stayed open"
+                );
+            });
+        }
+    }
 
     #[test]
     fn private_proc_options_and_grant_only_read_access() {

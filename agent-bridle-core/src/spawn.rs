@@ -1452,7 +1452,7 @@ impl ConfinedCommand {
                     // Retry only that failure, once, with both deny-all floors.
                     let retry = matches!(&spawned, Err(error) if error.raw_os_error()
                         == Some(agent_bridle_fdguard::build_isolation::RETRY_DENY_ALL));
-                    let mut child = if retry {
+                    let child = if retry {
                         prepared.fallback.store(true, Relaxed);
                         cmd.spawn()
                     } else {
@@ -1461,7 +1461,7 @@ impl ConfinedCommand {
                     // The hook holds this process's copy of the report sender.
                     drop(cmd);
                     let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
-                    let namespace = BuildNamespace::from_spawn(&mut child, isolation, prepared.report)?;
+                    let namespace = BuildNamespace::from_spawn(&child, isolation, prepared.report, prepared.shutdown)?;
                     (child, Some(isolation), namespace)
                 }
                 None => (spawned?, None, None),
