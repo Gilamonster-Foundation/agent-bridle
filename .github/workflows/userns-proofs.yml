@@ -126,8 +126,9 @@ jobs:
         run: >-
           cargo test -p agent-bridle-core --all-features --lib -- --exact
           execution::tests::real_process::reaper_refuses_completion_while_private_namespace_is_live --nocapture
-      # Explicit Brush worker termination returns only once the namespace is
-      # empty. A separate step, so a core failure cannot hide this result.
+      # Successful explicit Brush worker termination requires an empty private
+      # namespace; while it is live, termination returns a timeout error. A
+      # separate step, so a core failure cannot hide this result.
       - name: Brush worker termination waits for an empty private namespace (user namespaces on)
         if: always()
         env:
