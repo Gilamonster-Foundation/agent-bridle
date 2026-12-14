@@ -94,7 +94,7 @@ fn validate_endpoint(endpoint: OwnedFd) -> ToolResult<UnixStream> {
     Ok(endpoint)
 }
 
-/// Receive one live pidfd using the same bounded owned-descriptor transport.
+/// Receive one pidfd for a process visible and unreaped at validation.
 /// This attests only the kernel handle; callers still check parent/image/birth
 /// and compare its namespace translation with the declared child coordinate.
 #[cfg(target_os = "linux")]
@@ -244,7 +244,7 @@ impl ControlSocket<'_> {
         validate_endpoint(self.receive_descriptor()?)
     }
 
-    /// Receive and validate a live, locally visible pidfd.
+    /// Receive a pidfd for a process visible and unreaped at validation.
     #[cfg(target_os = "linux")]
     pub fn receive_process_handle(&mut self) -> ToolResult<OwnedFd> {
         validate_process_handle(self.receive_descriptor()?)
