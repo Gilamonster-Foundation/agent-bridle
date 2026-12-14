@@ -539,14 +539,14 @@ fn terminating_a_private_build_ends_every_process_in_it() {
         "the grandchild holds the lock"
     );
     namespace.terminate(BUILD_TEARDOWN_BOUND).unwrap();
+    flock(&file, FlockOperation::NonBlockingLockExclusive)
+        .expect("no process in the namespace survived it");
     let status = confined.child.wait().unwrap();
     assert_eq!(
         status.signal(),
         Some(libc::SIGKILL),
         "the relay mirrors the kill"
     );
-    flock(&file, FlockOperation::NonBlockingLockExclusive)
-        .expect("no process in the namespace survived it");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
