@@ -713,7 +713,7 @@ mod tests {
         let reaped = matches!(relay.try_wait(), Err(e) if e.raw_os_error() == Some(libc::ECHILD));
         if !reaped {
             shutdown.shutdown(std::net::Shutdown::Write).unwrap();
-            let _ = relay.into_collector().collect(false);
+            let _ = relay.wait();
         }
         assert_eq!(result.unwrap_err().kind(), kind);
         assert!(reaped, "the refused relay was not reaped");
@@ -762,6 +762,44 @@ mod tests {
     }
 
     #[cfg(feature = "spawn-tokio")]
+    fn registration_before_deadline<T: Send>(
+        writer: impl Send,
+        bound: Duration,
+        register: impl FnOnce() -> T + Send,
+    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        std::thread::scope(|scope| {
+            let (done, completion) = std::sync::mpsc::channel();
+            let worker = scope.spawn(move || {
+                let result = register();
+                let _ = done.send(());
+                result
+            });
+            let completed = completion.recv_timeout(bound);
+            drop(writer);
+            let result = worker.join().expect("registration worker panicked");
+            completed.map(|()| result)
+        })
+    }
+
+    /// #574: the fixture releases the writer and joins even when rejected
+    /// inline collection is pending. The outer timeout bounds the old fixture.
+    #[cfg(feature = "spawn-tokio")]
+    #[test]
+    fn fixture_releases_writer_before_joining_pending_registration() {
+        let (writer, input) = std::sync::mpsc::channel::<()>();
+        let mut joined = false;
+        let flag = &mut joined;
+        let result = registration_before_deadline(writer, Duration::ZERO, move || {
+            let eof = input.recv_timeout(Duration::from_secs(2));
+            *flag = eof == Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+        });
+        assert!(
+            result == Err(std::sync::mpsc::RecvTimeoutError::Timeout) && joined,
+            "fixture failed to release the writer and join its pending worker"
+        );
+    }
+
+    #[cfg(feature = "spawn-tokio")]
     fn assert_pipe_cleanup(reaper: Option<super::super::tokio_spawn::StartReaper>) {
         use rustix::process::{
             pidfd_open, pidfd_send_signal, waitid, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions,
@@ -772,22 +810,27 @@ mod tests {
             .spawn()
             .unwrap();
         namespace.relay = PrivateRelay::acquire(&relay).unwrap();
-        let _keep_alive = relay.stdin.take().unwrap();
+        let writer = relay.stdin.take().unwrap();
         let relay_fd = pidfd_open(Pid::from_child(&relay), PidfdFlags::empty()).unwrap();
         // Fail the first pipe conversion while the real stdin stays open.
         relay.stdin = Some(OwnedFd::from(std::fs::File::open("/dev/null").unwrap()).into());
         use super::super::tokio_spawn::{register_pipes, register_pipes_with};
         let relay = super::super::ConfinedProcess::private(relay, namespace.relay().clone());
-        let result = match reaper {
-            Some(start) => register_pipes_with(
-                relay,
-                crate::SandboxKind::None,
-                None,
-                Some(namespace),
-                start,
-            ),
-            None => register_pipes(relay, crate::SandboxKind::None, None, Some(namespace)),
-        };
+        let runtime = tokio::runtime::Handle::current();
+        let result = registration_before_deadline(writer, Duration::from_secs(5), move || {
+            let _runtime = runtime.enter();
+            match reaper {
+                Some(start) => register_pipes_with(
+                    relay,
+                    crate::SandboxKind::None,
+                    None,
+                    Some(namespace),
+                    start,
+                ),
+                None => register_pipes(relay, crate::SandboxKind::None, None, Some(namespace)),
+            }
+        })
+        .expect("pipe registration exceeded the fixture hang guard");
         assert!(
             matches!(result, Err(crate::ToolError::Exec(e)) if e.kind() == io::ErrorKind::InvalidInput),
             "expected the original pipe conversion error"
