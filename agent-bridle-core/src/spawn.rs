@@ -496,10 +496,11 @@ fn pid_namespace_ids(status: &str) -> ToolResult<Vec<u32>> {
     Ok(ids)
 }
 
-/// A live process handle's pid in this process's namespace, from its
-/// `/proc/self/fdinfo`. A descriptor that is not a pidfd, a process this
-/// namespace cannot see and a reaped one are refused. A pid read here stays
-/// that process's only while the handle is live: check again after using it.
+/// Read the PID of a visible, unreaped process from its pidfd's
+/// `/proc/self/fdinfo` entry. After a numeric PID lookup, recheck that the
+/// handle still identifies the same unreaped process. An exited child keeps
+/// its PID until reaped. Callers requiring a running process must also check
+/// the pidfd for exit readiness.
 #[cfg(target_os = "linux")]
 pub fn process_handle_pid(handle: std::os::fd::BorrowedFd<'_>) -> ToolResult<u32> {
     use std::os::fd::AsRawFd;
@@ -519,7 +520,7 @@ fn live_pid_from_info(info: &str) -> ToolResult<u32> {
     Ok(pid)
 }
 
-/// The private build's worker: its payload, live, under the reported pid.
+/// The private build's payload must still have the PID in its startup report.
 #[cfg(target_os = "linux")]
 fn live_worker_payload(namespace: &BuildNamespace) -> ToolResult<u32> {
     let pid = process_handle_pid(namespace.payload_handle())?;
@@ -532,7 +533,7 @@ fn live_worker_payload(namespace: &BuildNamespace) -> ToolResult<u32> {
 }
 
 /// The relay can reap its payload during inspection. Its pidfd must still
-/// identify the reported process on both sides of the numeric procfs lookup.
+/// identify the same unreaped process on both sides of the numeric procfs lookup.
 #[cfg(target_os = "linux")]
 fn verify_live_worker_hello(
     child_pid: u32,
@@ -562,7 +563,9 @@ fn verify_live_worker_hello(
 /// worker only, the procfs facts `inspect` reads: its `/proc/<pid>/status`, and
 /// whether `/proc/<pid>/exe` is this executable. In a private build the worker
 /// is `payload_pid`, the payload its relay reported, not the spawned child:
-/// it must be the child's own child, exactly one PID namespace down.
+/// it must be the child's own child, exactly one PID namespace below the
+/// launcher in its procfs view. Workers in the same namespace as the launcher
+/// or two levels below it are refused.
 #[cfg(target_os = "linux")]
 fn verify_worker_hello(
     child_pid: u32,
