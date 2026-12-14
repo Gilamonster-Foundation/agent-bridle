@@ -1,6 +1,6 @@
 # ADR 0015 — macOS Seatbelt net axis: loopback kernel-confinement + the remote-host allow-list frontier
 
-- Status: **Partially superseded (2026-08-11); amended E5 (2026-09-28), E6 (2026-09-29), E7 (2026-10-02), E8 (2026-12-12)** — the
+- Status: **Partially superseded (2026-08-11); amended E5 (2026-09-28), E6 (2026-09-29), E7 (2026-10-02), E8 (2026-12-12), E9 (2026-12-13)** — the
   SBPL direct-socket findings remain valid, but every claim below that a
   restricted Seatbelt net scope is a complete `Kernel` witness or is admissible
   is superseded by the E4 ruling in this document. The E4 ambient Mach
@@ -415,6 +415,25 @@ which is the property E6 (c) asked of a pipe. **Verified:**
 `worker_output_pair_is_one_way` (`spawn.rs`, Linux) and
 `worker_output_is_a_socket_only_on_linux` (Linux, and CI's macOS Seatbelt
 job).
+
+## Amendment E9 — declare endpoint delegation before worker admission (2026-12-13)
+
+E7 covers the authenticated bootstrap when it carries only the request.
+A separate connected endpoint can outlive the bootstrap ACK and let the
+worker ask its peer to perform I/O. Authenticating the worker and closing
+stdin after the ACK establish no bound on the service behind that endpoint.
+
+`SandboxedWorker::allow_control_endpoint` opts in before spawn. Core
+classifies that worker's stdin as `ConfinedStdio::Other` and computes
+`StdioPosture::Unaudited` before checking the strength floor. Its Seatbelt
+empty-network witness stays Advisory even if the caller eventually sends
+only a payload. The ordinary payload-only mode uses E7's audited stdin.
+Core retains the selected mode on the private control and refuses a later
+attach on a payload-only spawn before writing any authority bytes.
+
+On an opted-in worker, `send_payload_with_control_channel` can send one
+connected stream before the ACK. The caller owns the peer and must disable
+it after an unsuccessful exchange. E8 still governs the output channels.
 
 ## Question
 
