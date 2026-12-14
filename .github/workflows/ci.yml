@@ -67,7 +67,12 @@ jobs:
         env:
           GIT_DIR: ${{ github.workspace }}/.git
           GIT_WORK_TREE: ${{ github.workspace }}
-        run: bash scripts/test-pre-push-deletions.sh
+        run: |
+          # Fixture creation must also work with an invalid caller branch default.
+          config=$(mktemp)
+          trap 'rm -f "$config"' EXIT
+          git config --file "$config" init.defaultBranch invalid..initial
+          GIT_CONFIG_GLOBAL="$config" bash scripts/test-pre-push-deletions.sh
 
       - name: Format check
         run: cargo fmt --all -- --check
