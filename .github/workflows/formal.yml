@@ -1,9 +1,9 @@
 # Ceremony Suite formal proof gate.
 #
-# HOOK PARITY: `just check-formal` and `.githooks/pre-push` run the same
-# `lake build` plus `lake exe formalGate` locally; `just check-tla` and the same
-# hook run the `tla` job's TLC driver + assurance validation. Keep all in sync
-# when the proof commands change.
+# HOOK PARITY: .githooks/pre-push skips deletion-only pushes. For other pushes
+# it runs `just check-formal` (lake build and lake exe formalGate) and
+# `just check-tla` (TLC and assurance validation). Keep these recipes in sync
+# with the corresponding jobs here.
 #
 # TRIGGER COVERAGE IS MACHINE-CHECKED (#356). The `paths:` lists below are not
 # advisory: `formal/assurance/validate.sh` fails if any evidence path cited by

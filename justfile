@@ -11,7 +11,7 @@ default:
     @just --list
 
 # Full local gate — fmt + clippy (zero warnings) + tests, across the feature
-# matrix. This is what the pre-push hook and CI both run.
+# matrix, plus the pre-push protocol regression. CI's check job mirrors it.
 #
 # Landlock kernel-enforcement proofs (agent-bridle#74): a local run may
 # legitimately SKIP them when the kernel lacks Landlock. CI sets
@@ -25,6 +25,7 @@ default:
 # `seatbelt_impl` module only compiles on macOS, so run `just check` on a Mac to
 # exercise it.
 check:
+    bash scripts/test-pre-push-deletions.sh
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo clippy --workspace --all-targets --no-default-features -- -D warnings

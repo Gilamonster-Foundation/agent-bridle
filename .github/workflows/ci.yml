@@ -1,7 +1,8 @@
 # agent-bridle CI.
 #
-# HOOK PARITY: This pipeline is mirrored by .githooks/pre-push and the `check` /
-# `publish-check` / `py-test` recipes in justfile. When editing this file, update
+# HOOK PARITY: .githooks/pre-push skips deletion-only pushes. For other pushes
+# it runs the justfile recipes mirrored here, including `check`, `publish-check`
+# and `py-test`. When editing this file, update
 # the push hook to match — including the REQUIRE_* environment guards
 # (BRIDLE_REQUIRE_LANDLOCK / _SEATBELT / _FD_FIXTURES / _APPCONTAINER /
 # _NATIVE_GIT / _ELEVATED), not just the commands. A
@@ -61,6 +62,33 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Test pre-push ref handling
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export GIT_CONFIG_GLOBAL="$tmp/global"
+          git config --global init.defaultBranch invalid..initial
+          git init --quiet --bare --template= --initial-branch=caller --object-format=sha256 "$tmp/caller.git"
+          export GIT_DIR="$tmp/caller.git" GIT_WORK_TREE="$PWD"
+          git config --global core.abbrev 48
+          old=$(git hash-object -w --stdin <<< before)
+          new=$(git hash-object -w --stdin <<< after)
+          printf 'refs/heads/topic %s refs/heads/topic %s\n' "$new" "$old" > "$tmp/update"
+
+          # Only the check recipe runs the real regression inside the caller's hook.
+          cat > "$tmp/just" <<'STUB'
+          #!/usr/bin/env bash
+          set -eu
+          if [[ $1 == check ]]; then
+              [[ $(git config --get core.abbrev) == 48 ]]
+              bash scripts/test-pre-push-deletions.sh
+              touch "$GIT_DIR/regression-passed"
+          fi
+          STUB
+          chmod +x "$tmp/just"
+          PATH="$tmp:$PATH" git -c core.hooksPath=.githooks hook run --to-stdin="$tmp/update" pre-push
+          test -f "$GIT_DIR/regression-passed"
 
       - name: Format check
         run: cargo fmt --all -- --check
