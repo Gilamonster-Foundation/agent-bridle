@@ -427,14 +427,14 @@ fn supervise_worker(
 ) -> ToolResult<Supervised> {
     let mut worker = OwnedWorker {
         confined,
-        reaped: false,
+        relay_status: None,
     };
     if cancelled.load(Ordering::Acquire) {
         return Err(ToolError::denied("brush invocation cancelled"));
     }
-    let auth_started = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + timeout;
     if let Err(error) = authenticate_worker(&mut worker.confined, payload, timeout, cancelled) {
-        worker.terminate()?;
+        worker.terminate(Some(deadline))?;
         let stdout = worker
             .confined
             .child
@@ -486,7 +486,6 @@ fn supervise_worker(
     let stderr_reader =
         std::thread::spawn(move || read_capped(stderr, max_output.saturating_add(4096)));
 
-    let deadline = auth_started + timeout;
     let status = loop {
         if cancelled.load(Ordering::Acquire) {
             break None;
@@ -505,7 +504,7 @@ fn supervise_worker(
         );
     };
     if status.is_none() {
-        worker.terminate()?;
+        worker.terminate(Some(deadline))?;
         let _ = stdout_reader.join();
         let _ = stderr_reader.join();
         if cancelled.load(Ordering::Acquire) {
@@ -544,53 +543,63 @@ fn supervise_worker(
 /// not drop an unreaped child while the invocation's resource lease is freed.
 struct OwnedWorker {
     confined: SandboxedWorkerChild,
-    reaped: bool,
+    // Preserve the relay result across namespace checks. Once populated,
+    // the numeric group must never be signaled again.
+    relay_status: Option<std::process::ExitStatus>,
 }
 
 impl OwnedWorker {
-    fn terminate(&mut self) -> ToolResult<()> {
-        crate::kill_child_tree(&mut self.confined.child);
-        self.confined.child.wait().map_err(ToolError::from)?;
-        self.reaped = true;
-        // A private build's child is its relay: the workers inside its PID
-        // namespace are gone only once the namespace's init is.
-        #[cfg(target_os = "linux")]
-        if let Some(namespace) = &self.confined.build_namespace {
-            namespace.wait_gone(agent_bridle_core::BUILD_TEARDOWN_BOUND)?;
+    fn terminate(&mut self, deadline: Option<std::time::Instant>) -> ToolResult<()> {
+        if self.relay_status.is_none() {
+            crate::kill_child_tree(&mut self.confined.child);
+            self.relay_status = Some(self.confined.child.wait()?);
         }
-        Ok(())
+        let remaining = deadline.map_or(Duration::MAX, |end| {
+            end.saturating_duration_since(std::time::Instant::now())
+        });
+        wait_worker_namespace(&self.confined, remaining)
     }
 
     fn try_reap(
         &mut self,
         deadline: std::time::Instant,
     ) -> ToolResult<Option<std::process::ExitStatus>> {
-        self.try_reap_with(deadline, |worker, bound| {
-            #[cfg(target_os = "linux")]
-            if let Some(namespace) = &worker.build_namespace {
-                namespace.wait_gone(bound)?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = (worker, bound);
-            Ok(())
-        })
+        self.try_reap_with(deadline, wait_worker_namespace)
     }
 
     fn try_reap_with(
         &mut self,
-        _deadline: std::time::Instant,
-        _wait_namespace: impl FnOnce(&SandboxedWorkerChild, Duration) -> ToolResult<()>,
+        deadline: std::time::Instant,
+        wait_namespace: impl FnOnce(&SandboxedWorkerChild, Duration) -> ToolResult<()>,
     ) -> ToolResult<Option<std::process::ExitStatus>> {
-        let status = reap_worker_tree_if_exited(&mut self.confined.child)?;
-        self.reaped = status.is_some();
-        Ok(status)
+        if self.relay_status.is_none() {
+            self.relay_status = reap_worker_tree_if_exited(&mut self.confined.child)?;
+        }
+        if self.relay_status.is_some() {
+            // Joining output readers requires all namespace writers to be gone.
+            wait_namespace(
+                &self.confined,
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            )?;
+        }
+        Ok(self.relay_status)
     }
+}
+
+fn wait_worker_namespace(worker: &SandboxedWorkerChild, remaining: Duration) -> ToolResult<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(namespace) = &worker.build_namespace {
+        namespace.wait_gone(remaining.min(agent_bridle_core::BUILD_TEARDOWN_BOUND))?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (worker, remaining);
+    Ok(())
 }
 
 impl Drop for OwnedWorker {
     fn drop(&mut self) {
-        if !self.reaped {
-            let _ = self.terminate();
+        if self.relay_status.is_none() {
+            let _ = self.terminate(None);
         }
     }
 }
@@ -1151,7 +1160,7 @@ mod cancel_tests {
             .unwrap();
         let mut worker = OwnedWorker {
             confined,
-            reaped: false,
+            relay_status: None,
         };
         worker.confined.child.kill().unwrap();
         waitid(
@@ -1230,7 +1239,7 @@ mod cancel_tests {
                     std::path::Path::new("/"),
                 )
                 .unwrap(),
-            reaped: false,
+            relay_status: None,
         };
         worker.confined.build_namespace = Some(namespace);
         worker.confined.child.stdout = build.child.stdout.take();
@@ -1249,8 +1258,8 @@ mod cancel_tests {
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        worker.reaped = false;
-        let refused = worker.terminate();
+        worker.relay_status = None;
+        let refused = worker.terminate(None);
         let still_live = worker
             .confined
             .build_namespace
@@ -1259,8 +1268,8 @@ mod cancel_tests {
             .wait_gone(Duration::ZERO);
         // Put the actual relay back under this owner for the successful leg.
         worker.confined.child = build.child;
-        worker.reaped = false;
-        worker.terminate().unwrap();
+        worker.relay_status = None;
+        worker.terminate(None).unwrap();
         worker
             .confined
             .build_namespace
