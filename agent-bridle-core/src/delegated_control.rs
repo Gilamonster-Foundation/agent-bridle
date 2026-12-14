@@ -4,7 +4,12 @@
 //! authenticate the enclosing private channel before accepting an endpoint and
 //! apply their own protocol policy to every request carried by it.
 
-use std::io::Write;
+use std::io::{self, Write};
+
+mod channel;
+#[cfg(test)]
+use channel::remaining_until;
+pub use channel::ControlSocket;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -40,28 +45,24 @@ pub fn send_control_endpoint(channel: &UnixStream, endpoint: &UnixStream) -> Too
 /// Send one owned-by-the-caller descriptor using the existing bounded marker.
 /// The enclosing authenticated frame determines its role and required checks.
 pub fn send_descriptor(channel: &UnixStream, descriptor: BorrowedFd<'_>) -> ToolResult<()> {
+    ControlSocket::new(channel).send_descriptor(descriptor)
+}
+
+fn send_marker(
+    channel: &UnixStream,
+    descriptor: BorrowedFd<'_>,
+    flags: SendFlags,
+) -> io::Result<usize> {
     let descriptors = [descriptor];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
     if !ancillary.push(SendAncillaryMessage::ScmRights(&descriptors)) {
-        return Err(ToolError::denied(
+        return Err(io::Error::other(
             "control endpoint ancillary buffer is too small",
         ));
     }
-    let sent = rustix::net::sendmsg(
-        channel,
-        &[IoSlice::new(&MARKER)],
-        &mut ancillary,
-        SendFlags::empty(),
-    )
-    .map_err(std::io::Error::from)?;
-    if sent == 0 || sent > MARKER.len() {
-        return Err(ToolError::denied(
-            "control endpoint transfer made no progress",
-        ));
-    }
-    (&*channel).write_all(&MARKER[sent..])?;
-    Ok(())
+    rustix::net::sendmsg(channel, &[IoSlice::new(&MARKER)], &mut ancillary, flags)
+        .map_err(io::Error::from)
 }
 
 /// Receive exactly one connected Unix stream endpoint, owned and close-on-exec.
@@ -73,7 +74,10 @@ pub fn send_descriptor(channel: &UnixStream, descriptor: BorrowedFd<'_>) -> Tool
 /// receives with a full control buffer: plain reads on macOS can install
 /// further peer-supplied descriptors without reporting their numbers.
 pub fn receive_control_endpoint(channel: &UnixStream) -> ToolResult<UnixStream> {
-    let endpoint = receive_descriptor(channel)?;
+    ControlSocket::new(channel).receive_endpoint()
+}
+
+fn validate_endpoint(endpoint: OwnedFd) -> ToolResult<UnixStream> {
     if rustix::net::sockopt::socket_type(&endpoint).map_err(std::io::Error::from)?
         != rustix::net::SocketType::STREAM
         || rustix::net::getsockname(&endpoint)
@@ -90,82 +94,347 @@ pub fn receive_control_endpoint(channel: &UnixStream) -> ToolResult<UnixStream> 
     Ok(endpoint)
 }
 
-// On Linux, fdguard's `receive_message` reads the kernel's credentials as plain
-// integers. A sender outside this PID namespace reads as pid 0, which rustix's
-// `UCred` cannot hold (rustix#1698). They are not checked here: the caller has
-// authenticated the channel. fdguard refuses any other ancillary data, after it
-// owns every descriptor the message carried.
-fn receive_descriptor(channel: &UnixStream) -> ToolResult<OwnedFd> {
-    let mut marker = [0; MARKER.len()];
-    #[cfg(target_os = "macos")]
-    let mut space = [MaybeUninit::uninit(); RECEIVE_CONTROL_SPACE];
-    let mut descriptors = Vec::new();
-    let mut offset = 0;
-    while offset < marker.len() {
-        #[cfg(target_os = "linux")]
-        let (count, rights) = {
-            let agent_bridle_fdguard::ReceivedMessage { len, rights, .. } =
-                agent_bridle_fdguard::receive_message(channel.as_fd(), &mut marker[offset..])?;
-            (len, rights)
-        };
-        // macOS cannot make received descriptors close-on-exec atomically; its
-        // confined spawn funnel scrubs ambient fds.
-        #[cfg(target_os = "macos")]
-        let (count, rights) = {
-            let mut ancillary = RecvAncillaryBuffer::new(&mut space);
-            let received = rustix::net::recvmsg(
-                channel,
-                &mut [IoSliceMut::new(&mut marker[offset..])],
-                &mut ancillary,
-                RecvFlags::empty(),
-            )
-            .map_err(std::io::Error::from)?;
-            let mut rights = Vec::new();
-            for item in ancillary.drain() {
-                match item {
-                    RecvAncillaryMessage::ScmRights(fds) => rights.extend(fds),
-                    _ => {
-                        return Err(ToolError::denied(
-                            "unexpected control endpoint ancillary data",
-                        ))
-                    }
-                }
-            }
-            if received
-                .flags
-                .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC)
-            {
-                return Err(ToolError::denied(
-                    "truncated control endpoint ancillary data",
-                ));
-            }
-            (received.bytes, rights)
-        };
-        descriptors.extend(rights);
-        if count == 0 || count > marker.len() - offset || descriptors.len() != 1 {
-            return Err(ToolError::denied(
-                "control transfer requires exactly one complete endpoint",
-            ));
-        }
-        // Every fragment must use recvmsg: a plain read could discard an extra
-        // rights message attached to the marker's tail without owning its fds.
-        offset += count;
-    }
-    if marker != MARKER {
-        return Err(ToolError::denied(
-            "invalid control endpoint transfer marker",
-        ));
-    }
-    let endpoint = descriptors.pop().expect("exactly one descriptor checked");
-    rustix::io::fcntl_setfd(&endpoint, rustix::io::FdFlags::CLOEXEC)
-        .map_err(std::io::Error::from)?;
-    Ok(endpoint)
+/// Receive one pidfd for a process visible and unreaped at validation.
+/// This attests only the kernel handle; callers still check parent/image/birth
+/// and compare its namespace translation with the declared child coordinate.
+#[cfg(target_os = "linux")]
+pub fn receive_process_handle(channel: &UnixStream) -> ToolResult<OwnedFd> {
+    ControlSocket::new(channel).receive_process_handle()
 }
 
+#[cfg(target_os = "linux")]
+fn validate_process_handle(descriptor: OwnedFd) -> ToolResult<OwnedFd> {
+    crate::process_handle_pid(descriptor.as_fd())?;
+    Ok(descriptor)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_writer(
+    expected: Option<(i32, u32, u32)>,
+    actual: Option<(i32, u32, u32)>,
+) -> io::Result<()> {
+    if expected.is_some() && expected != actual {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control fragment lacks the authenticated writer's credentials",
+        ));
+    }
+    Ok(())
+}
+
+struct Fragment {
+    count: usize,
+    rights: Vec<OwnedFd>,
+    #[cfg(target_os = "linux")]
+    credentials: Option<(i32, u32, u32)>,
+}
+
+impl Fragment {
+    fn without_rights(self) -> ToolResult<Self> {
+        if self.rights.is_empty() {
+            Ok(self)
+        } else {
+            Err(ToolError::denied("unexpected descriptor on byte stream"))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn receive_fragment(
+    channel: &UnixStream,
+    buf: &mut [u8],
+    nonblocking: bool,
+) -> io::Result<Fragment> {
+    let message =
+        agent_bridle_fdguard::receive_message_with_credentials(channel.as_fd(), buf, nonblocking)?;
+    Ok(Fragment {
+        count: message.len,
+        rights: message.rights,
+        credentials: message.credentials,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn receive_fragment(
+    channel: &UnixStream,
+    buf: &mut [u8],
+    nonblocking: bool,
+) -> io::Result<Fragment> {
+    let mut space = [MaybeUninit::uninit(); RECEIVE_CONTROL_SPACE];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let received = rustix::net::recvmsg(
+        channel,
+        &mut [IoSliceMut::new(buf)],
+        &mut ancillary,
+        if nonblocking {
+            RecvFlags::DONTWAIT
+        } else {
+            RecvFlags::empty()
+        },
+    )
+    .map_err(std::io::Error::from)?;
+    let mut rights = Vec::new();
+    for item in ancillary.drain() {
+        match item {
+            RecvAncillaryMessage::ScmRights(fds) => rights.extend(fds),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected control endpoint ancillary data",
+                ))
+            }
+        }
+    }
+    if received
+        .flags
+        .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated control endpoint ancillary data",
+        ));
+    }
+    Ok(Fragment {
+        count: received.bytes,
+        rights,
+    })
+}
+
+/// Read one byte fragment, closing and refusing any attached descriptors.
+/// Linux sender credentials are allowed on a credential-enabled channel.
+pub fn receive_bytes_refusing_rights(channel: &UnixStream, buf: &mut [u8]) -> ToolResult<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    Ok(ControlSocket::new(channel)
+        .fragment(buf)?
+        .without_rights()?
+        .count)
+}
+
+impl ControlSocket<'_> {
+    /// Send one descriptor with the control marker. Only its first successful
+    /// sendmsg attaches rights. A short send writes the remaining bytes once.
+    pub fn send_descriptor(&mut self, descriptor: BorrowedFd<'_>) -> ToolResult<()> {
+        self.send_descriptor_if(descriptor, || Ok(()))
+    }
+
+    /// Recheck the invocation immediately before each attempt to hand the
+    /// descriptor to the kernel, including retries after backpressure.
+    /// A bounded macOS handoff requires a send low-water mark large enough for
+    /// the control record and marker. Keep the sending socket's buffer options
+    /// stable during submission. After a send error, abandon the exchange.
+    /// An unbounded macOS send returns the kernel's `EMSGSIZE` immediately.
+    pub fn send_descriptor_if(
+        &mut self,
+        descriptor: BorrowedFd<'_>,
+        check: impl Fn() -> io::Result<()>,
+    ) -> ToolResult<()> {
+        let sent = self.send_marker_at(
+            check,
+            |socket, flags| send_marker(socket, descriptor, flags),
+            std::time::Instant::now,
+        )?;
+        if sent == 0 || sent > MARKER.len() {
+            return Err(ToolError::denied(
+                "control endpoint transfer made no progress",
+            ));
+        }
+        self.write_all(&MARKER[sent..])?;
+        Ok(())
+    }
+
+    /// Receive and validate one connected Unix stream.
+    pub fn receive_endpoint(&mut self) -> ToolResult<UnixStream> {
+        validate_endpoint(self.receive_descriptor()?)
+    }
+
+    /// Receive a pidfd for a process visible and unreaped at validation.
+    #[cfg(target_os = "linux")]
+    pub fn receive_process_handle(&mut self) -> ToolResult<OwnedFd> {
+        validate_process_handle(self.receive_descriptor()?)
+    }
+
+    fn receive_descriptor(&self) -> ToolResult<OwnedFd> {
+        let mut marker = [0; MARKER.len()];
+        let mut descriptors = Vec::new();
+        let mut offset = 0;
+        while offset < marker.len() {
+            let Fragment { count, rights, .. } = self.fragment(&mut marker[offset..])?;
+            descriptors.extend(rights);
+            if count == 0 || count > marker.len() - offset || descriptors.len() != 1 {
+                return Err(ToolError::denied(
+                    "control transfer requires exactly one complete endpoint",
+                ));
+            }
+            // Every fragment must use recvmsg: a plain read could discard an extra
+            // rights message attached to the marker's tail without owning its fds.
+            offset += count;
+        }
+        if marker != MARKER {
+            return Err(ToolError::denied(
+                "invalid control endpoint transfer marker",
+            ));
+        }
+        let endpoint = descriptors.pop().expect("exactly one descriptor checked");
+        rustix::io::fcntl_setfd(&endpoint, rustix::io::FdFlags::CLOEXEC)
+            .map_err(std::io::Error::from)?;
+        Ok(endpoint)
+    }
+}
+
+#[cfg(test)]
+mod marker_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
+
+    /// Sending a descriptor must suppress SIGPIPE on the channel carrying the marker.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn descriptor_send_sets_nosigpipe() {
+        use rustix::net::sockopt::{set_socket_nosigpipe, socket_nosigpipe};
+
+        let (sender, _peer) = UnixStream::pair().unwrap();
+        set_socket_nosigpipe(&sender, false).unwrap();
+        let (reader, _writer) = std::io::pipe().unwrap();
+        send_descriptor(&sender, reader.as_fd()).unwrap();
+        assert!(socket_nosigpipe(&sender).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_writer_requires_all_credentials_on_each_fragment() {
+        for credentials in [
+            None,
+            Some((17, 101, 10)),
+            Some((18, 100, 10)),
+            Some((17, 100, 11)),
+            Some((17, 100, 10)),
+        ] {
+            assert_eq!(
+                verify_writer(Some((17, 100, 10)), credentials).is_ok(),
+                credentials == Some((17, 100, 10))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bound_reader_checks_native_byte_and_marker_fragments() {
+        use std::time::{Duration, Instant};
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        for credentials_present in [false, true] {
+            for marker in [false, true] {
+                let (mut sender, receiver) = UnixStream::pair().unwrap();
+                rustix::net::sockopt::set_socket_passcred(&receiver, true).unwrap();
+                let mut channel =
+                    ControlSocket::until(&receiver, Instant::now() + Duration::from_secs(5));
+                sender.write_all(b"h").unwrap();
+                assert_eq!(channel.read_sender(&mut [0]).unwrap(), (pid, uid, gid));
+                rustix::net::sockopt::set_socket_passcred(&receiver, credentials_present).unwrap();
+                let accepted = if marker {
+                    let (endpoint, _) = UnixStream::pair().unwrap();
+                    send_raw(&sender, &[endpoint.as_fd()], &MARKER[..3]);
+                    sender.write_all(&MARKER[3..]).unwrap();
+                    channel.receive_endpoint().is_ok()
+                } else {
+                    sender.write_all(b"x").unwrap();
+                    channel.read_exact(&mut [0]).is_ok()
+                };
+                assert_eq!(accepted, credentials_present, "marker={marker}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_progress_keeps_the_original_deadline() {
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(5);
+        for (elapsed, seconds_left) in [(0, 5), (4, 1), (5, 0), (6, 0)] {
+            let result = remaining_until(deadline, start + std::time::Duration::from_secs(elapsed));
+            if seconds_left == 0 {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    std::time::Duration::from_secs(seconds_left)
+                );
+            }
+        }
+    }
+
+    /// A forked child can keep the pipe readable after this process closes the right.
+    #[test]
+    fn byte_receive_refuses_and_closes_attached_rights() {
+        use rustix::fs::{fstat, open, stat, Mode, OFlags, Stat};
+        use rustix::io::Errno;
+        use std::os::fd::AsRawFd;
+
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        let identity = |s: Stat| (s.st_dev, s.st_ino);
+        let read_end = identity(fstat(&reader).unwrap());
+        // macOS can report a shorter inode through /dev/fd than through fstat.
+        // Filter by the directory's view, then fstat only a matching descriptor.
+        let listed = identity(stat(format!("/dev/fd/{}", reader.as_raw_fd())).unwrap());
+        send_raw(&sender, &[reader.as_fd()], b"x");
+        drop(reader);
+        assert!(receive_bytes_refusing_rights(&receiver, &mut [0]).is_err());
+        let inspect = |fd| -> rustix::io::Result<()> {
+            let path = format!("/dev/fd/{fd}");
+            if identity(stat(&path)?) == listed {
+                let copy = open(
+                    &path,
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                assert_ne!(
+                    identity(fstat(copy)?),
+                    read_end,
+                    "refusal leaked pipe read end at fd {fd}"
+                );
+            }
+            Ok(())
+        };
+        for fd in open_descriptors() {
+            if fd != writer.as_raw_fd() {
+                match inspect(fd) {
+                    Ok(()) | Err(Errno::BADF | Errno::NOENT) => {}
+                    Err(error) => panic!("could not inspect fd {fd}: {error}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn byte_receive_accepts_ordinary_bytes() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        sender.write_all(b"x").unwrap();
+        let mut bytes = [0];
+        assert_eq!(
+            receive_bytes_refusing_rights(&receiver, &mut bytes).unwrap(),
+            1
+        );
+        assert_eq!(&bytes, b"x");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn byte_receive_accepts_credentials() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        rustix::net::sockopt::set_socket_passcred(&receiver, true).unwrap();
+        sender.write_all(b"x").unwrap();
+        let mut bytes = [0];
+        assert_eq!(
+            receive_bytes_refusing_rights(&receiver, &mut bytes).unwrap(),
+            1
+        );
+        assert_eq!(&bytes, b"x");
+    }
 
     #[test]
     fn separate_endpoint_is_usable_and_close_on_exec() {
@@ -309,9 +578,6 @@ mod tests {
 
     fn open_descriptors() -> std::collections::BTreeSet<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
-        #[cfg(target_os = "linux")]
-        let path = "/proc/self/fd";
-        #[cfg(target_os = "macos")]
         let path = "/dev/fd";
         let directory = rustix::fs::Dir::new(std::fs::File::open(path).unwrap()).unwrap();
         let directory_fd = directory.fd().unwrap().as_raw_fd();

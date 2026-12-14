@@ -37,7 +37,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -639,17 +639,12 @@ enum ConnOutcome {
 /// unblock instead of hanging finalization forever. Registered per active
 /// worker; `client` is fixed at construction, `origin` is set once the worker
 /// actually dials out (CONNECT/HTTP paths only reach that after an allow-list
-/// pass). Every field is behind a `Mutex` purely so `Arc<ConnCloser>` is `Sync`
-/// (`Box<dyn Conn>` is `Send` but not `Sync`) — `close_all` is the only method
-/// that ever touches them after construction, and it is safe to call more than
-/// once (shutting down an already-shut-down socket is a harmless error we
-/// discard).
+/// pass).
 struct ConnCloser {
     client: Mutex<Box<dyn Conn>>,
     origin: Mutex<Option<Box<dyn Conn>>>,
-    /// Set by `close_all`; read by the owning worker after `handle_conn`
-    /// returns to classify its own outcome as [`ConnOutcome::Aborted`].
-    aborted: AtomicBool,
+    /// Natural completion and forced shutdown compete to set this exactly once.
+    outcome: Mutex<Option<ConnOutcome>>,
 }
 
 impl ConnCloser {
@@ -657,8 +652,20 @@ impl ConnCloser {
         Self {
             client: Mutex::new(client),
             origin: Mutex::new(None),
-            aborted: AtomicBool::new(false),
+            outcome: Mutex::new(None),
         }
+    }
+
+    fn finish(&self) -> ConnOutcome {
+        *lock(&self.outcome).get_or_insert(ConnOutcome::Completed)
+    }
+
+    fn respond(&self, client: &dyn Conn, code: u16, reason: &str) -> io::Result<()> {
+        write_response(client, code, reason)?;
+        // A status reply counts as completed once its worker begins its own final shutdown.
+        self.finish();
+        let _ = client.shutdown(Shutdown::Both);
+        Ok(())
     }
 
     fn set_origin(&self, origin: Box<dyn Conn>) {
@@ -668,7 +675,7 @@ impl ConnCloser {
     /// Force-close every proxy-owned socket end for this connection. Idempotent
     /// and safe to call from a thread other than the one running `handle_conn`.
     fn close_all(&self) {
-        self.aborted.store(true, Ordering::SeqCst);
+        lock(&self.outcome).get_or_insert(ConnOutcome::Aborted);
         let _ = lock(&self.client).shutdown(Shutdown::Both);
         if let Some(o) = lock(&self.origin).as_deref() {
             let _ = o.shutdown(Shutdown::Both);
@@ -1143,18 +1150,13 @@ fn start_internal(
                                 resolver: resolver.as_ref(),
                                 sink: sink.as_ref(),
                             };
-                            let _ = handle_conn(
+                            run_worker(
                                 client,
                                 &env,
                                 &shared_for_worker.evidence,
                                 &closer_for_worker,
                                 &hooks_for_worker,
-                            );
-                            if closer_for_worker.aborted.load(Ordering::SeqCst) {
-                                ConnOutcome::Aborted
-                            } else {
-                                ConnOutcome::Completed
-                            }
+                            )
                         });
                     match spawn_result {
                         Ok(handle) => {
@@ -1206,6 +1208,17 @@ struct ConnEnv<'a> {
     sink: &'a dyn AuditSink,
 }
 
+fn run_worker(
+    client: Box<dyn Conn>,
+    env: &ConnEnv<'_>,
+    evidence: &Mutex<Evidence>,
+    closer: &ConnCloser,
+    hooks: &ConnHooks,
+) -> ConnOutcome {
+    let _ = handle_conn(client, env, evidence, closer, hooks);
+    closer.finish()
+}
+
 fn handle_conn(
     client: Box<dyn Conn>,
     env: &ConnEnv<'_>,
@@ -1221,7 +1234,7 @@ fn handle_conn(
     let line = read_line_bounded(&mut reader)?;
     let Some(target) = parse_request_line(&line) else {
         // No host to attribute — a malformed request is not an egress event.
-        return respond(client.as_ref(), 400, "Bad Request");
+        return closer.respond(client.as_ref(), 400, "Bad Request");
     };
 
     let (host, port, kind) = match &target {
@@ -1249,7 +1262,7 @@ fn handle_conn(
                                           // of the opt-in audit sink.
         lock(evidence).record_refused(&host);
         hooks.fire_decided();
-        return respond(client.as_ref(), 403, "Forbidden");
+        return closer.respond(client.as_ref(), 403, "Forbidden");
     }
 
     match target {
@@ -1267,7 +1280,7 @@ fn handle_conn(
                 Err(_) => {
                     audit(NetDecision::Error, 0, 0);
                     hooks.fire_decided();
-                    return respond(client.as_ref(), 502, "Bad Gateway");
+                    return closer.respond(client.as_ref(), 502, "Bad Gateway");
                 }
             };
             // #372: register the dialed origin so shutdown can force-close it
@@ -1315,7 +1328,7 @@ fn handle_conn(
                 Err(_) => {
                     audit(NetDecision::Error, 0, 0);
                     hooks.fire_decided();
-                    return respond(client.as_ref(), 502, "Bad Gateway");
+                    return closer.respond(client.as_ref(), 502, "Bad Gateway");
                 }
             };
             if let Ok(dup) = origin.dup() {
@@ -1380,6 +1393,12 @@ fn drain_headers<R: Read>(reader: &mut BufReader<R>) -> io::Result<()> {
 
 /// Write a minimal HTTP/1.1 status response and close.
 fn respond(client: &dyn Conn, code: u16, reason: &str) -> io::Result<()> {
+    write_response(client, code, reason)?;
+    let _ = client.shutdown(Shutdown::Both);
+    Ok(())
+}
+
+fn write_response(client: &dyn Conn, code: u16, reason: &str) -> io::Result<()> {
     let mut c = client.dup()?;
     let body = format!("{code} {reason}\n");
     write!(
@@ -1388,7 +1407,6 @@ fn respond(client: &dyn Conn, code: u16, reason: &str) -> io::Result<()> {
         body.len()
     )?;
     let _ = c.flush();
-    let _ = client.shutdown(Shutdown::Both);
     Ok(())
 }
 
@@ -1527,8 +1545,7 @@ fn splice_buffered(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::mpsc;
-    use std::sync::Condvar;
+    use std::sync::{mpsc, Condvar, OnceLock};
 
     // ── #257: the caveats-level public entry ────────────────────────────────
 
@@ -1756,7 +1773,7 @@ mod tests {
     /// A scripted in-memory [`Conn`]: `read` drains a preset script then returns
     /// EOF (never blocks); `write` captures bytes for assertions; `dup` shares
     /// both (as `TcpStream::try_clone` shares one socket). `shutdown`/timeouts
-    /// are no-ops — the fake EOFs on script exhaustion, so nothing can block.
+    /// are no-ops unless a test installs a shutdown hook.
     #[derive(Clone, Default)]
     struct ScriptedConn {
         /// Bytes the proxy reads FROM this endpoint (the client's request, or the
@@ -1765,13 +1782,15 @@ mod tests {
         /// Bytes the proxy WROTE to this endpoint (its client response, or the
         /// request it forwarded to the origin). Captured for assertions.
         written: Arc<Mutex<Vec<u8>>>,
+        /// Optional rendezvous when this endpoint sends EOF to its peer.
+        on_eof: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     impl ScriptedConn {
         fn with_script(bytes: &[u8]) -> Self {
             Self {
                 to_read: Arc::new(Mutex::new(bytes.iter().copied().collect())),
-                written: Arc::new(Mutex::new(Vec::new())),
+                ..Self::default()
             }
         }
         /// The bytes the proxy wrote to this endpoint.
@@ -1809,7 +1828,12 @@ mod tests {
         fn dup(&self) -> io::Result<Box<dyn Conn>> {
             Ok(Box::new(self.clone()))
         }
-        fn shutdown(&self, _how: Shutdown) -> io::Result<()> {
+        fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            if matches!(how, Shutdown::Both | Shutdown::Write) {
+                if let Some(hook) = &self.on_eof {
+                    hook();
+                }
+            }
             Ok(())
         }
         fn set_timeouts(&self, _dur: Duration) -> io::Result<()> {
@@ -2428,8 +2452,6 @@ mod tests {
     #[derive(Clone, Default)]
     struct Gate(Arc<(Mutex<(bool, usize)>, Condvar)>);
     impl Gate {
-        /// Park until released, first recording the arrival so a test can wait
-        /// for a worker to actually reach this phase.
         fn wait(&self) {
             let (m, cvar) = &*self.0;
             let mut state = m.lock().unwrap();
@@ -2626,6 +2648,266 @@ mod tests {
         assert!(
             evidence.refused_hosts.contains(&"evil.test".to_string()),
             "the denial decided before the pause must be in the frozen evidence: {evidence:?}"
+        );
+    }
+
+    /// Teardown after a denied response sent EOF used to count a forced abort
+    /// while the worker was still returning from its own socket shutdown.
+    #[test]
+    fn completed_denial_is_not_a_shutdown_abort() {
+        let gate = Gate::default();
+        let client = ScriptedConn::with_script(b"CONNECT denied.test:443 HTTP/1.1\r\n\r\n");
+        let closer = ConnCloser::new(Box::new(client.clone()));
+        let worker_client = ScriptedConn {
+            on_eof: Some(gate.as_hook()),
+            ..client.clone()
+        };
+        let shared = Shared::new(1);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let env = ConnEnv {
+                    policy: &HostPolicy::new([] as [String; 0]),
+                    connector: &FailingConnector,
+                    resolver: &StdResolver,
+                    sink: &NullSink,
+                };
+                run_worker(
+                    Box::new(worker_client),
+                    &env,
+                    &shared.evidence,
+                    &closer,
+                    &ConnHooks::default(),
+                )
+            });
+            gate.wait_arrived(1);
+            closer.close_all();
+            gate.release();
+            tally_join(&shared, worker.join());
+        });
+        assert!(client.written_str().starts_with("HTTP/1.1 403"));
+        let evidence = lock(&shared.evidence);
+        assert_eq!(evidence.completed, 1);
+        assert_eq!(evidence.shutdown_aborts, 0);
+    }
+
+    /// The first signal decides whether the sweep interrupted the write.
+    #[derive(Default)]
+    struct BlockedWrite {
+        arrived: OnceLock<()>,
+        shutdown_result: OnceLock<Result<(), &'static str>>,
+        interruptions: AtomicUsize,
+    }
+
+    impl BlockedWrite {
+        fn write(&self) -> io::Result<usize> {
+            let _ = self.arrived.set(());
+            self.shutdown_result.wait().map_err(io::Error::other)?;
+            self.interruptions.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn shutdown(&self, how: Shutdown) {
+            if how == Shutdown::Both {
+                let _ = self.shutdown_result.set(Ok(()));
+            }
+        }
+
+        fn sweep_returned(&self) {
+            let _ = self.shutdown_result.set(Err("sweep missed shutdown(Both)"));
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct BlockedStatusClient {
+        request: ScriptedConn,
+        writing: Arc<BlockedWrite>,
+    }
+
+    impl Read for BlockedStatusClient {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.request.read(bytes)
+        }
+    }
+
+    impl Write for BlockedStatusClient {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.writing.write()
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Conn for BlockedStatusClient {
+        fn dup(&self) -> io::Result<Box<dyn Conn>> {
+            Ok(Box::new(self.clone()))
+        }
+        fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            self.writing.shutdown(how);
+            Ok(())
+        }
+        fn set_timeouts(&self, _: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A sweep before the first status byte is written must count one abort.
+    #[test]
+    fn interrupted_status_write_counts_as_an_abort() {
+        let client = BlockedStatusClient {
+            request: ScriptedConn::with_script(b"CONNECT denied.test:443 HTTP/1.1\r\n\r\n"),
+            ..Default::default()
+        };
+        let closer = ConnCloser::new(client.dup().unwrap());
+        let shared = Shared::new(1);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let env = ConnEnv {
+                    policy: &HostPolicy::new([] as [String; 0]),
+                    connector: &FailingConnector,
+                    resolver: &StdResolver,
+                    sink: &NullSink,
+                };
+                run_worker(
+                    Box::new(client.clone()),
+                    &env,
+                    &shared.evidence,
+                    &closer,
+                    &ConnHooks::default(),
+                )
+            });
+            client.writing.arrived.wait();
+            closer.close_all();
+            client.writing.sweep_returned();
+            tally_join(&shared, worker.join());
+        });
+        assert_eq!(
+            client.writing.interruptions.load(Ordering::SeqCst),
+            1,
+            "the status writer missed shutdown(Both)"
+        );
+        let ev = lock(&shared.evidence);
+        assert_eq!(ev.completed, 1);
+        assert_eq!(
+            ev.shutdown_aborts, 1,
+            "the sweep interrupted the first status write"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct BlockedUploadOrigin {
+        writing: Arc<BlockedWrite>,
+    }
+
+    impl Read for BlockedUploadOrigin {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.writing.arrived.wait();
+            Ok(0) // Origin half-closed its response while upload is outstanding.
+        }
+    }
+    impl Write for BlockedUploadOrigin {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes == b"body" {
+                return self.writing.write();
+            }
+            Ok(bytes.len()) // HTTP request headers.
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Conn for BlockedUploadOrigin {
+        fn dup(&self) -> io::Result<Box<dyn Conn>> {
+            Ok(Box::new(self.clone()))
+        }
+        fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            self.writing.shutdown(how);
+            Ok(())
+        }
+        fn set_timeouts(&self, _: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Connector for BlockedUploadOrigin {
+        fn connect(&self, _: SocketAddr) -> io::Result<Box<dyn Conn>> {
+            self.dup()
+        }
+    }
+
+    fn assert_interrupted_upload_counts(request: &[u8]) {
+        let (at_eof, eof) = mpsc::sync_channel(0);
+        let origin = BlockedUploadOrigin::default();
+        let client = ScriptedConn::with_script(request);
+        let closer = ConnCloser::new(Box::new(client.clone()));
+        let worker_client = ScriptedConn {
+            on_eof: Some(Arc::new(move || at_eof.send(()).unwrap())),
+            ..client
+        };
+        let shared = Shared::new(1);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let env = ConnEnv {
+                    policy: &HostPolicy::new(["ok.test".to_string()]),
+                    resolver: &FixedResolver("127.0.0.1:9".parse().unwrap()),
+                    connector: &origin,
+                    sink: &NullSink,
+                };
+                run_worker(
+                    Box::new(worker_client),
+                    &env,
+                    &shared.evidence,
+                    &closer,
+                    &ConnHooks::default(),
+                )
+            });
+            eof.recv().unwrap(); // Down-copy ended only after the upload entered origin.write.
+            assert_eq!(origin.writing.interruptions.load(Ordering::SeqCst), 0);
+            assert!(!worker.is_finished());
+            closer.close_all();
+            origin.writing.sweep_returned();
+            tally_join(&shared, worker.join());
+        });
+        assert_eq!(
+            origin.writing.interruptions.load(Ordering::SeqCst),
+            1,
+            "the blocked upload writer missed shutdown(Both)"
+        );
+        let ev = lock(&shared.evidence);
+        assert_eq!(ev.completed, 1);
+        assert_eq!(
+            ev.shutdown_aborts, 1,
+            "the sweep interrupted the pending origin write"
+        );
+    }
+
+    /// A CONNECT upload blocked in an origin write still needs the sweep after client EOF.
+    #[test]
+    fn interrupted_connect_upload_counts_as_an_abort() {
+        assert_interrupted_upload_counts(b"CONNECT ok.test:443 HTTP/1.1\r\n\r\nbody");
+    }
+
+    /// A forwarded POST body can also outlive the origin response and need a forced close.
+    #[test]
+    fn interrupted_http_upload_counts_as_an_abort() {
+        assert_interrupted_upload_counts(
+            b"POST http://ok.test/ HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody",
+        );
+    }
+
+    /// A sweep and the worker can race. Once finish returns an outcome,
+    /// a competing claim must never change what the join will report.
+    #[test]
+    fn first_connection_outcome_wins() {
+        let closer = ConnCloser::new(Box::new(ScriptedConn::default()));
+        let first = thread::scope(|s| {
+            s.spawn(|| closer.close_all());
+            closer.finish()
+        });
+        assert_eq!(
+            closer.finish(),
+            first,
+            "the first outcome must survive the sweep"
         );
     }
 

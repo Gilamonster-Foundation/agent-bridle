@@ -13,8 +13,6 @@ use std::ffi::{OsStr, OsString};
 use std::io::BufReader;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
-#[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
 #[cfg(feature = "carried-coreutils")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -85,8 +83,9 @@ fn inspect_image_with_fallback(pid: i32) -> Result<ImageIdentityState, String> {
 }
 
 /// Receive and authenticate the one core-framed Brush worker request on fd 0.
-pub(crate) fn receive_worker_request<P: DeserializeOwned>(
-) -> Result<TrustedWorkerRequest<P>, String> {
+pub(crate) fn receive_worker_request_with_endpoint<P: DeserializeOwned>(
+    needs_endpoint: impl FnOnce(&P) -> bool,
+) -> Result<(TrustedWorkerRequest<P>, Option<UnixStream>), String> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         return Err(
@@ -138,13 +137,22 @@ pub(crate) fn receive_worker_request<P: DeserializeOwned>(
         if trusted_worker_frame_digest(&challenge, &body) != expected_digest {
             return Err("worker authority frame digest mismatch".to_string());
         }
-        let request = decode_trusted_worker_request(&body)?;
+        let request: TrustedWorkerRequest<P> = decode_trusted_worker_request(&body)?;
+        let endpoint = if needs_endpoint(request.payload()) {
+            Some(
+                agent_bridle_core::receive_control_endpoint(&stream).map_err(|error| {
+                    format!("receive delegated worker control endpoint: {error}")
+                })?,
+            )
+        } else {
+            None
+        };
         stream
             .write_all(&TRUSTED_WORKER_ACK)
             .and_then(|()| stream.flush())
             .map_err(|error| format!("acknowledge worker authority frame: {error}"))?;
         retire_worker_stdin()?;
-        Ok(request)
+        Ok((request, endpoint))
     }
 }
 
@@ -390,55 +398,79 @@ fn prepare_receiver(stream: &UnixStream) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn recv_exact_frame(stream: &UnixStream, bytes: &mut [u8]) -> Result<FrameCredentials, String> {
-    use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, UnixCredentials};
-    use std::io::IoSliceMut;
-
-    let expected_len = bytes.len();
-    let (received_len, credentials) = {
-        let mut iov = [IoSliceMut::new(bytes)];
-        let mut cmsgspace = nix::cmsg_space!(UnixCredentials);
-        let message = recvmsg::<()>(
-            stream.as_raw_fd(),
-            &mut iov,
-            Some(&mut cmsgspace),
-            MsgFlags::MSG_WAITALL,
-        )
-        .map_err(|error| format!("receive authenticated control frame: {error}"))?;
-        let mut credentials = None;
-        for control in message
-            .cmsgs()
-            .map_err(|error| format!("decode control-frame credentials: {error}"))?
-        {
-            if let ControlMessageOwned::ScmCredentials(seen) = control {
-                if credentials.replace(seen).is_some() {
-                    return Err("control frame carried duplicate credentials".to_string());
-                }
-            }
-        }
-        (message.bytes, credentials)
-    };
-    if received_len != expected_len {
-        return Err(format!(
-            "authenticated control frame was truncated ({} of {} bytes)",
-            received_len, expected_len
-        ));
-    }
-    let credentials =
-        credentials.ok_or_else(|| "control frame carried no SCM_CREDENTIALS".to_string())?;
-    Ok(FrameCredentials {
-        pid: credentials.pid(),
-        uid: credentials.uid(),
+/// Enable per-message credentials before the peer writes its handshake.
+pub(crate) fn prepare_broker_receiver(stream: &UnixStream) -> agent_bridle_core::ToolResult<()> {
+    prepare_receiver(stream).map_err(|error| {
+        agent_bridle_core::ToolError::denied(format!("broker RPC socket prepare receiver: {error}"))
     })
 }
 
-#[cfg(target_os = "macos")]
+/// Read the handshake. Linux pins its message credentials for later reads.
+/// macOS checks the selected server endpoint's peer PID and audit token.
+pub(crate) fn read_broker_peer(
+    stream: &mut agent_bridle_core::ControlSocket<'_>,
+    bytes: &mut [u8],
+) -> agent_bridle_core::ToolResult<u32> {
+    use agent_bridle_core::ToolError;
+    let credentials = read_credentials(stream, bytes).map_err(|error| {
+        ToolError::denied(format!("broker RPC socket read peer handshake: {error}"))
+    })?;
+    #[cfg(target_os = "linux")]
+    let pid = {
+        if credentials.uid != nix::unistd::getuid().as_raw() {
+            return Err(ToolError::denied(
+                "broker writer has a different user identity",
+            ));
+        }
+        credentials.pid
+    };
+    #[cfg(target_os = "macos")]
+    let pid = {
+        let _ = credentials;
+        let pid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
+            .map_err(|error| crate::broker_codec::broker_io("LOCAL_PEERPID", error.into()))?;
+        let token = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerToken)
+            .map_err(|error| crate::broker_codec::broker_io("LOCAL_PEERTOKEN", error.into()))?;
+        // audit_token: auid,euid,egid,ruid,rgid,pid,asid,pidversion.
+        if token.val[1] != nix::unistd::geteuid().as_raw() || token.val[5] != pid as u32 {
+            return Err(ToolError::denied("broker writer audit identity mismatch"));
+        }
+        pid
+    };
+    u32::try_from(pid).map_err(|_| ToolError::denied("invalid broker writer PID"))
+}
+
+/// Preserve syscall metadata before contextual wrappers turn an I/O error into text.
+pub(crate) fn io_diagnostic(operation: &str, error: std::io::Error) -> String {
+    format!(
+        "{operation}: {error} (kind={:?}, raw_os_error={:?})",
+        error.kind(),
+        error.raw_os_error(),
+    )
+}
+
 fn recv_exact_frame(stream: &UnixStream, bytes: &mut [u8]) -> Result<FrameCredentials, String> {
-    (&*stream)
-        .read_exact(bytes)
-        .map_err(|error| format!("receive authenticated control frame: {error}"))?;
-    Ok(FrameCredentials {})
+    read_credentials(&mut agent_bridle_core::ControlSocket::new(stream), bytes)
+}
+
+fn read_credentials(
+    stream: &mut agent_bridle_core::ControlSocket<'_>,
+    bytes: &mut [u8],
+) -> Result<FrameCredentials, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let (pid, uid, _) = stream
+            .read_sender(bytes)
+            .map_err(|error| io_diagnostic("receive authenticated control frame", error))?;
+        Ok(FrameCredentials { pid, uid })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        stream
+            .read_exact(bytes)
+            .map_err(|error| io_diagnostic("receive authenticated control frame", error))?;
+        Ok(FrameCredentials {})
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

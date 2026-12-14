@@ -72,7 +72,7 @@ use crate::Scope;
 /// imitate; a caller that decides anything on the mode reads this instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildIsolation {
-    /// Every private mechanism was installed before the program ran.
+    /// The relay released the payload and the launcher validated its member handles.
     Private,
     /// Private setup was declined or failed before exec; the child ran under both
     /// deny-all floors and never entered a namespace.
@@ -117,6 +117,8 @@ pub struct ConfinedChild {
     /// The effective build isolation; `None` unless the child was spawned
     /// under `ChildNetworkPolicy::PrivateBuild` on Linux.
     pub build_isolation: Option<BuildIsolation>,
+    /// Build-mode diagnostic, including attached binds, for the caller to present.
+    pub build_banner: Vec<u8>,
     /// The private build's PID namespace, `Some` exactly when
     /// `build_isolation` is `Private`. `child` is then the relay, outside the
     /// namespace. Dropping this kills every process in the namespace, so keep
@@ -148,6 +150,8 @@ pub struct ManagedSpawn {
     /// engaged one. The receiver owns it and **must** finalize it with
     /// [`crate::ProxyHandle::shutdown_and_join`] before publishing a terminal.
     pub proxy: Option<crate::net_proxy::ProxyHandle>,
+    /// Build-mode diagnostic, including attached binds, for the caller to present.
+    pub build_banner: Vec<u8>,
     /// The private build's PID namespace, as on [`ConfinedChild`]. The
     /// receiver keeps it until the execution is quiescent.
     #[cfg(target_os = "linux")]
@@ -172,6 +176,8 @@ pub struct SandboxedWorkerChild {
     pub mechanism: ConfinementMechanism,
     /// The worker's effective build isolation, as on [`ConfinedChild`].
     pub build_isolation: Option<BuildIsolation>,
+    /// Build-mode diagnostic, including attached binds, for the caller to present.
+    pub build_banner: Vec<u8>,
     /// The worker's PID namespace, as on [`ConfinedChild`]. In a private build
     /// the worker is the namespace's payload, which authentication checks.
     #[cfg(target_os = "linux")]
@@ -221,33 +227,36 @@ impl SandboxedWorkerChild {
 
     /// Authenticate the worker, send one authority-bearing request, and then
     /// delegate one separate Unix stream endpoint on the same take-once channel,
-    /// before the worker's ACK. The payload must tell the worker to expect it.
-    /// The control channel is still closed after that ACK: the worker never
-    /// sends requests on it. The captured caveats and strength floor are unchanged.
+    /// before reading the worker's ACK. The payload must instruct the worker
+    /// to receive the endpoint before acknowledging the frame. The bootstrap
+    /// channel closes after the ACK.
     ///
     /// `Ok` means the worker acknowledged the frame, not that it took the
     /// endpoint. On `Err` the worker may still hold a working endpoint (for
     /// example after an invalid or late ACK), so the caller must close or
     /// disable the endpoint's peer.
     ///
-    /// Staged: every worker spawn records its control channel as audited stdio
-    /// (ADR 0015 E7), on the premise that no descriptor crosses it. This stays
-    /// crate-private until broker activation can update that posture and the
-    /// ADR together.
+    /// The spawn must have opted into [`SandboxedWorker::allow_control_endpoint`].
+    /// This records unaudited stdin before admission (ADR 0015 E9). Calling
+    /// this on an ordinary worker refuses before touching its control stream.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "attach awaits broker activation and an ADR 0015 amendment"
-        )
-    )]
-    pub(crate) fn send_payload_with_control_channel<T: Serialize>(
+    pub fn send_payload_with_control_channel<T: Serialize>(
         &mut self,
         payload: &T,
         channel: std::os::unix::net::UnixStream,
         timeout: Duration,
     ) -> ToolResult<()> {
+        if self
+            .control
+            .as_ref()
+            .map_err(|gone| ToolError::denied(*gone))?
+            .mode
+            != WorkerControlMode::DelegateEndpoint
+        {
+            return Err(ToolError::denied(
+                "control endpoint was not declared at spawn",
+            ));
+        }
         self.authenticate(timeout)?;
         let mut control = std::mem::replace(
             &mut self.control,
@@ -260,12 +269,12 @@ impl SandboxedWorkerChild {
 
 /// The supervisor-owned end of a trusted worker's private control channel.
 ///
-/// The stream and authority are intentionally private. Callers can only send a
-/// non-authority payload through [`SandboxedWorkerChild::send_payload`]. No
-/// endpoint crosses this channel until broker activation amends ADR 0015 E7:
-/// the attach, `send_payload_with_control_channel`, is crate-private and staged.
+/// The stream, the captured authority and the spawn-time permission to
+/// delegate an endpoint stay private through authentication and the ACK.
 #[derive(Debug)]
 struct TrustedWorkerControl {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mode: WorkerControlMode,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     hello: Option<(u32, [u8; 32])>,
     #[cfg(target_os = "linux")]
@@ -494,6 +503,16 @@ fn pid_namespace_ids(status: &str) -> ToolResult<Vec<u32>> {
         ));
     }
     Ok(ids)
+}
+
+/// Parse the innermost PID from kernel status read in the caller's namespace.
+/// This translates a kernel-attested process; it does not authenticate a report.
+#[cfg(target_os = "linux")]
+pub fn nspid_innermost(status: &str) -> ToolResult<u32> {
+    pid_namespace_ids(status)?
+        .last()
+        .copied()
+        .ok_or_else(|| ToolError::denied("empty PID namespace translation"))
 }
 
 /// Read the PID of a visible, unreaped process from its pidfd's
@@ -769,9 +788,8 @@ pub enum ConfinedStdio {
     /// happens to drop its own end; no ordering between the two is assumed or
     /// required. It cannot be an ongoing XPC-style network deputy because the
     /// protocol riding it has no worker→host request at all, let alone one
-    /// that performs I/O. No endpoint crosses it either: the staged attach,
-    /// `SandboxedWorkerChild::send_payload_with_control_channel`, stays
-    /// crate-private until broker activation amends E7. Constructible only by
+    /// that performs I/O. A worker configured for endpoint delegation uses
+    /// [`Self::Other`] instead (ADR 0015 E9). Constructible only by
     /// [`SandboxedWorker::spawn_supported`] via [`WorkerControlHandle::new`]
     /// (private to this module, round-2 review item 3 — narrower than merely
     /// crate-private), so no other caller, in this crate or outside it, can
@@ -788,6 +806,24 @@ pub enum ConfinedStdio {
     WorkerOutput(WorkerOutputHandle),
     /// Any other descriptor: inherited, a redirected file, a raw or dup'd fd.
     Other(Stdio),
+}
+
+/// Selected before admission and retained on the private bootstrap control.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerControlMode {
+    PayloadOnly,
+    DelegateEndpoint,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl WorkerControlMode {
+    fn stdin(self, fd: std::os::fd::OwnedFd) -> ConfinedStdio {
+        match self {
+            Self::PayloadOnly => ConfinedStdio::WorkerControl(WorkerControlHandle::new(fd)),
+            Self::DelegateEndpoint => ConfinedStdio::Other(Stdio::from(fd)),
+        }
+    }
 }
 
 /// Opaque owner of the trusted-worker control descriptor, constructible only
@@ -1439,33 +1475,19 @@ impl ConfinedCommand {
             };
 
             after_apply();
-            let spawned = cmd.spawn();
             #[cfg(target_os = "linux")]
-            let (child, build_isolation, build_namespace) = match preparation {
+            let (child, build_isolation, build_namespace, build_banner) = match preparation {
                 Some(prepared) => {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    // The first child failed in namespace setup BEFORE exec.
-                    // Retry only that failure, once, with both deny-all floors.
-                    let retry = matches!(&spawned, Err(error) if error.raw_os_error()
-                        == Some(agent_bridle_fdguard::build_isolation::RETRY_DENY_ALL));
-                    let mut child = if retry {
-                        prepared.fallback.store(true, Relaxed);
-                        cmd.spawn()
-                    } else {
-                        spawned
-                    }?;
-                    // The hook holds this process's copy of the report sender.
-                    drop(cmd);
-                    let isolation = BuildIsolation::from_fallback(prepared.fallback.load(Relaxed));
-                    let namespace = BuildNamespace::from_spawn(&mut child, isolation, prepared.report)?;
-                    (child, Some(isolation), namespace)
+                    let (child, namespace, banner) = BuildNamespace::spawn(cmd, prepared, BuildNamespace::receive)?;
+                    let isolation = BuildIsolation::from_fallback(namespace.is_none());
+                    (child, Some(isolation), namespace, banner)
                 }
-                None => (spawned?, None, None),
+                None => (cmd.spawn()?, None, None, Vec::new()),
             };
             #[cfg(not(target_os = "linux"))]
-            let (child, build_isolation) = {
+            let (child, build_isolation, build_banner) = {
                 let _ = preparation;
-                (spawned?, None)
+                (cmd.spawn()?, None, Vec::new())
             };
             Ok(ConfinedChild {
                 child,
@@ -1476,6 +1498,7 @@ impl ConfinedCommand {
                 admitted: apply_admitted.admitted_body().cloned(),
                 mechanism: apply_admitted.mechanism(),
                 build_isolation,
+                build_banner,
                 #[cfg(target_os = "linux")]
                 build_namespace,
             })
@@ -1543,6 +1566,7 @@ impl ConfinedCommand {
             sandbox_kind,
             fence_id,
             admitted,
+            build_banner,
             #[cfg(target_os = "linux")]
             build_namespace,
             ..
@@ -1553,6 +1577,7 @@ impl ConfinedCommand {
             sandbox_kind,
             fence_id,
             admitted,
+            build_banner,
             proxy,
             #[cfg(target_os = "linux")]
             build_namespace,
@@ -1593,6 +1618,8 @@ impl TrustedWorkerKind {
 pub struct SandboxedWorker {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     kind: TrustedWorkerKind,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    control_mode: WorkerControlMode,
     sandbox_policy: Arc<SandboxPolicy>,
     read_only_resources: Vec<PathBuf>,
     held_read_roots: Vec<crate::HeldReadRoot>,
@@ -1611,12 +1638,25 @@ impl SandboxedWorker {
         Self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             kind: TrustedWorkerKind::Brush,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            control_mode: WorkerControlMode::PayloadOnly,
             sandbox_policy: Arc::new(SandboxPolicy::default()),
             read_only_resources: Vec::new(),
             held_read_roots: Vec::new(),
             temporary_env: Vec::new(),
             private_build_scratch: Vec::new(),
         }
+    }
+
+    /// Allow one connected Unix endpoint to cross the authenticated bootstrap.
+    /// Admission counts stdin as unaudited even if the caller later sends
+    /// only a payload. A Seatbelt network floor requiring the E7 witness
+    /// therefore refuses before the worker starts (ADR 0015 E9).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[must_use]
+    pub fn allow_control_endpoint(mut self) -> Self {
+        self.control_mode = WorkerControlMode::DelegateEndpoint;
+        self
     }
 
     /// Carry build directory controls (including PATH and tool homes) into pre-exec
@@ -1785,9 +1825,7 @@ impl SandboxedWorker {
             .args([flag, kind])
             .env("AGENT_BRIDLE_WORKER_NONCE", nonce)
             .current_dir(cwd)
-            .stdin(ConfinedStdio::WorkerControl(WorkerControlHandle::new(
-                std::os::fd::OwnedFd::from(child_control),
-            )))
+            .stdin(self.control_mode.stdin(child_control.into()))
             .stdout(ConfinedStdio::WorkerOutput(child_stdout))
             .stderr(ConfinedStdio::WorkerOutput(child_stderr))
             .new_process_group()
@@ -1822,9 +1860,11 @@ impl SandboxedWorker {
             sandbox_kind: confined.sandbox_kind,
             mechanism: confined.mechanism,
             build_isolation: confined.build_isolation,
+            build_banner: confined.build_banner,
             #[cfg(target_os = "linux")]
             build_namespace: confined.build_namespace,
             control: Ok(TrustedWorkerControl {
+                mode: self.control_mode,
                 hello: None,
                 #[cfg(target_os = "linux")]
                 image,
@@ -2663,6 +2703,8 @@ mod tokio_spawn {
         /// The OS-level sandbox actually applied to the child — the honest record
         /// (mirrors [`ConfinedChild::sandbox_kind`](super::ConfinedChild)).
         pub sandbox_kind: SandboxKind,
+        /// Build-mode diagnostic for presentation beside the stderr stream.
+        pub build_banner: Vec<u8>,
         stdin: Option<pipe::Sender>,
         stdout: Option<pipe::Receiver>,
         stderr: Option<pipe::Receiver>,
@@ -2824,6 +2866,7 @@ mod tokio_spawn {
 
             let ConfinedChild {
                 mut child,
+                build_banner,
                 sandbox_kind,
                 #[cfg(target_os = "linux")]
                 build_namespace,
@@ -2854,6 +2897,7 @@ mod tokio_spawn {
 
             Ok(ConfinedTokioChild {
                 sandbox_kind,
+                build_banner,
                 stdin,
                 stdout,
                 stderr,
@@ -3368,6 +3412,24 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidns_translation_parses_only_complete_positive_coordinates() {
+        assert_eq!(nspid_innermost("NSpid: 42\n").unwrap(), 42);
+        assert_eq!(nspid_innermost("Name: worker\nNSpid:\t42\t2\n").unwrap(), 2);
+        for status in [
+            "",
+            "NSpid:",
+            "NSpid: 42 0",
+            "NSpid: 0 2",
+            "NSpid: -1",
+            "NSpid: wrong 2",
+            "NSpid: 42\nNSpid: 2",
+        ] {
+            assert!(nspid_innermost(status).is_err(), "{status:?}");
+        }
+    }
+
     /// Model a procfs mount for the launcher's PID namespace.
     #[cfg(target_os = "linux")]
     #[test]
@@ -3441,6 +3503,7 @@ mod tests {
             (image.dev(), image.ino())
         };
         TrustedWorkerControl {
+            mode: WorkerControlMode::PayloadOnly,
             hello: None,
             #[cfg(target_os = "linux")]
             image,
@@ -3654,9 +3717,13 @@ mod tests {
                     crate::ChildNetworkPolicy::LandlockOnly,
                 ),
                 build_isolation: None,
+                build_banner: Vec::new(),
                 #[cfg(target_os = "linux")]
                 build_namespace: None,
-                control: Ok(hello_control(host)),
+                control: Ok(TrustedWorkerControl {
+                    mode: WorkerControlMode::DelegateEndpoint,
+                    ..hello_control(host)
+                }),
             };
             if endpoint_first {
                 assert!(spawned
@@ -3680,6 +3747,19 @@ mod tests {
                 );
             }
             spawned.child.wait().unwrap();
+        }
+    }
+
+    /// The same declaration that permits a later attach must remove E7 credit
+    /// at admission, including when no endpoint is eventually sent.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn endpoint_declaration_controls_stdin_audit() {
+        let ordinary = SandboxedWorker::brush();
+        let delegated = SandboxedWorker::brush().allow_control_endpoint();
+        for (worker, audited) in [(ordinary, true), (delegated, false)] {
+            let fd = std::fs::File::open("/dev/null").unwrap().into();
+            assert_eq!(worker.control_mode.stdin(fd).is_audited(), audited);
         }
     }
 
@@ -3719,6 +3799,7 @@ mod tests {
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
             build_isolation: None,
+            build_banner: Vec::new(),
             #[cfg(target_os = "linux")]
             build_namespace: None,
             control: Ok(control),
@@ -3727,6 +3808,15 @@ mod tests {
         // Before its peer closes: macOS refuses SO_RCVTIMEO on a socket whose
         // peer is gone (EINVAL).
         supervisor.set_read_timeout(Some(timeout)).unwrap();
+        let (undeclared, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let refusal = spawned
+            .send_payload_with_control_channel(&"endpoint wanted", undeclared, timeout)
+            .unwrap_err();
+        assert!(
+            refusal.to_string().contains("not declared at spawn"),
+            "{refusal}"
+        );
+        spawned.control.as_mut().unwrap().mode = WorkerControlMode::DelegateEndpoint;
         spawned
             .send_payload_with_control_channel(&"endpoint wanted", endpoint, timeout)
             .unwrap();
@@ -3981,6 +4071,7 @@ mod tests {
         };
         let captured = test_fence(SandboxKind::Landlock);
         let control = TrustedWorkerControl {
+            mode: WorkerControlMode::PayloadOnly,
             // Inject the verified hello: this test is about authority freezing
             // and consumption. The `worker_hello_*` tests cover kernel identity,
             // with injected facts and on the real kernel (Linux).
@@ -4001,6 +4092,7 @@ mod tests {
                 crate::ChildNetworkPolicy::LandlockOnly,
             ),
             build_isolation: None,
+            build_banner: Vec::new(),
             #[cfg(target_os = "linux")]
             build_namespace: None,
             control: Ok(control),

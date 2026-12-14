@@ -11,7 +11,8 @@ default:
     @just --list
 
 # Full local gate — fmt + clippy (zero warnings) + tests, across the feature
-# matrix. This is what the pre-push hook and CI both run.
+# matrix, plus the pre-push and publish-check regressions. The hook runs this
+# recipe. Linux CI runs its checks as separate steps.
 #
 # Landlock kernel-enforcement proofs (agent-bridle#74): a local run may
 # legitimately SKIP them when the kernel lacks Landlock. CI sets
@@ -25,6 +26,8 @@ default:
 # `seatbelt_impl` module only compiles on macOS, so run `just check` on a Mac to
 # exercise it.
 check:
+    bash scripts/test-pre-push-deletions.sh
+    bash scripts/test-publish-check.sh
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo clippy --workspace --all-targets --no-default-features -- -D warnings
@@ -241,51 +244,39 @@ cov-ci:
     fi
     exit "$status"
 
-# Publishability gate for the externally-consumed crate (ADR 0008). Fails if a
-# change makes `agent-bridle-core` unpublishable — a git dependency, or a
-# path-only required dep with no version — which would silently strand
-# out-of-tree consumers (e.g. newt-agent). `--dry-run` never uploads;
-# `--allow-dirty` so it runs regardless of working-tree state.
-#
-# HOOK PARITY: this recipe is run by .githooks/pre-push AND mirrored by the
-# "Publishability gate" step in .github/workflows/ci.yml. When editing it,
-# update both.
+# Publishability gate for agent-bridle-core (ADR 0008). Keep the registry
+# dry-run and verify that both workspace tarballs compile together.
+# HOOK PARITY: .githooks/pre-push and the Linux step in .github/workflows/ci.yml
+# both run this recipe. The package jobs in ci.yml and release.yml restore a
+# Cargo cache whose default save filters omit fdguard's extracted sources.
+# A developer's persistent Cargo cache can retain them across worktree edits.
 publish-check:
     #!/usr/bin/env bash
-    set -uo pipefail
-    err="$(mktemp)"
-    trap 'rm -f "${err}"' EXIT
-    if cargo publish --dry-run --allow-dirty -p agent-bridle-core 2>"${err}"; then
-        cat "${err}" >&2
-        exit 0
+    set -euo pipefail
+    workspace=$PWD
+    CDPATH='' cd -P -- "${TMPDIR:-/tmp}" >/dev/null
+    export TMPDIR=$PWD
+    run_dir=$(mktemp -d bridle-publish.XXXXXXXXXX)
+    # Stay in the parent so cleanup still addresses our directory if its
+    # caller-supplied path is renamed or a symlink is repointed during Cargo.
+    trap 'rm -rf -- "./$run_dir"' EXIT
+    # Cargo keys the fdguard extraction by the local registry's path. Isolate
+    # that path and the build outputs even if build.build-dir is configured.
+    export CARGO_TARGET_DIR="$TMPDIR/$run_dir/target"
+    export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+    workspace_cargo() (cd -- "$workspace" && cargo "$@")
+    err="$run_dir/publish.stderr"
+    status=0
+    workspace_cargo publish --dry-run --allow-dirty -p agent-bridle-core 2>"$err" || status=$?
+    cat "$err" >&2
+    # A lockstep bump can precede fdguard's release. The local registry
+    # supplies it for verification. Other publish errors still fail the gate.
+    if (( status != 0 )) && ! grep -qiE 'no matching package named|failed to select a version for the requirement' "$err"; then
+        exit "$status"
     fi
-    cat "${err}" >&2
-    # A lockstep version bump ALWAYS lands in this state: the workspace has moved
-    # to the new version, and the internal dependency (agent-bridle-fdguard) does
-    # not exist on crates.io at that version yet, because it is published by the
-    # release job — first, in topological order — only after the tag. Failing here
-    # would block every version bump, and the only ways out would be to skip the
-    # gate or to publish one crate early from a branch. The latter is what left
-    # `agent-bridle-fdguard 0.8.0-rc.2` on crates.io as an orphan with no matching
-    # tag or release.
-    #
-    # Passing here unchecked would hide an unpublishable crate until the release,
-    # so package both crates together instead: cargo resolves core's fdguard
-    # requirement to the fdguard package it just built, and compiles each packaged
-    # crate from its own tarball.
-    #
-    # PIPELINE PARITY: `.github/workflows/release.yml` and the publishability gate
-    # in `.github/workflows/ci.yml` recognize this exact error class and run the
-    # same `cargo package`, so the local gate and the pipelines agree about what
-    # it means.
-    if grep -qiE 'no matching package named|failed to select a version for the requirement' "${err}"; then
-        echo "publish-check: an INTERNAL dependency is not on crates.io at the workspace version yet (a lockstep bump)." >&2
-        echo "publish-check: packaging agent-bridle-fdguard and agent-bridle-core together instead." >&2
-        # Not `exec`: the EXIT trap must still remove "${err}".
-        cargo package --allow-dirty --locked -p agent-bridle-fdguard -p agent-bridle-core
-        exit $?
-    fi
-    exit 1
+    # A successful registry dry-run can also use a previously published
+    # fdguard. Core's exact requirement selects the matching local tarball.
+    workspace_cargo package --allow-dirty --locked -p agent-bridle-fdguard -p agent-bridle-core
 
 # Build the PyO3 extension into an isolated throwaway venv and run the Python
 # (Pillar A) tests (#71) — the leash invariant from the language it's published

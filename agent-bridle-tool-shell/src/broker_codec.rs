@@ -1,4 +1,4 @@
-//! Private checked framing extracted from the vendored broker transport.
+//! Private checked framing for the broker transport.
 //! Content identity is the canonical MerkleNode CID, including causal parents.
 //! This module performs no peer authentication, I/O setup, or host callbacks.
 
@@ -9,11 +9,12 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
 const MAX_FRAME: usize = 1024 * 1024;
-const MAX_PAYLOAD: usize = MAX_FRAME / 2;
+pub(super) const MAX_PAYLOAD: usize = MAX_FRAME / 2;
 
-/// Version 1 has no role tag. Host-side `read_request` requires empty parents,
-/// `error: None` and `endpoint: false`. A reply links to the request CID as its
-/// only parent, checked by `verify_frame` after `read_frame`.
+/// Version 1 has no role tag. Host-side `read_request` requires empty parents
+/// and `error: None`. A request with `endpoint: true` announces exactly one
+/// process handle after the frame. A reply links to the request CID as its only
+/// parent, checked by `verify_frame` after `read_frame`.
 ///
 /// Beyond the common CID/version/challenge/parent checks, there is no reply-role
 /// validator: payload, error and endpoint combinations are unrestricted within
@@ -25,26 +26,26 @@ pub(super) struct Body {
     /// Wire schema version, included in the hashed body. Writers emit 1;
     /// `verify_frame` and `read_request` refuse every other value without
     /// negotiation. `read_frame` alone only decodes and does not check it.
-    version: u8,
+    pub(super) version: u8,
     /// Expected 32-byte exchange challenge; the codec keeps no replay state.
     #[serde(with = "serde_bytes")]
-    challenge: Vec<u8>,
+    pub(super) challenge: Vec<u8>,
     /// Opaque request or reply bytes; only requests have a 512 KiB payload cap.
     #[serde(with = "serde_bytes")]
-    payload: Vec<u8>,
+    pub(super) payload: Vec<u8>,
     /// Reply-only peer-supplied failure text (`None` means no reported failure).
     /// The codec neither interprets nor logs it and adds no separate text bound.
-    error: Option<String>,
-    /// Reply-only announcement that a Unix stream descriptor follows the frame
-    /// in a separate transfer; the codec neither receives nor validates it.
-    endpoint: bool,
+    pub(super) error: Option<String>,
+    /// Announces one descriptor in a separate transfer after the frame.
+    /// Requests carry a process handle and replies carry a Unix stream.
+    pub(super) endpoint: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Frame {
-    id: ContentId,
-    node: MerkleNode<Body>,
+    pub(super) id: ContentId,
+    pub(super) node: MerkleNode<Body>,
 }
 
 pub(super) fn make_frame(
@@ -122,10 +123,9 @@ pub(super) fn write_frame(stream: &mut impl Write, frame: &Frame) -> ToolResult<
     Ok(())
 }
 
-/// Reads bytes from any `Read`; a Unix-socket transport MUST receive every frame
-/// fragment with descriptor-aware `recvmsg`, a full-sized control buffer, and
-/// refusal of attached rights, because a plain read can install peer-supplied
-/// descriptors on platforms such as macOS.
+/// Reads bytes from any `Read`. The broker transport supplies a reader that
+/// receives each Unix socket fragment with `recvmsg` and a full control buffer,
+/// owns any attached descriptors, and refuses the fragment if it carries rights.
 pub(super) fn read_frame(stream: &mut impl Read) -> ToolResult<Frame> {
     let mut length = [0; 4];
     stream
@@ -151,7 +151,7 @@ pub(super) fn read_frame(stream: &mut impl Read) -> ToolResult<Frame> {
 pub(super) fn read_request(stream: &mut impl Read, challenge: &[u8]) -> ToolResult<Frame> {
     let request = read_frame(stream)?;
     verify_frame(&request, challenge, BTreeSet::new())?;
-    if request.node.payload().error.is_some() || request.node.payload().endpoint {
+    if request.node.payload().error.is_some() {
         return Err(ToolError::denied("invalid broker request role"));
     }
     if request.node.payload().payload.len() > MAX_PAYLOAD {

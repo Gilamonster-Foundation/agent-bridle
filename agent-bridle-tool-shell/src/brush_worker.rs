@@ -22,6 +22,10 @@ use crate::output_observer::OutputEmitter;
 
 pub(crate) const WORKER_FLAG: &str = "--agent-bridle-worker";
 pub(crate) const WORKER_KIND: &str = "brush";
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) type WorkerEndpoint = std::os::unix::net::UnixStream;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) type WorkerEndpoint = ();
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkerPayload {
@@ -30,6 +34,11 @@ pub(crate) struct WorkerPayload {
     path: String,
     env: BTreeMap<String, String>,
     max_output: usize,
+    #[serde(default)]
+    pub(crate) broker: bool,
+    /// Host-supplied directory of the real developer tools.
+    #[serde(default)]
+    launcher_image_dir: Option<std::path::PathBuf>,
 }
 
 impl WorkerPayload {
@@ -46,14 +55,22 @@ impl WorkerPayload {
             path,
             env,
             max_output,
+            broker: false,
+            launcher_image_dir: None,
         }
+    }
+
+    /// Carry the host's developer-tool directory to the worker.
+    pub(crate) fn with_launcher_image_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.launcher_image_dir = dir;
+        self
     }
 }
 
 /// Serve exactly one Brush request and return the process exit status.
 pub(crate) fn main() -> i32 {
     match receive_request() {
-        Ok((payload, cx)) => run(payload, cx),
+        Ok((payload, cx, endpoint)) => run(payload, cx, endpoint),
         Err(error) => {
             let response = WorkerResponse::failure(error);
             match write_pre_start_terminal(&mut std::io::stdout().lock(), &response) {
@@ -67,10 +84,19 @@ pub(crate) fn main() -> i32 {
     }
 }
 
-fn receive_request() -> Result<(WorkerPayload, ToolContext), String> {
+fn receive_request() -> Result<(WorkerPayload, ToolContext, Option<WorkerEndpoint>), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let (request, endpoint): (TrustedWorkerRequest<WorkerPayload>, _) =
+        crate::private_control::receive_worker_request_with_endpoint(|payload: &WorkerPayload| {
+            payload.broker
+        })
+        .map_err(|error| format!("trusted worker authentication failed: {error}"))?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let request: TrustedWorkerRequest<WorkerPayload> =
         crate::private_control::receive_worker_request()
             .map_err(|error| format!("trusted worker authentication failed: {error}"))?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let endpoint = None;
     if !request.has_supported_version() {
         return Err("unsupported worker protocol version".to_string());
     }
@@ -86,10 +112,10 @@ fn receive_request() -> Result<(WorkerPayload, ToolContext), String> {
     let cx = authority
         .authorize(&WorkerTool)
         .map_err(|error| format!("worker authorization failed: {error}"))?;
-    Ok((payload, cx))
+    Ok((payload, cx, endpoint))
 }
 
-fn run(request: WorkerPayload, cx: ToolContext) -> i32 {
+fn run(request: WorkerPayload, cx: ToolContext, endpoint: Option<WorkerEndpoint>) -> i32 {
     // Bounds are validated BEFORE anything is emitted: an unreasonable
     // `max_output` is refused rather than silently turned into an unbounded cap
     // by saturating arithmetic.
@@ -104,8 +130,19 @@ fn run(request: WorkerPayload, cx: ToolContext) -> i32 {
 
     let sink: DenialSink = Arc::new(Mutex::new(Vec::new()));
     let cancel = Arc::new(AtomicBool::new(false));
-    let interceptor =
-        CaveatInterceptor::new(cx, Arc::clone(&sink)).with_cancel(Arc::clone(&cancel));
+    let interceptor = CaveatInterceptor::new(cx, Arc::clone(&sink))
+        .with_cancel(Arc::clone(&cancel))
+        .with_launcher_image_dir(request.launcher_image_dir.clone());
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let interceptor = match endpoint {
+        Some(endpoint) => {
+            interceptor.with_broker(Arc::new(crate::broker_runtime::WorkerBroker::new(endpoint)))
+        }
+        None => interceptor,
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = endpoint;
 
     // One emitter owns the whole frame sequence, so the shell engine's live
     // output and the terminal cannot interleave out of order or race a second

@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
+#[path = "common/probe_report.rs"]
+mod probe_report;
+
+use probe_report::parse_probe_report;
+
 use agent_bridle_fdguard as guard;
 
 /// Every errno from 0 to 4095, plus errors without an OS code, pins the exact refusal set.
@@ -278,6 +283,15 @@ fn install(cmd: &mut Command, guard: Guard) {
 
 /// Re-run this binary on the entrypoint under `guard`; `true` if the child saw `fd` open.
 fn child_sees(fd: libc::c_int, guard: Guard) -> bool {
+    child_sees_report(fd, child_sees_reported(fd, guard))
+}
+
+/// The child's stdout, exit status, and stderr after its exit status and
+/// completion marker passed.
+fn child_sees_reported(
+    fd: libc::c_int,
+    guard: Guard,
+) -> (String, std::process::ExitStatus, String) {
     let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
     cmd.args([
         "--exact",
@@ -288,18 +302,42 @@ fn child_sees(fd: libc::c_int, guard: Guard) -> bool {
     ])
     .env(PROBE_ENV, fd.to_string())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     install(&mut cmd, guard);
     let out = cmd.output().expect("run the probe child");
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
-        text.contains("PROBE_DONE"),
-        "{guard:?}: the child did not report:\n{text}"
+        out.status.success() && text.contains("PROBE_DONE"),
+        "{guard:?}: expected a successful probe and PROBE_DONE ({}).\nstdout:\n{text}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
-    text.contains(&format!("FDPROBE {fd} open"))
+    (
+        text,
+        out.status,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
-/// An inheritable duplicate of `file`, placed 32 above every descriptor open now so that the
+/// Parse the child's report for the requested `fd`; `true` if the child saw it open.
+/// A report the parser rejects fails the test with the child's exit status and
+/// both streams, never passes silently.
+fn child_sees_report(
+    fd: libc::c_int,
+    reported: (String, std::process::ExitStatus, String),
+) -> bool {
+    let (text, status, stderr) = reported;
+    parse_probe_report(&text, &[fd])
+        .unwrap_or_else(|err| {
+            panic!(
+                "incomplete probe report ({err}) ({status}).\nstdout:\n{text}\nstderr:\n{stderr}"
+            )
+        })
+        .get(&fd)
+        .is_some_and(Option::is_some)
+}
+
+/// An inheritable duplicate of `file`, placed at least 32 above the sampled maximum so that the
 /// child's own start-up cannot take its number.
 fn place_ambient(file: &File) -> libc::c_int {
     let highest = std::fs::read_dir("/dev/fd")
@@ -314,46 +352,20 @@ fn place_ambient(file: &File) -> libc::c_int {
         })
         .max()
         .unwrap_or(2);
-    let target = highest + 32;
-    // The fixture needs headroom the product code does not. Under a lowered soft limit
-    // (`ulimit -n 32`) placing the descriptor fails, which would read as a guard defect.
-    if let Some(soft) = soft_fd_limit() {
-        assert!(
-            u64::try_from(target).is_ok_and(|t| t < soft),
-            "this fixture needs a free descriptor at {target}, but the soft \
-             RLIMIT_NOFILE is {soft}; raise it (ulimit -n) to run this suite"
-        );
-    }
-    // SAFETY: `fcntl` and `dup2` on descriptor numbers; the target is checked free first, and
-    // `dup2` leaves the new descriptor inheritable.
-    unsafe {
-        assert_eq!(
-            libc::fcntl(target, libc::F_GETFD),
-            -1,
-            "fd {target} must be free"
-        );
-        assert!(
-            libc::dup2(file.as_raw_fd(), target) >= 0,
-            "dup2 to {target}"
-        );
-        assert_eq!(libc::fcntl(target, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
-    }
-    target
-}
-
-/// The soft `RLIMIT_NOFILE` limit, or `None` if it is unlimited.
-fn soft_fd_limit() -> Option<u64> {
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `getrlimit` writes only into the stack struct above.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) },
-        0,
-        "getrlimit"
+    let minimum = highest + 32;
+    // SAFETY: F_DUPFD allocates a fresh inheritable duplicate of the open file.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, minimum) };
+    assert!(
+        fd >= 0,
+        "fixture needs a free fd at or above {minimum} (check ulimit -n): {}",
+        io::Error::last_os_error()
     );
-    (lim.rlim_cur != libc::RLIM_INFINITY).then_some(lim.rlim_cur)
+    // SAFETY: reading the flags of the duplicate this fixture owns.
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+        0
+    );
+    fd
 }
 
 /// Grounds the guard's refusal contract with a real child: an unguarded control inherits
