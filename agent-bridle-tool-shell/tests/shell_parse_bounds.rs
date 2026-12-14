@@ -55,8 +55,8 @@ fn shape(name: &str, n: usize) -> String {
         "arithmetic-sum" => format!("echo $(( 1{} ))", r("+1", n)),
         "arithmetic-ternary" => format!("echo $(( {}1{} ))", r("1?", n), r(":1", n)),
         "declared-index" => format!("declare 'a[{}1]=1'", r("!", n)),
-        "assigned-index" => format!("a[{}1]=1", r("- ", n)),
-        "substring-offset" => format!("echo ${{x:{}1}}", r("- ", n)),
+        "assigned-index" => format!("a[{}1]=1", r("+-", n)),
+        "substring-offset" => format!("echo ${{x: {}1}}", r("- ", n)),
         other => panic!("unknown shape {other}"),
     }
 }
