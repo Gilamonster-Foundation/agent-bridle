@@ -79,22 +79,17 @@ impl BrokerClient {
         timeout: Duration,
         process: Option<BorrowedFd<'_>>,
     ) -> ToolResult<RpcReply> {
-        if payload.len() > MAX_PAYLOAD {
-            return Err(ToolError::denied(
-                "broker request exceeds its bounded payload budget",
-            ));
-        }
+        let start = Instant::now();
         #[cfg(target_os = "macos")]
         if process.is_some() {
             return Err(ToolError::denied(
                 "process handle delegation is unavailable on this platform",
             ));
         }
-        let deadline = Instant::now()
+        let (local, remote) = create_rpc_pair(payload.len(), UnixStream::pair)?;
+        let deadline = start
             .checked_add(timeout)
             .ok_or_else(|| ToolError::denied("broker timeout exceeds the monotonic clock range"))?;
-        let (local, remote) =
-            UnixStream::pair().map_err(|error| broker_io("create pair", error))?;
         let mut rpc = ControlSocket::until(&local, deadline);
         crate::private_control::prepare_broker_receiver(&local)?;
         ControlSocket::until(&self.endpoint, deadline)
@@ -141,6 +136,18 @@ impl BrokerClient {
             endpoint,
         })
     }
+}
+
+fn create_rpc_pair(
+    payload_len: usize,
+    create: impl FnOnce() -> std::io::Result<(UnixStream, UnixStream)>,
+) -> ToolResult<(UnixStream, UnixStream)> {
+    if payload_len > MAX_PAYLOAD {
+        return Err(ToolError::denied(
+            "broker request exceeds its bounded payload budget",
+        ));
+    }
+    create().map_err(|error| broker_io("create pair", error))
 }
 
 fn read_server_hello(
