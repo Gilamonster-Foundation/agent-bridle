@@ -11,7 +11,7 @@ default:
     @just --list
 
 # Full local gate — fmt + clippy (zero warnings) + tests, across the feature
-# matrix. This is what the pre-push hook and CI both run.
+# matrix. The hook runs this recipe. Linux CI runs its checks as separate steps.
 #
 # Landlock kernel-enforcement proofs (agent-bridle#74): a local run may
 # legitimately SKIP them when the kernel lacks Landlock. CI sets
@@ -248,14 +248,19 @@ cov-ci:
 # out-of-tree consumers (e.g. newt-agent). `--dry-run` never uploads;
 # `--allow-dirty` so it runs regardless of working-tree state.
 #
-# HOOK PARITY: this recipe is run by .githooks/pre-push AND mirrored by the
-# "Publishability gate" step in .github/workflows/ci.yml. When editing it,
-# update both.
+# HOOK PARITY: .githooks/pre-push and the Linux publishability step in
+# .github/workflows/ci.yml both run this recipe.
 publish-check:
     #!/usr/bin/env bash
     set -euo pipefail
-    err="$(mktemp)"
-    trap 'rm -f "${err}"' EXIT
+    run_dir=$(cd "${TMPDIR:-/tmp}" && mktemp -d "$PWD/bridle-publish.XXXXXXXXXX")
+    trap 'rm -rf -- "$run_dir"' EXIT
+    # Cargo keys the extracted dependency by the local registry's path. Give
+    # both the registry and the compiler fresh directories, including when
+    # build.build-dir is configured separately from the final target directory.
+    export CARGO_TARGET_DIR="$run_dir/target"
+    export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+    err="$run_dir/publish.stderr"
     if cargo publish --dry-run --allow-dirty -p agent-bridle-core 2>"${err}"; then
         cat "${err}" >&2
         exit 0
@@ -275,23 +280,13 @@ publish-check:
     # requirement to the fdguard package it just built, and compiles each packaged
     # crate from its own tarball.
     #
-    # PIPELINE PARITY: `.github/workflows/release.yml` and the publishability gate
-    # in `.github/workflows/ci.yml` recognize this exact error class and run the
-    # same `cargo package`, so the local gate and the pipelines agree about what
-    # it means. CI runners start clean. Only the local gate needs to discard
-    # source and build artifacts Cargo reuses for the same package version.
+    # CI runs this recipe. CI and release package jobs restore a Cargo cache
+    # that filters registry extractions and workspace build artifacts on save.
+    # CI run 49206733591 restored it, then unpacked and compiled fdguard for core.
+    # release.yml also verifies both packages on this resolver error.
     if grep -qiE 'no matching package named|failed to select a version for the requirement' "${err}"; then
         echo "publish-check: an INTERNAL dependency is not on crates.io at the workspace version yet (a lockstep bump)." >&2
         echo "publish-check: packaging agent-bridle-fdguard and agent-bridle-core together instead." >&2
-        pkgid="$(cargo pkgid -p agent-bridle-core)"
-        version="${pkgid##*#}"
-        version="${version##*@}"
-        src="${CARGO_HOME:-$HOME/.cargo}/registry/src"
-        debug="${CARGO_TARGET_DIR:-target}/debug"
-        rm -rf -- "$src"/-*/agent-bridle-{fdguard,core}-"$version" \
-            "$debug"/.fingerprint/*agent*bridle*fdguard* \
-            "$debug"/deps/*agent*bridle*fdguard*
-        # Not `exec`: the EXIT trap must still remove "${err}".
         cargo package --allow-dirty --locked -p agent-bridle-fdguard -p agent-bridle-core
         exit $?
     fi
