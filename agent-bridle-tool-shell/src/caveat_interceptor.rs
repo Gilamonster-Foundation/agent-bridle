@@ -396,12 +396,12 @@ impl CaveatInterceptor {
 
 /// The real tool to start instead of `program`, when `program` is a platform
 /// locator stub (Apple's `/usr/bin/git`, `python3`, ...): the same-named tool in
-/// `dir`, the host's own selected developer directory.
+/// `dir`, the host's directory of real developer tools (on macOS, the `usr/bin`
+/// of the selected developer directory). A relative `dir` gives no tool.
 ///
 /// A stub only locates and re-execs the selected toolchain's tool, and inside the
-/// kernel fence it cannot: it needs a per-user cache and a helper the fence
-/// hides, so every absolute-path call failed while a bare name, resolved through
-/// the host's PATH to the real tool, worked. Nothing here is a fixed path: the
+/// kernel fence it often cannot: it needs a per-user cache, and sometimes
+/// `xcodebuild`, that the fence may hide. Nothing here is a fixed path: the
 /// stub is recognised by `is_launcher` (its Mach-O imports), the directory is
 /// host policy, and the image must be a regular file that is neither the stub nor
 /// another launcher. `permitted` is the exec grant, so a session that did not
