@@ -20,13 +20,14 @@ const MAX_INSPECTION_DEPTH: usize = 32;
 /// that does not memoize, so each failed alternative parses again everything
 /// nested in it, and parse time multiplies with each level of nesting.
 /// Measured in a debug build, a level costs about 2x for `${`, `$[` and
-/// `$((`, 3x for `{`, and 14 to 20x for a subscript. Each open frame weighs
-/// about twice the log2 of its factor, and a string whose open frames ever
-/// weigh more than this is refused before it is parsed; at the limit a parse
-/// takes milliseconds. `$(` and a `(` group do not multiply, but each level
-/// recurses: 200 unclosed `$(` in a here-document, 200 groups in an
-/// arithmetic expansion, or 4,000 in a command substitution overflow a 2 MiB
-/// stack. Each weighs 2, so none nests more than 10 deep.
+/// `$((`, 3x for `{` in brace expansion, and 14 to 20x for a subscript. Each
+/// open frame weighs about twice the log2 of its factor, and a string whose
+/// open frames ever weigh more than this is refused before it is parsed; at
+/// the limit a parse takes milliseconds. `$(` and a `(` group do not
+/// multiply, but each level recurses: 200 unclosed `$(` in a here-document,
+/// 200 groups in an arithmetic expansion or a substring offset, or 4,000 in a
+/// command substitution overflow a 2 MiB stack. Each weighs 2, so none nests
+/// more than 10 deep.
 const MAX_NESTING_WEIGHT: usize = 20;
 
 /// A stable, serializable, flattened inventory of a shell command's source.
@@ -330,11 +331,10 @@ pub(crate) fn parse_shell_program(
 ) -> Result<Program, ShellInspectionError> {
     let tokens = brush_parser::tokenize_str_with_options(source, &options.tokenizer_options())
         .unwrap_or_default();
-    for token in &tokens {
+    for (position, token) in tokens.iter().enumerate() {
         if let Token::Word(text, _) = token {
-            let index = text.trim_start_matches(|c: char| c == '_' || c.is_ascii_alphanumeric());
-            if index.len() < text.len() && index.starts_with('[') {
-                ensure_nesting_is_bounded(index, Reading::Arithmetic)?;
+            if !is_here_document_body(&tokens, position) {
+                ensure_index_nesting_is_bounded(text)?;
             }
         }
     }
@@ -343,15 +343,36 @@ pub(crate) fn parse_shell_program(
         .map_err(|error| ShellInspectionError::new(format!("malformed shell syntax: {error}")))
 }
 
+/// Bound the nesting of the array index that `text` starts with, as in
+/// `a[…]=1`, before brush-parser reads that index as arithmetic.
+fn ensure_index_nesting_is_bounded(text: &str) -> Result<(), ShellInspectionError> {
+    let index = text.trim_start_matches(|c: char| c == '_' || c.is_ascii_alphanumeric());
+    if index.len() < text.len() && index.starts_with('[') {
+        ensure_nesting_is_bounded(index, Reading::Index)?;
+    }
+    Ok(())
+}
+
+/// A word before an empty token is a here-document body before its end tag.
+fn is_here_document_body(tokens: &[Token], position: usize) -> bool {
+    tokens
+        .get(position + 1)
+        .map(Token::location)
+        .is_some_and(|next| next.start.index == next.end.index)
+}
+
 /// How brush-parser reads the text it is about to parse.
 #[derive(Clone, Copy)]
 enum Reading {
-    /// A shell word: quotes delimit text, and `{` can open a brace expression.
+    /// A shell word: quotes delimit text. The word grammar never nests `{`.
     Word,
+    /// A word that brace expansion reads too, where `{` nests.
+    Braces,
     /// A here-document body or a parameter operand: top-level quotes are text.
     HereDocument,
-    /// An array index: `[` opens a subscript and `(` a group.
-    Arithmetic,
+    /// An assignment's array index, from its `[` to the `]` that closes it:
+    /// `[` opens a subscript and `(` a group.
+    Index,
 }
 
 /// Refuse `text` before brush-parser parses it if its nesting could make the
@@ -391,9 +412,15 @@ fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellIn
     use Frame::{Arithmetic, Brace, Command, Double, Parameter, Quote, Single};
 
     let base = match reading {
-        Reading::Word => Brace,
+        Reading::Word | Reading::Braces => Brace,
         Reading::HereDocument => Double,
-        Reading::Arithmetic => Arithmetic,
+        Reading::Index => Arithmetic,
+    };
+    // A `{` frame still opens in a word, so its `}` cannot close a `${`.
+    let brace_weight = if matches!(reading, Reading::Braces) {
+        3
+    } else {
+        0
     };
     let bytes = text.as_bytes();
     // Each open frame, with the byte that closes it and its weight.
@@ -411,6 +438,9 @@ fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellIn
             if closing && byte == close {
                 open.pop();
                 weight -= frame_weight;
+                if open.is_empty() && matches!(reading, Reading::Index) {
+                    break;
+                }
                 continue;
             }
         }
@@ -433,9 +463,10 @@ fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellIn
             (b'"', _) if code => Some((Double, b'"', 0, 1)),
             (b'`', _) if !matches!(context, Single | Quote) => Some((Quote, b'`', 0, 1)),
             (b'[', _) if within(&[Parameter, Arithmetic]) => Some((Arithmetic, b']', 8, 1)),
-            (b'(', _) if within(&[Arithmetic]) => Some((Arithmetic, b')', 2, 1)),
+            // A parameter's substring offset and length are arithmetic.
+            (b'(', _) if within(&[Parameter, Arithmetic]) => Some((Arithmetic, b')', 2, 1)),
             (b'(', _) if within(&[Command]) => Some((Command, b')', 2, 1)),
-            (b'{', _) if within(&[Brace]) => Some((Brace, b'}', 3, 1)),
+            (b'{', _) if within(&[Brace]) => Some((Brace, b'}', brace_weight, 1)),
             _ => None,
         };
         if let Some((frame, close, frame_weight, length)) = opened {
@@ -715,6 +746,16 @@ fn inspect_simple_command(
                 CommandPrefixOrSuffixItem::Word(word)
                 | CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
                     inspect_word_constructs(word, true, options, depth, constructs, warnings)?;
+                    // Brush reads a suffix `name[i]=v` as an assignment for
+                    // its declaration builtins: these five, and `builtin`,
+                    // refused above. An empty alias would make any suffix
+                    // one, so `alias` is refused above too.
+                    if matches!(
+                        resolved_program.as_deref(),
+                        Some("declare" | "typeset" | "local" | "readonly" | "export")
+                    ) {
+                        ensure_declared_index_is_static(item, word, options)?;
+                    }
                     argv.push(word.value.clone());
                     argv_words.push(word);
                 }
@@ -778,7 +819,8 @@ fn inspect_non_argv_item(
                 (&assignment.name, &assignment.value),
                 (AssignmentName::VariableName(_), AssignmentValue::Scalar(_))
             );
-            inspect_word_constructs(word, braces, options, depth, constructs, warnings)
+            inspect_word_constructs(word, braces, options, depth, constructs, warnings)?;
+            ensure_assignment_index_is_static(&assignment.name)
         }
         CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
             redirects.push(inspect_redirect(
@@ -789,6 +831,51 @@ fn inspect_non_argv_item(
         CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => Err(ShellInspectionError::new(
             "process substitution is not yet represented by the stable inspection projection",
         )),
+    }
+}
+
+/// Brush expands an assigned element's index as a word, then evaluates the
+/// result as arithmetic, which expands it again, braces included. So the
+/// index must be static arithmetic, as a `${a[…]}` subscript must, and hold
+/// no `~`: the first expansion turns `~0`, `~+0` or `~-0` into the working
+/// directory, and the second runs any `$(…)` in its name.
+fn ensure_assignment_index_is_static(name: &AssignmentName) -> Result<(), ShellInspectionError> {
+    match name {
+        AssignmentName::ArrayElementName(_, index) if index.contains('~') => {
+            Err(ShellInspectionError::new(
+                "array subscript in an assignment cannot contain `~`: Brush can expand it to the \
+                 working directory, then expand that path again as arithmetic",
+            ))
+        }
+        AssignmentName::ArrayElementName(_, index) => {
+            ensure_static_arithmetic_expression(index, "array subscript in an assignment")
+        }
+        AssignmentName::VariableName(_) => Ok(()),
+    }
+}
+
+/// Checks a declaration builtin's argument that assigns an array element.
+/// Brush assigns only an assignment word, but bash's `declare`, `typeset`
+/// and `local` also assign a quoted word that reads `name[i]=v`, as in
+/// `declare 'a[$i]=1'`, and evaluate its index as arithmetic. A word that
+/// only expansion resolves, as in `declare "$x"` or a brace expansion, is
+/// not checked, though bash would evaluate that too.
+fn ensure_declared_index_is_static(
+    item: &CommandPrefixOrSuffixItem,
+    word: &Word,
+    options: &ParserOptions,
+) -> Result<(), ShellInspectionError> {
+    if let CommandPrefixOrSuffixItem::AssignmentWord(assignment, _) = item {
+        return ensure_assignment_index_is_static(&assignment.name);
+    }
+    let Ok(value) = static_shell_word(word, options) else {
+        return Ok(());
+    };
+    // Quotes hid this index from the word's scan.
+    ensure_index_nesting_is_bounded(&value)?;
+    match word::parse_scalar_assignment(&value, options) {
+        Ok(assignment) => ensure_assignment_index_is_static(&assignment.name),
+        Err(_) => Ok(()),
     }
 }
 
@@ -945,7 +1032,7 @@ fn ensure_brace_expansion_is_inert(
     if !word.contains(['$', '`']) || !may_contain_brace_expansion(word) {
         return Ok(());
     }
-    ensure_nesting_is_bounded(word, Reading::Word)?;
+    ensure_nesting_is_bounded(word, Reading::Braces)?;
     let has_expression = word::parse_brace_expansions(word, options).map_or(true, |pieces| {
         pieces.is_some_and(|pieces| {
             pieces
@@ -1504,10 +1591,8 @@ fn refuse_untiled_tokens(
         let brush_parser::Token::Word(_, span) = token else {
             continue;
         };
-        // A word before an empty token is a here-document body before its end
-        // tag: data, or inspected as written.
-        let next = tokens.get(index + 1).map(brush_parser::Token::location);
-        if next.is_some_and(|next| next.start.index == next.end.index) {
+        // A here-document body is data, or inspected as written.
+        if is_here_document_body(&tokens, index) {
             continue;
         }
         let written = text(span.start.index, span.end.index)?;
@@ -1612,8 +1697,17 @@ pub(crate) fn static_shell_word(
     word: &Word,
     options: &ParserOptions,
 ) -> Result<String, ShellInspectionError> {
-    ensure_nesting_is_bounded(&word.value, Reading::Word)?;
-    if may_contain_brace_expansion(&word.value)
+    // `{` nests only where brace expansion reads the word.
+    let braces = may_contain_brace_expansion(&word.value);
+    ensure_nesting_is_bounded(
+        &word.value,
+        if braces {
+            Reading::Braces
+        } else {
+            Reading::Word
+        },
+    )?;
+    if braces
         && word::parse_brace_expansions(&word.value, options)
             .map_err(|error| {
                 ShellInspectionError::new(format!(
@@ -1874,6 +1968,9 @@ fn unprojectable_program_reason(program: &str) -> Option<&'static str> {
             | "runuser"
             | "busybox"
             | "watch"
+            // Brush runs an alias's body in place of its name, and an empty
+            // body turns any suffix `name[i]=v` into an assignment.
+            | "alias"
     ) {
         return Some(
             "this dispatcher can select, construct, or evaluate another command that is absent \
@@ -2995,6 +3092,121 @@ mod tests {
         }
     }
 
+    /// Panics unless every `refuse` row is refused for its index and every
+    /// `approve` row is approved, listing each row that is not.
+    #[track_caller]
+    fn assert_index_verdicts(refuse: &[&str], approve: &[&str]) {
+        let approved: Vec<_> = refuse
+            .iter()
+            .filter(|source| {
+                !inspect_shell(source)
+                    .is_err_and(|error| error.message().contains("subscript in an assignment"))
+            })
+            .collect();
+        let refused: Vec<_> = approve
+            .iter()
+            .filter(|source| inspect_shell(source).is_err())
+            .collect();
+        assert!(
+            approved.is_empty() && refused.is_empty(),
+            "not refused for its index: {approved:#?}\nrefused: {refused:#?}"
+        );
+    }
+
+    /// Brush expands an assigned element's index as a word, then evaluates
+    /// the result as arithmetic, which expands it again, braces included.
+    /// Quotes, a variable or a tilde carry syntax past the first expansion:
+    /// `~0`, `~+0` and `~-0` become the working directory, whose name can
+    /// hold `$(…)`. Brush runs the payload in each of the first seven rows,
+    /// and in the four tilde rows in such a directory; `tests/brush_real.rs`
+    /// runs rows 1, 3, 4 and 7 and a tilde row. So an index must be static
+    /// arithmetic, as a `${a[…]}` subscript must, and hold no `~` anywhere:
+    /// Brush expands only a leading one, but `a[1+~0]=1` is refused too. The
+    /// last row reads runtime state. Before these fixes the inspector
+    /// approved every refused row.
+    #[test]
+    fn assignment_indexes_must_be_static_arithmetic() {
+        assert_index_verdicts(
+            &[
+                "payload='$(touch M)'; a['{$,}{payload@P}']=1",
+                r#"payload='$(touch M)'; a["{\$,}{payload@P}"]=1"#,
+                "x='{$,}(touch M)'; a[$x]=1",
+                "a['$(touch M)']=1",
+                "a['$(touch M)']=1 true",
+                "a['$(touch M)']+=1",
+                "x='$(touch M)'; a[$x]=1",
+                "a[~0]=1",
+                "a[~+0]=1",
+                "a[~-0]=1",
+                "a[~0/1]=1",
+                "a[1+~0]=1",
+                "a[i]=1",
+            ],
+            &["a[0]=1", "a[1+2*3]=x", "a[0]+=$x"],
+        );
+    }
+
+    /// Brush reads a suffix word shaped like `name[i]=v` as an assignment
+    /// for its declaration builtins: these five, and `builtin`, which the
+    /// inspector refuses. Brush decides on the expanded command word, so
+    /// `\declare` counts. An empty alias would make any suffix an
+    /// assignment, in Brush and in bash, so `alias` is refused too
+    /// (`aliases_fail_closed`). Any other command gets the word as a plain
+    /// argument, as HTTPie's nested JSON and curl's form arrays expect.
+    /// Brush expands a declared index once and reads it as an integer, but
+    /// bash evaluates it as arithmetic, even in a quoted `'a[i]=v'` that
+    /// Brush rejects as a name, so a declared index still gets the check.
+    #[test]
+    fn only_declaration_builtins_take_suffix_assignments() {
+        assert_index_verdicts(
+            &[
+                "declare a[$i]=1",
+                "typeset a[$i]=1",
+                "local a[$i]=1",
+                "readonly a[$i]=1",
+                "export a[$i]=1",
+                "declare a[~0]=1",
+                r"\declare a[$i]=1",
+                "declare 'a[$(touch M)]=1'",
+            ],
+            &[
+                "declare a[2]=b",
+                "declare 'a[2]=b'",
+                "echo a[i]=1",
+                "http POST example.org/users user[name]=bob",
+                "curl -d user[name]=bob -d user[email]=b@example.org https://example.org/u",
+            ],
+        );
+    }
+
+    /// With `expand_aliases` on, Brush runs an alias's body in place of its
+    /// name, and the inventory names only the alias. An empty alias leaves
+    /// no command word, so Brush, like bash, applies a suffix `name[i]=v` as
+    /// an assignment and expands its index twice. The inspector approved
+    /// each row, and Brush runs each payload; `tests/brush_real.rs` runs the
+    /// first. So `alias` is refused, as every function definition is.
+    #[test]
+    fn aliases_fail_closed() {
+        let approved: Vec<_> = [
+            "shopt -s expand_aliases; alias e=; e a['$(touch M)']=1",
+            "shopt -s expand_aliases; alias e='touch M'; e",
+            "shopt -s expand_aliases; alias echo=; echo a['$(touch M)']=1",
+        ]
+        .into_iter()
+        .filter(|source| {
+            !inspect_shell(source).is_err_and(|error| {
+                error
+                    .message()
+                    .starts_with("`alias` cannot be projected statically")
+            })
+        })
+        .collect();
+        assert!(
+            approved.is_empty(),
+            "not refused for `alias`: {approved:#?}"
+        );
+    }
+
     /// Brush expands a parameter expansion's operand words (a default, an
     /// alternative, an error message, a pattern, a replacement), so an
     /// expansion nested in one must fail the same checks as one at the top
@@ -3066,11 +3278,14 @@ mod tests {
     }
 
     /// brush-parser backtracks without memoizing, so parse time grows
-    /// exponentially with nesting. Before this fix each refused row but the
-    /// last three took 3 to 13 seconds in a debug build; the guard refuses
-    /// each before any parse. The last three recurse instead, and 200, 200
-    /// and 4,000 levels overflow a 2 MiB stack. The approved rows are the
-    /// deepest idioms found in real scripts.
+    /// exponentially with nesting. Before #557 each refused row but the last
+    /// five took 3 to 13 seconds in a debug build; the guard refuses each
+    /// before any parse. The last five recurse instead, and 200, 200, 4,000,
+    /// 200 and 200 levels overflow a 2 MiB stack without the guard; #557
+    /// missed the fourth, groups in a substring offset. In the fifth, quotes
+    /// hide a declared index from the word's scan, so the index is scanned
+    /// again once they are removed. The approved rows are the deepest idioms
+    /// found in real scripts.
     #[test]
     fn deep_nesting_is_refused_before_parsing() {
         let subscripts = format!("{}0{}", "${a[".repeat(5), "]}".repeat(5));
@@ -3086,6 +3301,8 @@ mod tests {
             format!("cat <<EOF\n{}\nEOF\n", "$(".repeat(11)),
             format!("echo $(({}1{}))", "(".repeat(10), ")".repeat(10)),
             format!("echo \"$( {}echo x{} )\"", "( ".repeat(10), " )".repeat(10)),
+            format!("echo ${{x:{}1{}}}", "(".repeat(10), ")".repeat(10)),
+            format!("declare 'a[{}1{}]=1'", "(".repeat(10), ")".repeat(10)),
         ] {
             let error = inspect_shell(&source).expect_err("deep nesting must fail closed");
             assert!(
@@ -3136,6 +3353,66 @@ mod tests {
         // `$((` weighs nothing but is no quote, so the closers after it close.
         let source = r#"echo "$((60 * 60))s: ${a[0]} ${a[1]}""#;
         inspect_shell(source).unwrap_or_else(|error| panic!("`{source}`: {error}"));
+        // The cost: after a quote inside a quoted `$(…)` nothing closes, so the
+        // reads after it add up. Reads that reach the limit are approved; one
+        // more is refused, as `echo "$(date '+%Y') ${a[0]} ${b[0]}"` is.
+        let reads = |n: usize| format!("echo \"$(date '+%Y') ${{a[0]}}{}\"", " ${v}".repeat(n));
+        inspect_shell(&reads(4)).unwrap_or_else(|error| panic!("{error}"));
+        let error = inspect_shell(&reads(5)).expect_err("one read past the limit");
+        assert!(error.message().contains("nests too deeply"), "{error}");
+    }
+
+    /// The scan skips three kinds of nesting that brush-parser does not
+    /// parse: it takes a here-document body whole, reads an assignment's
+    /// index only up to its `]`, and weighs `{` only where brace expansion
+    /// can read the word, since the word grammar never nests `{`. #557
+    /// refused each of these, the last as a dynamic `printf` format.
+    #[test]
+    fn nesting_that_brush_parser_does_not_parse_is_admitted() {
+        let refused: Vec<_> = [
+            "cat <<'EOF' > m.py\nmatrix[0] = [[[[1]]]]\nEOF\n",
+            "cat <<'EOF'\nx[0] = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]\nEOF\n",
+            "cat <<'EOF'\nx[[[0]]] = 1\nEOF\n",
+            "cfg[0]='[[[1,2],[3,4]]]'",
+            r#"kubectl patch deployment web -p '{"spec":{"template":{"spec":{"containers":[{"name":"web","resources":{"limits":{"memory":"1Gi"}}}]}}}}'"#,
+            "jq '{a:{b:{c:{d:{e:{f:{g:1}}}}}}}' data.json",
+            r#"p='{"a":{"b":{"c":{"d":{"e":{"f":{"g":1}}}}}}}'"#,
+            r#"printf '{"a":{"b":{"c":{"d":{"e":{"f":{"g":"%s"}}}}}}}\n' v"#,
+        ]
+        .into_iter()
+        .filter_map(|source| inspect_shell(source).err().map(|e| format!("{source:?}: {e}")))
+        .collect();
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
+    }
+
+    /// The weights of `{` (3) and a subscript (8) are pinned at the limit of
+    /// 20: in each pair the first source is approved and the second refused,
+    /// and one more or less for either weight flips a verdict. `{` weighs 3
+    /// only where brace expansion reads the word, as it reads these, which
+    /// hold `$x`. The pairs weigh 18 and 21, then 20 and 21.
+    #[test]
+    fn nesting_weights_are_pinned_at_the_limit() {
+        let braces = |n: usize| format!("echo $x{}b{}", "{a,".repeat(n), "}".repeat(n));
+        let operands = |n: usize| format!("{}${{a[0]}}{}", "${x:-".repeat(n), "}".repeat(n));
+        for (at_limit, past_limit) in [
+            (braces(6), braces(7)),
+            (
+                format!("echo {}", operands(5)),
+                format!("echo $x{{a,{}}}", operands(4)),
+            ),
+        ] {
+            inspect_shell(&at_limit).unwrap_or_else(|error| panic!("`{at_limit}`: {error}"));
+            let error = inspect_shell(&past_limit).expect_err("one level past the limit");
+            assert!(
+                error.message().contains("nests too deeply"),
+                "`{past_limit}`: {error}"
+            );
+        }
+        // Brace expansion reads a word that must be static, such as a
+        // command name, with or without a `$`.
+        let name = format!("{}b{}", "{a,".repeat(7), "}".repeat(7));
+        let error = inspect_shell(&name).expect_err("a command name past the limit");
+        assert!(error.message().contains("nests too deeply"), "{error}");
     }
 
     /// brush-parser unwraps an out-of-range increment in a brace sequence.
@@ -3154,6 +3431,21 @@ mod tests {
         let error = literal_shell_word("{1..2..99999999999999999999}")
             .expect_err("a parser panic must fail closed");
         assert!(error.message().contains("panicked"), "{error}");
+        // brush-parser's tokenizer unwraps a missing character on these
+        // (`tokenizer.rs`, lines 713, 722 and 845); #557 contained them.
+        for source in [
+            "<<E$(($(( ))\nE\n)\n",
+            "\"$(3<<EOF$(\t $[)])\n",
+            "${x:-$(<<E)\nE\n",
+        ] {
+            for error in [
+                inspect_shell(source).expect_err("a tokenizer panic must fail closed"),
+                crate::lower_named_host_root_command(source)
+                    .expect_err("a tokenizer panic must fail closed"),
+            ] {
+                assert!(error.message().contains("panicked"), "{source:?}: {error}");
+            }
+        }
         inspect_shell("echo still-usable").expect("the parser stays usable after a panic");
     }
 

@@ -72,10 +72,12 @@ fn async_caller_finalizes_off_the_reactor_and_orders_terminal_after_quiescence()
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut resp = String::new();
-    let _ = denied.read_to_string(&mut resp);
-    assert!(
-        resp.contains("403"),
-        "the denial must land before finalize starts: {resp:?}"
+    denied
+        .read_to_string(&mut resp)
+        .expect("read the denial through EOF before finalizing");
+    assert_eq!(
+        resp,
+        "HTTP/1.1 403 Forbidden\r\nContent-Length: 14\r\nConnection: close\r\n\r\n403 Forbidden\n"
     );
 
     let rt = tokio::runtime::Builder::new_current_thread()
