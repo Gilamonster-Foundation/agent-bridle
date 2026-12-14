@@ -2,11 +2,12 @@
 # agent-bridle pre-push hook — the local equivalent of CI gates.
 # A push consisting entirely of ref deletions skips the gates.
 #
-# PIPELINE PARITY: this hook mirrors .github/workflows/ci.yml AND
-# .github/workflows/security-audit.yml, via the `check-security` / `check` /
-# `check-windows` / `check-windows-cross` / `check-musl` / `publish-check` / `py-test` recipes in justfile. When editing the
-# security/lint/format/test/publish/python steps here, verify it still matches the CI
-# workflows and the justfile (HOOK PARITY rule). That includes the REQUIRE_*
+# PIPELINE PARITY: .github/workflows/ci.yml covers check, check-windows,
+# check-windows-cross, check-musl, publish-check and py-test.
+# .github/workflows/formal.yml mirrors check-formal and check-tla.
+# .github/workflows/security-audit.yml mirrors check-security.
+# Local gate: cov-ci checks coverage when cargo-llvm-cov is available.
+# Keep these gates and their justfile recipes in sync, including the REQUIRE_*
 # environment guards, not just the commands: a flag armed in the pipeline and not
 # here means the two gates test different properties. `check-windows` only does real work
 # on a Windows host (the AppContainer backend is Windows-only) and skips elsewhere.
@@ -42,16 +43,30 @@ set -euo pipefail
 # security gate's (agent-bridle#352 + #350).
 exec 1>&2
 
-saw_deletion=false
-saw_update=false
-while read -r _ local_sha _ _; do
-    if [[ $local_sha =~ ^0+$ ]]; then
-        saw_deletion=true
-    else
-        saw_update=true
-    fi
-done
-if [[ $saw_deletion == true && $saw_update == false ]]; then
+only_deletions() {
+    local LC_ALL=C format width record pattern saw_deletion=false
+    format=$(git rev-parse --show-object-format) || return 1
+    case $format in
+        sha1) width=40 ;;
+        sha256) width=64 ;;
+        *) return 1 ;;
+    esac
+    pattern="^\\(delete\\) 0{$width} (refs/[^ ]+) [0-9a-fA-F]{$width}$"
+    while IFS= read -r record; do
+        if [[ $record =~ $pattern ]] && git check-ref-format "${BASH_REMATCH[1]}"; then
+            saw_deletion=true
+        else
+            cat >/dev/null  # Drain the other ref updates before starting the gates.
+            return 1
+        fi
+    done
+    [[ $saw_deletion == true && $record == $'\r' ]]
+}
+
+# Bash read ignores NUL and cannot distinguish EOF from a read error. Map NUL
+# and CR to invalid field bytes ('?' and tab), then append one reserved CR only
+# on clean EOF. After an LF-terminated record the final read holds just that CR.
+if { LC_ALL=C tr '\000\r' '?\t' && printf '\r'; } | only_deletions; then
     echo "[pre-push] only ref deletions; skipping gates"
     exit 0
 fi
