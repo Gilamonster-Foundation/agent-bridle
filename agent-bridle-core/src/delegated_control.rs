@@ -227,9 +227,11 @@ impl ControlSocket<'_> {
         descriptor: BorrowedFd<'_>,
         check: impl Fn() -> io::Result<()>,
     ) -> ToolResult<()> {
-        let sent = self.send_marker_if(check, |socket, flags| {
-            send_marker(socket, descriptor, flags)
-        })?;
+        let sent = self.send_marker_at(
+            check,
+            |socket, flags| send_marker(socket, descriptor, flags),
+            std::time::Instant::now,
+        )?;
         if sent == 0 || sent > MARKER.len() {
             return Err(ToolError::denied(
                 "control endpoint transfer made no progress",

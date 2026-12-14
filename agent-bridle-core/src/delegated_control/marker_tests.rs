@@ -33,7 +33,7 @@ fn cancelled_reply_retry_leaves_no_endpoint() {
     let (endpoint, _peer) = UnixStream::pair().unwrap();
     let mut channel = ControlSocket::until(&sender, Instant::now() + Duration::from_secs(5));
     let cancelled = Cell::new(false);
-    let result = channel.send_marker_if(
+    let result = channel.send_marker_at(
         || {
             if cancelled.get() {
                 return Err(io::Error::other("invocation cancelled"));
@@ -52,6 +52,7 @@ fn cancelled_reply_retry_leaves_no_endpoint() {
             }
             sent
         },
+        Instant::now,
     );
     let received = receive_control_endpoint(&receiver);
     assert!(
@@ -104,4 +105,34 @@ fn bounded_marker_refuses_permanently_small_buffer() {
     assert!(matches!(result, Err(ToolError::Exec(e))
         if e.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error())));
     assert_eq!(attempts.get(), 1);
+}
+
+/// A successful caller check can consume the last instant before submission.
+#[test]
+fn marker_callback_expiry_prevents_submission() {
+    let (sender, _peer) = UnixStream::pair().unwrap();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(30);
+    let clock = Cell::new(start);
+    let submissions = Cell::new(0);
+    let mut channel = ControlSocket::until(&sender, deadline);
+    let result = channel.send_marker_at(
+        || {
+            assert!(clock.get() < deadline);
+            clock.set(deadline);
+            Ok(())
+        },
+        |_, _| {
+            submissions.set(submissions.get() + 1);
+            Ok(MARKER.len())
+        },
+        || clock.get(),
+    );
+    assert_eq!(clock.get(), deadline);
+    assert_eq!(
+        submissions.get(),
+        0,
+        "marker submitted after callback expiry"
+    );
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
 }

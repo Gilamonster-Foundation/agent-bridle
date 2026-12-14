@@ -124,23 +124,30 @@ impl<'a> ControlSocket<'a> {
         })
     }
 
-    pub(super) fn send_marker_if(
+    pub(super) fn send_marker_at(
         &mut self,
         check: impl Fn() -> io::Result<()>,
         mut send_marker: impl FnMut(&UnixStream, SendFlags) -> io::Result<usize>,
+        now: impl Fn() -> Instant,
     ) -> io::Result<usize> {
-        #[cfg(target_os = "macos")]
         let deadline = self.deadline;
+        let check = || {
+            check()?;
+            if let Some(deadline) = deadline {
+                remaining_until(deadline, now())?;
+            }
+            Ok::<_, io::Error>(())
+        };
         self.send(|socket, flags| {
             #[cfg(target_os = "macos")]
             if let Some(deadline) = deadline {
                 loop {
-                    remaining_until(deadline, Instant::now())?;
+                    remaining_until(deadline, now())?;
                     check()?;
                     match send_marker(socket, flags) {
                         Err(error) if marker_backpressure(socket, &error)? => {
                             // POLLOUT can stay set while the rights record cannot fit.
-                            let left = remaining_until(deadline, Instant::now())?;
+                            let left = remaining_until(deadline, now())?;
                             std::thread::sleep(left.min(Duration::from_millis(5)));
                         }
                         result => return result,
