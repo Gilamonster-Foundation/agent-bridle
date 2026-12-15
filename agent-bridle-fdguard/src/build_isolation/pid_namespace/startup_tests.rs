@@ -295,26 +295,23 @@ fn fallbacks_never_reach_a_sibling_threads_child() {
     let (sender, children) = std::sync::mpsc::channel();
     let (finish, finished) = std::sync::mpsc::channel::<()>();
     let sibling = std::thread::spawn(move || {
-        let child = Command::new("cat")
+        let mut child = Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let pid = child.id() as i32;
-        sender.send(child).unwrap();
+        sender.send((child.id(), child.stdin.take())).unwrap();
         finished.recv().unwrap();
-        // SAFETY: collects this thread's own child; no status is read.
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }
+        child.wait()
     });
-    let mut child = children.recv().unwrap();
-    let pid = child.id();
+    let (pid, input) = children.recv().unwrap();
     startup::kill_relay(libc::P_PID, pid).unwrap();
-    drop(child.stdin.take());
+    drop(input);
     // SAFETY: a zeroed siginfo is valid; WNOWAIT leaves the child waitable.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     check(unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) })
         .unwrap();
     let signaled = info.si_code != libc::CLD_EXITED;
-    startup::collect_relay(&mut child, libc::P_PIDFD, u32::MAX).unwrap();
+    startup::collect_relay(pid, libc::P_PIDFD, u32::MAX).unwrap();
     let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
     // SAFETY: as above.
     let collected = unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) } != 0;
@@ -322,7 +319,8 @@ fn fallbacks_never_reach_a_sibling_threads_child() {
     let reaped = sibling.join().unwrap();
     assert!(!signaled, "a fallback signaled another thread's child");
     assert!(!collected, "a fallback collected another thread's child");
-    assert_eq!(reaped, pid as i32);
+    // The owning thread still collects its child.
+    reaped.unwrap();
 }
 
 /// Refusal relinquishes the caller's Child even when raw waitid collected the relay.

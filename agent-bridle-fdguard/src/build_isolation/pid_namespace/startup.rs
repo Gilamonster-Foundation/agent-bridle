@@ -115,7 +115,7 @@ impl StartupReport {
 
     pub(super) fn released_with<T>(
         self,
-        mut relay: Child,
+        relay: Child,
         validate: impl FnOnce(OwnedFd, u32) -> io::Result<T>,
         open: impl FnOnce(&Self, u32) -> io::Result<[OwnedFd; 2]>,
     ) -> io::Result<(Child, OwnedFd, T)> {
@@ -125,7 +125,7 @@ impl StartupReport {
             // No descriptor could be received (for example EMFILE). Only the
             // just-spawned child of this thread may be waited for by number.
             Err(error) => {
-                return Self::cancel_and_collect(&self.control, &mut relay, libc::P_PID, pid, error)
+                return Self::cancel_and_collect(&self.control, pid, libc::P_PID, pid, error)
             }
         };
         let observed = with_waitable_relay(&fd, || Self::receive_status(pid, &fd, &receipt));
@@ -137,13 +137,8 @@ impl StartupReport {
             panic::catch_unwind(AssertUnwindSafe(|| validate(handles, pid))).unwrap_or_else(
                 |unwind| {
                     let error = io::Error::other("member validation panicked");
-                    let _ = Self::cancel_and_collect::<T>(
-                        control,
-                        &mut relay,
-                        libc::P_PIDFD,
-                        relay_fd,
-                        error,
-                    );
+                    let _ =
+                        Self::cancel_and_collect::<T>(control, pid, libc::P_PIDFD, relay_fd, error);
                     panic::resume_unwind(unwind)
                 },
             )
@@ -168,7 +163,7 @@ impl StartupReport {
                 })
             }),
             Ok(Decision::Collected(error)) => {
-                collect_relay(&mut relay, libc::P_PIDFD, relay_fd)?;
+                collect_relay(pid, libc::P_PIDFD, relay_fd)?;
                 return Err(error);
             }
             Err(error) => Err(error),
@@ -176,14 +171,14 @@ impl StartupReport {
         match validated {
             Ok(members) => Ok((relay, fd, members)),
             Err(error) => {
-                Self::cancel_and_collect(&self.control, &mut relay, libc::P_PIDFD, relay_fd, error)
+                Self::cancel_and_collect(&self.control, pid, libc::P_PIDFD, relay_fd, error)
             }
         }
     }
 
     fn cancel_and_collect<T>(
         control: &OwnedFd,
-        relay: &mut Child,
+        pid: u32,
         kind: libc::idtype_t,
         id: libc::id_t,
         error: io::Error,
@@ -196,8 +191,8 @@ impl StartupReport {
         {
             kill_relay(kind, id)?;
         }
-        collect_relay(relay, kind, id)?;
-        Self::confirm_collection(control, relay.id())?;
+        collect_relay(pid, kind, id)?;
+        Self::confirm_collection(control, pid)?;
         Err(error)
     }
 
@@ -314,17 +309,13 @@ fn collect(kind: libc::idtype_t, id: libc::id_t) -> io::Result<()> {
     }
 }
 
-/// Collect the relay by number when the wait by `kind` and `id` is refused:
-/// a refused wait must not drop the relay's only owner. Like every wait
-/// here, it takes only this thread's children: once a competing waiter
+/// Collect the relay by its number `pid` when the wait by `kind` and `id` is
+/// refused: a refused wait must not leave the relay uncollected. Like every
+/// wait here, it takes only this thread's children: once a competing waiter
 /// frees the relay's number, another thread's child can have it.
-pub(super) fn collect_relay(
-    relay: &mut Child,
-    kind: libc::idtype_t,
-    id: libc::id_t,
-) -> io::Result<()> {
+pub(super) fn collect_relay(pid: u32, kind: libc::idtype_t, id: libc::id_t) -> io::Result<()> {
     collect(kind, id).or_else(|_| loop {
-        let pid = relay.id() as libc::pid_t;
+        let pid = pid as libc::pid_t;
         // SAFETY: no status is read.
         match check(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::__WNOTHREAD) }) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
