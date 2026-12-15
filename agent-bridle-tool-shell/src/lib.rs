@@ -6,14 +6,14 @@
 //! argv form (`program` + `args`) or a restricted free-form `cmd`, checks the
 //! `exec`/`fs` leash, spawns directly, and refuses dynamic constructs by
 //! design (command substitution `$(...)`, arithmetic expansion `$((...))`,
-//! backticks, and subshells). [`BrushShellTool`] instead carries full Brush
-//! grammar in a dedicated worker; its static policies gate the worker's own
-//! external spawns and opens. When effective caveats engage an available
-//! Landlock, Seatbelt, or AppContainer backend, the worker/process tree
-//! inherits that L3 boundary; otherwise the run honestly reports
-//! [`agent_bridle_core::SandboxKind::None`] (I9). Coverage is per-axis and
-//! scope-shaped: inspect the result's enforcement report rather than inferring
-//! every guarantee from the coarse sandbox kind.
+//! backticks, and subshells). `BrushShellTool` (behind the `brush` feature)
+//! instead carries full Brush grammar in a dedicated worker; its static
+//! policies gate the worker's own external spawns and opens. When effective
+//! caveats engage an available Landlock, Seatbelt, or AppContainer backend,
+//! the worker/process tree inherits that L3 boundary; otherwise the run
+//! honestly reports [`agent_bridle_core::SandboxKind::None`] (I9). Coverage is
+//! per-axis and scope-shaped: inspect the result's enforcement report rather
+//! than inferring every guarantee from the coarse sandbox kind.
 //!
 //! The engine (agent-bridle#34 Track A + #45): a sequence of pipelines joined by
 //! `&&`/`||`/`;` (short-circuit semantics), each pipeline simple commands with
