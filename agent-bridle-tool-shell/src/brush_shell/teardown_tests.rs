@@ -15,7 +15,7 @@ fn teardown_worker(lease: Option<crate::ExecutionLease>) -> OwnedWorker {
     )
 }
 
-/// #574 r7 finding 2: a wait error that is not ECHILD leaves ownership
+/// A wait error that is not ECHILD leaves ownership
 /// uncertain. The collector must be retained for recovery (the relay is still
 /// collected), but numeric signaling is disarmed so no later cleanup signals a
 /// PID whose ownership is unknown.
@@ -34,7 +34,7 @@ fn wait_error_disarms_numeric_signaling() {
         !worker.signaling,
         "a wait error left numeric signaling armed"
     );
-    // Finding 3: on the ordinary path a wait error is ownership uncertainty
+    // On the ordinary path a wait error is ownership uncertainty
     // with no descriptor to recover through, so a later poll never waits,
     // signals or collects by number again. The private path keeps recovering
     // through the relay's descriptor:
@@ -88,7 +88,7 @@ fn poll_after_wait_error(
     let before = tree_kill_count();
     let after = worker.poll_relay();
     let kills = tree_kill_count() - before;
-    // Finding 3: a settled or uncertain worker still reaches a blocking
+    // A settled or uncertain worker still reaches a blocking
     // numeric wait in `finish_collection`. Collection must not reap the
     // number; the test asserts the outcome and reaps here when collection
     // left the process waitable, so no zombie survives.
@@ -104,7 +104,7 @@ fn poll_after_wait_error(
     (after, kills, still_waitable)
 }
 
-/// #574 r4 finding 3: after ECHILD the number can already name another child
+/// After ECHILD the number can already name another child
 /// of this process, so the owner's obligation ends for good. A later poll may
 /// not wait, signal or collect whatever process now holds the number.
 #[test]
@@ -122,7 +122,7 @@ fn echild_settlement_stops_numeric_collection() {
     );
 }
 
-/// #574 r4 finding 3: after a non-ECHILD wait error ownership is uncertain
+/// After a non-ECHILD wait error ownership is uncertain
 /// and there is no descriptor to recover through on the ordinary path, so the
 /// owner never signals by number again.
 #[test]
@@ -348,7 +348,7 @@ fn collector_retries_confirmation_after_reader_eof() {
     assert!(held.upgrade().is_none());
 }
 
-/// #574 r4 finding 4: a confirmation failure that persists past the bounded
+/// A confirmation failure that persists past the bounded
 /// retries is returned to the caller, which reports it, instead of looping
 /// forever. The owner releases its blocking-pool thread and the lease even
 /// when init's state never confirms.
@@ -417,7 +417,7 @@ fn broker_stops_before_the_reply_only_for_a_reaped_worker() {
         .unwrap();
         let mut worker = teardown_worker(None);
         worker.broker_runtime = Some(runtime);
-        // Finding 6: make the worker waitable before the step that needs it
+        // Make the worker waitable before the step that needs it
         // to have exited, instead of racing a wall-clock bound. Blocking on
         // `waitid(WEXITED | WNOWAIT)` leaves the number waitable-but-unreaped,
         // so the reap cannot be decided by a deadline.

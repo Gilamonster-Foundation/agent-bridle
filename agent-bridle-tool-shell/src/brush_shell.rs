@@ -677,7 +677,7 @@ struct OwnedWorker {
     /// that has already been reaped.
     signaling: bool,
     #[cfg(test)]
-    /// Test-only (finding 2): one wait failure injected at the next relay
+    /// Test-only: one wait failure injected at the next relay
     /// poll; `try_wait_child` consumes it once.
     injected_wait_error: Option<ToolError>,
     stdout: Option<std::thread::JoinHandle<ToolResult<WorkerOutcome>>>,
@@ -726,7 +726,7 @@ impl OwnedWorker {
     }
 
     /// True when the worker has no private relay descriptor to recover
-    /// through, so an uncertain wait ends every numeric obligation (finding 3).
+    /// through, so an uncertain wait ends every numeric obligation.
     fn ordinary_path(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -741,7 +741,7 @@ impl OwnedWorker {
     /// Whether the owner may still wait for its child. Not once the obligation
     /// is reaped or settled, nor on the ordinary path once a wait error left it
     /// uncertain: there is no descriptor to recover through, and the number
-    /// may already name another child of this process (finding 3).
+    /// may already name another child of this process.
     fn may_wait(&self) -> bool {
         match self.state {
             RelayState::Running => true,
@@ -802,7 +802,7 @@ impl OwnedWorker {
         // signal or collect, and a later poll returns at once. On the
         // ordinary path a wait error is ownership uncertainty with no
         // descriptor to recover through: never wait, signal or collect by
-        // number again (finding 3). The private path keeps recovering through
+        // number again. The private path keeps recovering through
         // the relay's descriptor in `try_wait_child`.
         if !self.may_wait() {
             return Ok(None);
@@ -814,7 +814,7 @@ impl OwnedWorker {
                 // child was collected. ECHILD means the child is no longer
                 // waitable here — a competing waiter already collected it, or
                 // the number can already name another child of this process —
-                // so the obligation ends for good (finding 3). Any other
+                // so the obligation ends for good. Any other
                 // error is ownership uncertainty: disarm numeric signaling and
                 // move to Uncertain. On the private path the descriptor
                 // collector stays, so a later poll can still recover the
@@ -847,7 +847,7 @@ impl OwnedWorker {
     fn try_wait_child(&mut self) -> ToolResult<Option<std::process::ExitStatus>> {
         #[cfg(test)]
         if let Some(error) = self.injected_wait_error.take() {
-            // Finding 2 fixture: a one-shot wait failure at the relay boundary.
+            // Fixture: a one-shot wait failure at the relay boundary.
             return Err(error);
         }
         #[cfg(target_os = "linux")]
@@ -883,7 +883,7 @@ impl OwnedWorker {
 }
 
 /// A confirmation failure is retried this many times before it is recorded
-/// as a permanent observation failure (finding 3). Each retry sleeps 50 ms,
+/// as a permanent observation failure. Each retry sleeps 50 ms,
 /// so the bounded window is about 500 ms — the same order as the namespace
 /// teardown bound, enough for a transient error while members exit.
 const CONFIRMATION_RETRY_LIMIT: usize = 10;
@@ -902,7 +902,7 @@ impl OwnedWorker {
     /// Confirm collection, retrying transient confirmation errors a bounded
     /// number of times. Returns the last failure when the retries run out, so
     /// the caller can report it; the readers and the lease are released either
-    /// way (finding 4).
+    /// way.
     fn finish_collection(
         &mut self,
         mut confirm: impl FnMut(&Self) -> std::io::Result<()>,
@@ -914,7 +914,7 @@ impl OwnedWorker {
         // A confirmation error leaves init's state unknown. Retry a bounded
         // number of times (transient errors: a namespace member still
         // exiting), then return the permanent failure instead of holding this
-        // blocking-pool thread, the readers and the lease forever (finding 3).
+        // blocking-pool thread, the readers and the lease forever.
         let mut attempts = 0;
         let mut failure = None;
         while let Err(error) = confirm(self) {
@@ -942,7 +942,7 @@ impl OwnedWorker {
 
 impl Drop for OwnedWorker {
     fn drop(&mut self) {
-        // Finding 4: after the bounded retries, a persistent confirmation
+        // After the bounded retries, a persistent confirmation
         // failure is reported here and the readers and the lease are released
         // with init unconfirmed, instead of looping forever on this
         // blocking-pool thread. The bounded retry covers transient errors (a
