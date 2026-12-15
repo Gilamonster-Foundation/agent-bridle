@@ -7,10 +7,11 @@
 //! `agent-mesh-protocol` so every host and tool speaks one lattice.
 //!
 //! The non-bypassable invariant (DESIGN §2): a [`Tool`] can only act through a
-//! [`ToolContext`], and a `ToolContext` can only be minted inside
-//! [`Gate::authorize`]. So the only path to running a tool runs through the
-//! leash, and the tool receives the *meet* of granted-and-required authority —
-//! least authority by construction.
+//! [`ToolContext`], and a `ToolContext` can only be minted inside the
+//! [`Gate`]: by [`Gate::authorize`], [`Gate::evaluate`] or
+//! [`Gate::authorize_with_discharge`]. So the only path to running a tool runs
+//! through the leash, and the tool receives the *meet* of granted-and-required
+//! authority — least authority by construction.
 //!
 //! Dependency budget is deliberately tiny — `anyhow`, `serde`, `serde_json`,
 //! `async-trait`, `agent-mesh-protocol`. No tokio. No brush. Heavy runtimes

@@ -636,8 +636,9 @@ impl DischargeVerifier for WebAuthnVerifier {
 /// The **ES256** (COSE alg −7) sibling of [`WebAuthnVerifier`]. Most platform
 /// passkeys (phone / laptop) sign ECDSA-P256, not EdDSA, so this is what lets
 /// real hardware work. Shares the crate's common WebAuthn verification
-/// (the private presence/flag/challenge gating) and differs only in the signature suite: an ASN.1-DER ECDSA
-/// signature over `authenticatorData ‖ SHA-256(clientDataJSON)`, verified with a
+/// (the private presence/flag/challenge gating) and differs only in the
+/// signature suite: an ASN.1-DER ECDSA signature over
+/// `authenticatorData ‖ SHA-256(clientDataJSON)`, verified with a
 /// P-256 (SEC1) public key (`p256::ecdsa` hashes with SHA-256 internally).
 /// **Off by default** — enable the `verifier-webauthn-es256` cargo feature
 /// (pulls `p256`). Same out-of-scope as the sibling (ADR 0007): no attestation

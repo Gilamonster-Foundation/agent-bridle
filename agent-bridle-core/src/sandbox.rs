@@ -1934,8 +1934,8 @@ pub(crate) mod landlock_impl {
     /// `true` if this kernel supports Landlock TCP network rules (ABI V4,
     /// kernel ≥ 6.7). Probed non-destructively — creates but never
     /// `restrict_self`s a throwaway ruleset. This is the *capability* threshold
-    /// (TCP rules first appear at V4), distinct from the configurable request
-    /// floor, [`SandboxPolicy::landlock_net_abi_floor`](crate::SandboxPolicy::landlock_net_abi_floor).
+    /// (TCP rules first appear at V4), distinct from the configurable request floor,
+    /// [`SandboxPolicy::landlock_net_abi_floor`](crate::SandboxPolicy::landlock_net_abi_floor).
     pub fn landlock_net_is_supported() -> bool {
         Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)

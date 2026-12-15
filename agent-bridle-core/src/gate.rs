@@ -11,8 +11,9 @@
 //!    permitted set);
 //! 4. mints a [`ToolContext`] from the effective caveats and the sandbox kind.
 //!
-//! Because `ToolContext` has no other constructor, step 4 is the only way a
-//! tool can ever obtain the proof it needs to run.
+//! Because `ToolContext` has no other constructor, a tool can obtain the
+//! proof it needs to run only from a gate method that mints one: `authorize`
+//! (step 4), `evaluate` or `authorize_with_discharge`.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -197,8 +198,8 @@ impl Gate {
         self.generation
     }
 
-    /// One of the three paths to a [`ToolContext`], with [`Gate::evaluate`] and
-    /// [`Gate::authorize_with_discharge`].
+    /// One of the three methods that mint a [`ToolContext`], with
+    /// [`Gate::evaluate`] and [`Gate::authorize_with_discharge`].
     ///
     /// See the module docs for the four enforcement steps. Order matters: we
     /// deny on authority/generation *before* charging the budget, so a denied
