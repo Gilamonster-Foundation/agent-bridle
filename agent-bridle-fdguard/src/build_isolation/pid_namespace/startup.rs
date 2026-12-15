@@ -2,6 +2,7 @@
 use super::{check, credentialed_pair, read_byte, send_byte};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::panic::{self, AssertUnwindSafe};
 use std::process::Child;
 
 pub(super) const RELEASED: u8 = b'G';
@@ -127,6 +128,19 @@ impl StartupReport {
         };
         let observed = with_waitable_relay(&fd, || Self::receive_status(pid, &fd, &receipt));
         let relay_fd = fd.as_raw_fd() as u32;
+        // A validator that panics still owes the relay its cancellation and
+        // collection: run them, then resume the unwind.
+        let control = &self.control;
+        let validate = |handles, pid| {
+            panic::catch_unwind(AssertUnwindSafe(|| validate(handles, pid))).unwrap_or_else(
+                |unwind| {
+                    let error = io::Error::other("member validation panicked");
+                    let _ =
+                        Self::cancel_and_collect::<T>(control, libc::P_PIDFD, relay_fd, pid, error);
+                    panic::resume_unwind(unwind)
+                },
+            )
+        };
         let validated = match observed {
             Ok(Decision::Released) => validate(self.handles, pid).and_then(|members| {
                 with_waitable_relay(&fd, || {

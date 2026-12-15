@@ -184,6 +184,12 @@ fn validation_refusal_collects_the_live_members() {
     run_case("validation");
 }
 
+/// A validator that panics still leaves the relay cancelled and collected.
+#[test]
+fn panicking_validator_still_collects_the_relay() {
+    run_case("panic");
+}
+
 /// Refusal relinquishes the caller's Child even when raw waitid collected the relay.
 #[test]
 fn public_refusal_returns_no_reaped_child() {
@@ -344,7 +350,7 @@ fn fixture() {
         )
         .then(|| sender.control.try_clone().unwrap());
         let mut cmd = Command::new(match case.as_str() {
-            "validation" | "observer" => "cat",
+            "validation" | "observer" | "panic" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
         });
@@ -483,7 +489,7 @@ fn fixture() {
             {
                 libc::_exit(4);
             }
-            if matches!(mode, "observer" | "validation" | "fast-exec") {
+            if matches!(mode, "observer" | "validation" | "panic" | "fast-exec") {
                 return Ok(()); // exec cat, held live by the launcher
             }
             if mode == "mask" {
@@ -570,6 +576,28 @@ fn fixture() {
             } else {
                 accepted.unwrap().0.wait().unwrap();
             }
+            return;
+        }
+        if case == "panic" {
+            let mut child = result.unwrap();
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                receiver.accept_release(child, |_, _| -> io::Result<()> {
+                    panic!("member validation panicked")
+                })
+            }));
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            let errno = io::Error::last_os_error().raw_os_error();
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            assert!(unwound.is_err(), "the panic did not reach the caller");
+            assert_eq!(
+                (remaining, errno),
+                (-1, Some(libc::ECHILD)),
+                "a panicking validator left the relay uncollected"
+            );
             return;
         }
         if matches!(case.as_str(), "validation" | "observer") {
