@@ -925,14 +925,15 @@ impl OwnedWorker {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        // A failed confirmation leaves init's shutdown endpoint open. A relay
+        // whose signaling a wait error disarmed waits for its members, and so
+        // do the readers. End the namespace before the blocking collection and
+        // the readers' join, whether or not the relay is still pending.
+        #[cfg(target_os = "linux")]
+        if failure.is_some() {
+            drop(self.confined.build_namespace.take());
+        }
         if pending {
-            // A failed confirmation leaves init's shutdown endpoint open, and a
-            // relay whose signaling a wait error disarmed waits for its members.
-            // End the namespace before the blocking collection.
-            #[cfg(target_os = "linux")]
-            if failure.is_some() {
-                drop(self.confined.build_namespace.take());
-            }
             let _ = self.confined.child.wait();
         }
         self.join_readers();
