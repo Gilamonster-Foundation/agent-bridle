@@ -296,6 +296,13 @@ fn a_refused_pidfd_kill_never_falls_back_to_a_number() {
     run_case("kill-pidfd-only-refused");
 }
 
+/// A launcher that may not end an accepted relay returns the refusal rather
+/// than wait out the build.
+#[test]
+fn a_refused_kill_after_acceptance_returns_rather_than_waits() {
+    run_case("exit-kill-refused");
+}
+
 /// Acceptance returns the relay's own pidfd. Once another waiter collects
 /// the relay, a signal through it fails rather than following the number.
 #[test]
@@ -507,6 +514,7 @@ fn fixture() {
             | "kill-refused"
             | "exit-check-refused"
             | "kill-pidfd-only-refused"
+            | "exit-kill-refused"
             | "lost-after-acceptance" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
@@ -661,6 +669,7 @@ fn fixture() {
                     | "kill-refused"
                     | "exit-check-refused"
                     | "kill-pidfd-only-refused"
+                    | "exit-kill-refused"
                     | "lost-after-acceptance"
                     | "fast-exec"
             ) {
@@ -890,6 +899,29 @@ fn fixture() {
             refuse(libc::SYS_pidfd_send_signal, Vec::new());
             let refused = receiver.accept_release(child, |_, _| {
                 Err::<(), _>(io::Error::from_raw_os_error(libc::EMFILE))
+            });
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            libc::alarm(0);
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            return;
+        }
+        if case == "exit-kill-refused" {
+            let mut child = result.unwrap();
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            // Hang guard: a relay that took the acceptance runs until the
+            // payload's input closes.
+            libc::alarm(30);
+            let refused = receiver.accept_release(child, |_, _| {
+                // From here on, only the exit check after acceptance polls,
+                // and nothing may signal the relay through its pidfd.
+                refuse(libc::SYS_ppoll, Vec::new());
+                #[cfg(target_arch = "x86_64")]
+                refuse(libc::SYS_poll, Vec::new());
+                refuse(libc::SYS_pidfd_send_signal, Vec::new());
+                Ok(())
             });
             drop(input);
             while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
