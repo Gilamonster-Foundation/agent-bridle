@@ -1,10 +1,10 @@
 //! MCP protocol handlers: `initialize`, `tools/list`, `tools/call`.
 //!
 //! These translate between the MCP wire shapes and the agent-bridle
-//! [`Registry`]. The load-bearing one is `tools_call`: it dispatches through
-//! the registry (the single capability choke point) and — crucially — surfaces
-//! a leash **denial** as an MCP *tool error* (`isError: true`) inside an `Ok`
-//! result, NOT a JSON-RPC transport error. The MCP boundary must carry the
+//! [`Registry`]. The load-bearing one is [`tools_call_with_floor`]: it dispatches
+//! through the registry (the single capability choke point) and — crucially —
+//! surfaces a leash **denial** as an MCP *tool error* (`isError: true`) inside an
+//! `Ok` result, NOT a JSON-RPC transport error. The MCP boundary must carry the
 //! denial reason back to the model so the leash is observable end-to-end.
 
 use agent_bridle::{EnforcementFloor, Grant, Registry, ToolError};
