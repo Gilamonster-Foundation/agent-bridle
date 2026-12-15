@@ -814,7 +814,8 @@ mod tests {
 
     #[test]
     fn private_banner_states_proc_as_a_condition_of_running() {
-        assert!(!PRIVATE.contains("and /proc"), "{PRIVATE}");
+        // The banner names /proc only inside the condition.
+        assert_eq!(PRIVATE.matches("/proc").count(), 1, "{PRIVATE}");
         assert!(
             PRIVATE.contains("the command starts only once a private /proc is mounted"),
             "{PRIVATE}"
