@@ -296,8 +296,8 @@ fn a_refused_pidfd_kill_never_falls_back_to_a_number() {
     run_case("kill-pidfd-only-refused");
 }
 
-/// A launcher that may not end an accepted relay returns the refusal rather
-/// than wait out the build.
+/// A launcher that may not signal an accepted relay through its pidfd returns
+/// at once rather than wait out the build, and never signals it by number.
 #[test]
 fn a_refused_kill_after_acceptance_returns_rather_than_waits() {
     run_case("exit-kill-refused");
@@ -924,6 +924,7 @@ fn fixture() {
         }
         if case == "exit-kill-refused" {
             let mut child = result.unwrap();
+            let relay = child.id() as i32;
             let input = child.stdin.take();
             let mut byte = [0];
             (&entered).read_exact(&mut byte).unwrap();
@@ -940,9 +941,15 @@ fn fixture() {
                 Ok(())
             });
             drop(input);
+            let mut status = 0;
+            let ended = libc::waitpid(relay, &mut status, 0);
             while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
             libc::alarm(0);
             assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            assert!(
+                ended == relay && libc::WIFEXITED(status),
+                "the accepted relay was signalled by number"
+            );
             return;
         }
         if case == "accept-send-refused" {
