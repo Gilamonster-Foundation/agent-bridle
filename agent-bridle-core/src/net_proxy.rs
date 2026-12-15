@@ -3513,6 +3513,10 @@ mod tests {
         assert_client_closed_within_hang_guard(&mut client);
         let evidence = finalize_within_hang_guard(proxy);
         assert_eq!(
+            evidence.high_water_workers, 1,
+            "the worker count must peak at the admitted connection: {evidence:?}"
+        );
+        assert_eq!(
             evidence.accepted, 1,
             "the admitted connection must be counted: {evidence:?}"
         );
@@ -3546,6 +3550,10 @@ mod tests {
         gate.release();
         assert_client_closed_within_hang_guard(&mut client);
         let evidence = finalize_within_hang_guard(proxy);
+        assert_eq!(
+            evidence.high_water_workers, 1,
+            "the worker count must peak at the admitted connection: {evidence:?}"
+        );
         assert_eq!(
             evidence.accepted, 1,
             "the admitted connection must be counted: {evidence:?}"
