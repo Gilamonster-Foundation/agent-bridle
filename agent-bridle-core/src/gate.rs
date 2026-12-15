@@ -3,7 +3,7 @@
 //! The gate is the choke point of the whole design (DESIGN §2). [`Gate::authorize`]
 //! lists its four steps.
 //!
-//! Because `ToolContext` has no other constructor, a tool can obtain the
+//! Because `ToolContext::mint` is its only constructor, a tool can obtain the
 //! proof it needs to run only from a gate method that mints one: `authorize`
 //! (step 4), `evaluate` or `authorize_with_discharge`.
 
@@ -202,7 +202,8 @@ impl Gate {
     ///    counter** — a causal, NOT wall-clock, coordinate — is not in the grant's
     ///    permitted set);
     /// 3. enforces the `max_calls` budget (charges one call, denies when exhausted);
-    /// 4. mints a [`ToolContext`] from the effective caveats and the sandbox kind.
+    /// 4. mints a [`ToolContext`] from the effective caveats, the sandbox kind
+    ///    and the strength floor.
     ///
     /// Order matters: we deny on generation *before* charging the budget, so a
     /// denied request does not consume a call.
