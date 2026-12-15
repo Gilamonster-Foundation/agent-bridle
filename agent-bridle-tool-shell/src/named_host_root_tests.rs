@@ -279,6 +279,20 @@ fn past_the_nesting_bounds_the_ordinary_route_is_kept() {
     );
 }
 
+/// Past a nesting bound, malformed syntax keeps the ordinary route too; a
+/// source the tokenizer rejects is the one exception that still fails closed.
+#[test]
+fn past_a_nesting_bound_malformed_syntax_keeps_the_ordinary_route() {
+    let malformed = format!("{}; fi", "( ".repeat(9));
+    assert!(
+        lower_named_host_root_command(&malformed).unwrap().is_none(),
+        "a syntax error past a nesting bound keeps the ordinary route: {malformed:?}"
+    );
+    let unterminated_quote = format!("{}'x", "( ".repeat(9));
+    let _error = lower_named_host_root_command(&unterminated_quote)
+        .expect_err("a source the tokenizer rejects keeps its parse error past a bound");
+}
+
 /// #2274: opt-in routing must not add unbounded synchronous parent parsing.
 #[test]
 fn named_host_root_source_limit_preserves_the_ordinary_route() {

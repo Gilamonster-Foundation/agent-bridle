@@ -23,8 +23,11 @@ use crate::shell_inspect::{
 ///
 /// # Errors
 ///
-/// Returns the normal parse error for malformed Brush syntax, and an error
-/// for a source that panics the parser.
+/// Within the inspector's size and nesting bounds, returns the normal parse
+/// error for malformed Brush syntax, and an error for a source that panics
+/// the parser. Past them it returns `Ok(None)` without parsing. Past a
+/// nesting bound, a source the tokenizer rejects still returns its parse
+/// error.
 pub fn lower_named_host_root_command(
     source: &str,
 ) -> Result<Option<(String, Vec<String>)>, ShellInspectionError> {
@@ -43,8 +46,10 @@ fn lower_literal_command(
     let options = ParserOptions::default();
     // Past any bound of the scans, the lowering keeps the ordinary route,
     // which owns its existing worker input bounds: the parent parses
-    // nothing on that route. Malformed syntax and a parser panic still
-    // fail closed, in the parse below.
+    // nothing on that route. Within the bounds, malformed syntax and a
+    // parser panic fail closed in the parse below. So does a source the
+    // tokenizer rejects, past a bound too: the scan sees no tokens, so the
+    // parse reports the error.
     if ensure_nesting_is_bounded(source, &options).is_err() {
         return Ok(None);
     }
