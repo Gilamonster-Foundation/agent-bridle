@@ -926,6 +926,13 @@ impl OwnedWorker {
             std::thread::sleep(Duration::from_millis(50));
         }
         if pending {
+            // A failed confirmation leaves init's shutdown endpoint open, and a
+            // relay whose signaling a wait error disarmed waits for its members.
+            // End the namespace before the blocking collection.
+            #[cfg(target_os = "linux")]
+            if failure.is_some() {
+                drop(self.confined.build_namespace.take());
+            }
             let _ = self.confined.child.wait();
         }
         self.join_readers();

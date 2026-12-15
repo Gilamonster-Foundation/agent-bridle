@@ -440,3 +440,82 @@ fn broker_stops_before_the_reply_only_for_a_reaped_worker() {
         assert!(stopped.load(Ordering::Acquire), "reaped: {reap}");
     }
 }
+
+/// A persistent confirmation failure on a pending private relay whose numeric
+/// signaling a wait error disarmed must end the namespace before the blocking
+/// collection, so the owner is released within a 20 s hang guard.
+#[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+#[test]
+fn a_failed_confirmation_ends_the_namespace_before_collecting() {
+    use agent_bridle_core::{ChildNetworkPolicy, ConfinedCommand, ConfinedStdio};
+    if !agent_bridle_core::landlock_is_supported() {
+        assert!(std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none());
+        return;
+    }
+    let grant = super::cancel_tests::ctx(Caveats {
+        net: Scope::none(),
+        ..Caveats::top()
+    });
+    let policy = Arc::new(SandboxPolicy {
+        child_network: ChildNetworkPolicy::PrivateBuild,
+        ..SandboxPolicy::default()
+    });
+    let mut build = ConfinedCommand::new("/bin/cat")
+        .new_process_group()
+        .stdin(ConfinedStdio::Piped)
+        .stdout(ConfinedStdio::Piped)
+        .sandbox_policy(policy)
+        .spawn(&grant)
+        .unwrap();
+    let namespace = match build.build_namespace.take() {
+        Some(namespace) => namespace,
+        None => {
+            drop(build.child.stdin.take());
+            use rustix::event::{poll, PollFd, PollFlags};
+            use rustix::process::{pidfd_open, Pid, PidfdFlags};
+            let fd = pidfd_open(
+                Pid::from_raw(build.child.id() as i32).unwrap(),
+                PidfdFlags::empty(),
+            )
+            .unwrap();
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            poll(&mut fds, Some(&Duration::from_secs(5).try_into().unwrap())).unwrap();
+            build
+                .child
+                .try_wait()
+                .unwrap()
+                .expect("fallback child exited on EOF");
+            assert!(std::env::var_os("BRIDLE_REQUIRE_USERNS").is_none());
+            return;
+        }
+    };
+    let stdin_marker = build.child.stdin.take();
+    let stdin = stdin_marker.unwrap();
+    let relay = namespace.relay().clone();
+    let mut worker = teardown_worker(None);
+    worker.confined.child.kill().unwrap();
+    worker.confined.child.wait().unwrap();
+    worker.confined.child = build.child;
+    worker.confined.build_namespace = Some(namespace);
+    worker.injected_wait_error = Some(std::io::Error::other("injected").into());
+    assert!(worker.poll_relay().is_err());
+    assert!(!worker.signaling && matches!(worker.state, RelayState::Uncertain));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    let collector = std::thread::spawn(move || {
+        let failure = worker.finish_collection(|_| Err(std::io::Error::other("refused")));
+        let _ = done_tx.send(failure);
+        worker
+    });
+    // The 20 s receive is a hang guard: without the fix, finish_collection
+    // blocks forever in child.wait().
+    let returned = done_rx.recv_timeout(Duration::from_secs(20));
+    let waited = started.elapsed();
+    drop(stdin);
+    let _ = relay.signal(rustix::process::Signal::KILL);
+    drop(collector.join().unwrap());
+    assert!(
+        matches!(returned, Ok(Some(_))),
+        "finish_collection must return with its failure within the hang guard: {returned:?} after {waited:?}"
+    );
+}
