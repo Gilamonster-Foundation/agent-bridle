@@ -57,11 +57,13 @@ fn shape(name: &str, n: usize) -> String {
         "declared-index" => format!("declare 'a[{}1]=1'", r("!", n)),
         "assigned-index" => format!("a[{}1]=1", r("+-", n)),
         "substring-offset" => format!("echo ${{x: {}1}}", r("- ", n)),
+        "substring-length" => format!("echo ${{x:0:{}1}}", r("- ", n)),
+        "parameter-subscript" => format!("echo ${{a[{}1]}}", r("- ", n)),
         other => panic!("unknown shape {other}"),
     }
 }
 
-const SHAPES: [&str; 27] = [
+const SHAPES: [&str; 29] = [
     "substitutions",
     "parameters",
     "legacy-arithmetic",
@@ -89,6 +91,8 @@ const SHAPES: [&str; 27] = [
     "declared-index",
     "assigned-index",
     "substring-offset",
+    "substring-length",
+    "parameter-subscript",
 ];
 
 /// The nesting drivers in `source`, counted as the inspector counts them.
