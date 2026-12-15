@@ -32,11 +32,16 @@ use crate::shell_inspect::{
 /// case bounds, or an array index's weight) returns `Ok(None)` without
 /// parsing. Otherwise malformed Brush syntax returns the normal parse error,
 /// and a source that panics the parser returns an error. After the parse,
-/// the command is read from its start, and the first word or form that
-/// keeps the ordinary route or panics the parser decides: an assignment, a
-/// redirect, a dynamic word, a root that is relative or holds `..`, or a
-/// word past its own nesting weight returns `Ok(None)`, and a word that
-/// panics the parser returns an error.
+/// a source that is not one simple command in the foreground (two commands
+/// or lines, a pipeline, `&&`, `||`, `&`, `!`, `time`, a compound command,
+/// a function definition or `coproc`) returns `Ok(None)` before any word
+/// is read. Otherwise the command is read from its start, and the first
+/// word or form that keeps the ordinary route or panics the parser decides:
+/// an assignment, a redirect, a process substitution, a dynamic word, a
+/// root that is relative or has a `..` component, or a word past its own
+/// nesting weight returns `Ok(None)`, and a word that panics the parser
+/// returns an error. A word's nesting weight is checked before the parser
+/// reads that word.
 pub fn lower_named_host_root_command(
     source: &str,
 ) -> Result<Option<(String, Vec<String>)>, ShellInspectionError> {
@@ -57,7 +62,7 @@ fn lower_literal_command(
     // which owns its existing worker input bounds: the parent parses
     // nothing on that route. Within the bounds, malformed syntax and a
     // parser panic fail closed in the program parse below; `# Errors` gives
-    // the order in which the words after it are read. A source the tokenizer
+    // the checks after it, in order. A source the tokenizer
     // rejects or panics on fails closed past a token-scan bound too. The
     // scan tokenizes first, so a tokenizer panic fails closed there. A
     // rejected source gives the scan no tokens, so the parse below reports

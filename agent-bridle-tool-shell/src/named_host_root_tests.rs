@@ -26,6 +26,7 @@ fn compound_or_dynamic_source_never_selects_the_root_operation() {
         format!("'{ROOT}' build\n'/tools/other'"),
         format!("'{ROOT}' build && echo later"),
         format!("'{ROOT}' build | cat"),
+        format!("'{ROOT}' build {{1..2..99999999999999999999}} | cat"),
         format!("'{ROOT}' build &"),
         format!("! '{ROOT}' build"),
         format!("time '{ROOT}' build"),
