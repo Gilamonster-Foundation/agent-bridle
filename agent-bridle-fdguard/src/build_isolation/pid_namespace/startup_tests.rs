@@ -288,6 +288,14 @@ fn an_unchecked_acceptance_ends_the_relay() {
     run_case("exit-check-refused");
 }
 
+/// A launcher refused the signal through the relay's pidfd returns that
+/// refusal. It does not fall back to a signal by number, which a policy may
+/// still allow.
+#[test]
+fn a_refused_pidfd_kill_never_falls_back_to_a_number() {
+    run_case("kill-pidfd-only-refused");
+}
+
 /// Acceptance returns the relay's own pidfd. Once another waiter collects
 /// the relay, a signal through it fails rather than following the number.
 #[test]
@@ -498,6 +506,7 @@ fn fixture() {
             | "cancel-refused"
             | "kill-refused"
             | "exit-check-refused"
+            | "kill-pidfd-only-refused"
             | "lost-after-acceptance" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
@@ -651,6 +660,7 @@ fn fixture() {
                     | "cancel-refused"
                     | "kill-refused"
                     | "exit-check-refused"
+                    | "kill-pidfd-only-refused"
                     | "lost-after-acceptance"
                     | "fast-exec"
             ) {
@@ -863,6 +873,28 @@ fn fixture() {
                 "accepted a relay whose exit went unchecked"
             );
             assert!(collected, "the launcher left its relay uncollected");
+            return;
+        }
+        if case == "kill-pidfd-only-refused" {
+            let mut child = result.unwrap();
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            // Hang guard: a relay nobody ended runs until the payload's input
+            // closes.
+            libc::alarm(30);
+            // Nothing may cancel the relay or signal it through its pidfd; a
+            // signal by number is still allowed.
+            refuse(libc::SYS_shutdown, Vec::new());
+            refuse(libc::SYS_sendto, Vec::new());
+            refuse(libc::SYS_pidfd_send_signal, Vec::new());
+            let refused = receiver.accept_release(child, |_, _| {
+                Err::<(), _>(io::Error::from_raw_os_error(libc::EMFILE))
+            });
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            libc::alarm(0);
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
             return;
         }
         if case == "lost-after-acceptance" {
