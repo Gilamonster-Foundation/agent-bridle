@@ -895,6 +895,7 @@ fn fixture() {
         }
         if case == "kill-pidfd-only-refused" {
             let mut child = result.unwrap();
+            let relay = child.id() as i32;
             let input = child.stdin.take();
             let mut byte = [0];
             (&entered).read_exact(&mut byte).unwrap();
@@ -910,9 +911,15 @@ fn fixture() {
                 Err::<(), _>(io::Error::from_raw_os_error(libc::EMFILE))
             });
             drop(input);
+            let mut status = 0;
+            let ended = libc::waitpid(relay, &mut status, 0);
             while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
             libc::alarm(0);
             assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            assert!(
+                ended == relay && libc::WIFEXITED(status),
+                "the relay was signalled by number"
+            );
             return;
         }
         if case == "exit-kill-refused" {
