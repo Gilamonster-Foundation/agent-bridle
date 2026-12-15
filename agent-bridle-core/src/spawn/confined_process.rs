@@ -1,6 +1,8 @@
 //! Movable collection authority for one confined process.
 
 use std::io;
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, RawHandle};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, ExitStatus, Output};
 
 /// The sole collector for a spawned process. Supervisors take this value by move.
@@ -152,5 +154,44 @@ impl ConfinedProcess {
                 })
             }
         }
+    }
+}
+
+/// On Windows a confined process is always an ordinary child. Its handle lets
+/// a supervisor hold the process in a job object. Waiting on the handle
+/// collects nothing: Windows keeps the exit status for every holder.
+#[cfg(windows)]
+impl AsHandle for ConfinedProcess {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        let Process::Ordinary(child) = &self.process;
+        child.as_handle()
+    }
+}
+
+#[cfg(windows)]
+impl AsRawHandle for ConfinedProcess {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.as_handle().as_raw_handle()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::ConfinedProcess;
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn the_handle_is_the_ordinary_childs_own() {
+        let child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let raw = child.as_raw_handle();
+        let mut process = ConfinedProcess::from(child);
+        assert_eq!(process.as_raw_handle(), raw);
+        assert_eq!(process.as_handle().as_raw_handle(), raw);
+        assert!(process.wait().unwrap().success());
     }
 }
