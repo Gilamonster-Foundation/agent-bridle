@@ -198,14 +198,14 @@ impl Gate {
     /// 1. confines the grant to the tool's declared need:
     ///    `effective = granted.meet(tool.required())` — least authority, provably
     ///    non-amplifying (the `meet` law is property-tested in agent-mesh-protocol);
-    /// 2. enforces the `max_calls` budget (charges one call, denies when exhausted);
-    /// 3. enforces `valid_for_generation` (denies if the gate's **generation
+    /// 2. enforces `valid_for_generation` (denies if the gate's **generation
     ///    counter** — a causal, NOT wall-clock, coordinate — is not in the grant's
     ///    permitted set);
+    /// 3. enforces the `max_calls` budget (charges one call, denies when exhausted);
     /// 4. mints a [`ToolContext`] from the effective caveats and the sandbox kind.
     ///
-    /// Order matters: we deny on authority/generation *before* charging the
-    /// budget, so a denied request does not consume a call.
+    /// Order matters: we deny on generation *before* charging the budget, so a
+    /// denied request does not consume a call.
     pub fn authorize(&self, tool: &dyn Tool, granted: &Caveats) -> ToolResult<ToolContext> {
         // (1) Least-authority confinement. `required()` is a *ceiling the tool
         // promises to stay under*, defaulting to `top` ("confine me entirely by
