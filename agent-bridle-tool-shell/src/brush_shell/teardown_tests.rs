@@ -20,7 +20,7 @@ fn teardown_worker(lease: Option<crate::ExecutionLease>) -> OwnedWorker {
 /// collected), but numeric signaling is disarmed so no later cleanup signals a
 /// PID whose ownership is unknown.
 #[test]
-fn wait_error_keeps_collector_and_disarms_numeric_signaling() {
+fn wait_error_disarms_numeric_signaling() {
     let mut worker = teardown_worker(None);
     worker.confined.child.kill().unwrap();
     // Inject one non-ECHILD wait failure at the relay boundary.
@@ -37,9 +37,10 @@ fn wait_error_keeps_collector_and_disarms_numeric_signaling() {
     // Finding 3: on the ordinary path a wait error is ownership uncertainty
     // with no descriptor to recover through, so a later poll never waits,
     // signals or collects by number again. The private path keeps recovering
-    // through the relay's descriptor; no shell test can build a private-path
-    // worker without a real private build, and core gains no constructor for
-    // one. The disarm half below is what this path can prove.
+    // through the relay's descriptor:
+    // `a_failed_confirmation_ends_the_namespace_before_collecting` covers it
+    // with a real private build. The disarm half below is what this path
+    // proves.
     let before = tree_kill_count();
     let later = worker.poll_relay();
     assert!(
@@ -352,7 +353,7 @@ fn collector_retries_confirmation_after_reader_eof() {
 /// forever. The owner releases its blocking-pool thread and the lease even
 /// when init's state never confirms.
 #[test]
-fn persistent_confirmation_failure_records_tracked_state_and_releases_owner() {
+fn persistent_confirmation_failure_is_returned_and_releases_owner() {
     let lease = Arc::new(());
     let held = Arc::downgrade(&lease);
     let mut worker = teardown_worker(Some(lease));
@@ -372,7 +373,7 @@ fn persistent_confirmation_failure_records_tracked_state_and_releases_owner() {
         observations, CONFIRMATION_RETRY_LIMIT as u32,
         "a persistent failure must retry a bounded number of times, not forever"
     );
-    let failure = outcome.expect("a permanent confirmation failure was returned");
+    let failure = outcome.expect("a persistent confirmation failure must be returned");
     assert!(
         failure.contains("injected permanent confirmation failure"),
         "returned failure lost its cause: {failure}"
