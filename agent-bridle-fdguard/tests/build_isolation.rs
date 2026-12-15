@@ -601,7 +601,7 @@ fn private(
     let child = spawn_private(command, fallback)?;
     let report = report.unwrap();
     assert!(report.private_banner().starts_with(PRIVATE.as_bytes()));
-    let (child, ()) = report.accept_release(child, |_, _| Ok(())).unwrap();
+    let (child, _, ()) = report.accept_release(child, |_, _| Ok(())).unwrap();
     let run = finish(child).unwrap();
     Some(run)
 }
@@ -737,7 +737,7 @@ fn private_mode_runs_the_child_in_its_own_pid_namespace_and_proc() {
     let Some(child) = spawn_private(&mut command, &fallback) else {
         return;
     };
-    let (child, report) = report
+    let (child, _, report) = report
         .unwrap()
         .accept_release(child, |report, _| Ok(report))
         .unwrap();
@@ -815,7 +815,7 @@ fn private_mode_relay_and_init_are_not_dumpable() {
     let Some(child) = spawn_private(&mut command, &fallback) else {
         return;
     };
-    let (mut child, report) = report
+    let (mut child, _, report) = report
         .unwrap()
         .accept_release(child, |report, _| Ok(report))
         .unwrap();
@@ -918,7 +918,7 @@ fn private_exec_under_pressure(mode: &str) {
     let Some(child) = spawn_private(&mut command, &fallback) else {
         return;
     };
-    let (child, ()) = report
+    let (child, _, ()) = report
         .unwrap()
         .accept_release(child, |_, _| Ok(()))
         .unwrap();

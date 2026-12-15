@@ -3,6 +3,10 @@
 //! can be tested without wedging the runner.
 
 use super::*;
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule,
+};
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -30,6 +34,49 @@ fn run_case(case: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+}
+
+/// This thread's `call` fails with EACCES where it matches `rules`, or always
+/// if there are none.
+fn refuse(call: i64, rules: Vec<SeccompRule>) {
+    let program: BpfProgram = SeccompFilter::new(
+        [(call, rules)].into(),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EACCES as u32),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    seccompiler::apply_filter(&program).unwrap();
+}
+
+/// This thread's `waitid` on a pidfd fails with EACCES; `waitpid` still works.
+fn refuse_pidfd_waits() {
+    let pidfd = SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Eq,
+        libc::P_PIDFD as u64,
+    )
+    .unwrap();
+    refuse(
+        libc::SYS_waitid,
+        vec![SeccompRule::new(vec![pidfd]).unwrap()],
+    );
+}
+
+/// This thread's blocking `waitid` on a pidfd fails with EACCES; a `WNOHANG`
+/// check and `waitpid` still work.
+fn refuse_blocking_pidfd_waits() {
+    let condition =
+        |arg, op, value| SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value).unwrap();
+    let pidfd = condition(0, SeccompCmpOp::Eq, libc::P_PIDFD as u64);
+    let blocking = condition(3, SeccompCmpOp::MaskedEq(libc::WNOHANG as u64), 0);
+    refuse(
+        libc::SYS_waitid,
+        vec![SeccompRule::new(vec![pidfd, blocking]).unwrap()],
+    );
 }
 
 #[test]
@@ -182,6 +229,105 @@ fn hardening_failure_survives_disconnected_stderr() {
 #[test]
 fn validation_refusal_collects_the_live_members() {
     run_case("validation");
+}
+
+/// A validator that panics still leaves the relay cancelled and collected.
+#[test]
+fn panicking_validator_still_collects_the_relay() {
+    run_case("panic");
+}
+
+/// A relay that released and then exited without its receipt is refused,
+/// even when a fork alias of its endpoint takes the acceptance byte.
+#[test]
+fn an_exited_relay_without_a_receipt_is_refused() {
+    run_case("dead-after-release");
+}
+
+/// A refused pidfd wait in the launcher still collects the relay by number,
+/// among this thread's children only, and the relay still collects both
+/// members.
+#[test]
+fn a_refused_pidfd_wait_still_collects_the_relay() {
+    run_case("pidfd-wait-refused");
+}
+
+/// A relay that stops the build is still collected when the launcher's
+/// blocking pidfd wait is refused, and the caller gets the hardening
+/// diagnostic.
+#[test]
+fn a_refused_pidfd_wait_still_collects_a_relay_that_stopped_the_build() {
+    run_case("harden-wait-refused");
+}
+
+/// A launcher that may not shut down its endpoint still cancels the relay,
+/// and the relay still collects both members.
+#[test]
+fn a_refused_shutdown_still_cancels_the_relay() {
+    run_case("shutdown-refused");
+}
+
+/// A launcher that may neither shut down nor send ends the relay through its
+/// pidfd, never by number, rather than wait on it.
+#[test]
+fn a_refused_cancellation_ends_the_relay() {
+    run_case("cancel-refused");
+}
+
+/// A launcher that may not end the relay either returns the refusal at once
+/// rather than wait on a relay that never heard it.
+#[test]
+fn a_refused_kill_returns_rather_than_waits() {
+    run_case("kill-refused");
+}
+
+/// A launcher that cannot tell whether an accepted relay still runs ends it,
+/// rather than wait out the build.
+#[test]
+fn an_unchecked_acceptance_ends_the_relay() {
+    run_case("exit-check-refused");
+}
+
+/// Acceptance returns the relay's own pidfd. Once another waiter collects
+/// the relay, a signal through it fails rather than following the number.
+#[test]
+fn the_returned_relay_handle_outlives_its_number() {
+    run_case("lost-after-acceptance");
+}
+
+/// Neither fallback reaches by number a child of another thread, which a
+/// number freed by a competing waiter can name.
+#[test]
+fn fallbacks_never_reach_a_sibling_threads_child() {
+    let (sender, children) = std::sync::mpsc::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let sibling = std::thread::spawn(move || {
+        let mut child = Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        sender.send((child.id(), child.stdin.take())).unwrap();
+        finished.recv().unwrap();
+        child.wait()
+    });
+    let (pid, input) = children.recv().unwrap();
+    startup::kill_relay(libc::P_PID, pid).unwrap();
+    drop(input);
+    // SAFETY: a zeroed siginfo is valid; WNOWAIT leaves the child waitable.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    check(unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) })
+        .unwrap();
+    let signaled = info.si_code != libc::CLD_EXITED;
+    startup::collect_relay(pid, libc::P_PIDFD, u32::MAX).unwrap();
+    let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+    // SAFETY: as above.
+    let collected = unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) } != 0;
+    finish.send(()).unwrap();
+    let reaped = sibling.join().unwrap();
+    assert!(!signaled, "a fallback signaled another thread's child");
+    assert!(!collected, "a fallback collected another thread's child");
+    // The owning thread still collects its child.
+    reaped.unwrap();
 }
 
 /// Refusal relinquishes the caller's Child even when raw waitid collected the relay.
@@ -340,11 +486,19 @@ fn fixture() {
         }
         let control_probe = matches!(
             case.as_str(),
-            "before-exec" | "fast-exec" | "lost-during-validation"
+            "before-exec" | "fast-exec" | "lost-during-validation" | "dead-after-release"
         )
         .then(|| sender.control.try_clone().unwrap());
         let mut cmd = Command::new(match case.as_str() {
-            "validation" | "observer" => "cat",
+            "validation"
+            | "observer"
+            | "panic"
+            | "pidfd-wait-refused"
+            | "shutdown-refused"
+            | "cancel-refused"
+            | "kill-refused"
+            | "exit-check-refused"
+            | "lost-after-acceptance" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
         });
@@ -415,7 +569,7 @@ fn fixture() {
                             flags,
                         ))?;
                     }
-                    if mode == "harden" {
+                    if matches!(mode, "harden" | "harden-wait-refused") {
                         return Err(io::Error::from_raw_os_error(libc::EACCES));
                     }
                     check(disposition(libc::SIGCHLD, libc::SIG_DFL))?;
@@ -434,7 +588,11 @@ fn fixture() {
                     if mode == "relay-loss" {
                         libc::_exit(23);
                     }
-                    send_byte(status, startup::RELEASED)
+                    send_byte(status, startup::RELEASED)?;
+                    if mode == "dead-after-release" {
+                        libc::_exit(24);
+                    }
+                    Ok(())
                 },
                 |fd, sig| {
                     if sig == libc::SIGKILL && fd == payload_handle.get() {
@@ -483,7 +641,19 @@ fn fixture() {
             {
                 libc::_exit(4);
             }
-            if matches!(mode, "observer" | "validation" | "fast-exec") {
+            if matches!(
+                mode,
+                "observer"
+                    | "validation"
+                    | "panic"
+                    | "pidfd-wait-refused"
+                    | "shutdown-refused"
+                    | "cancel-refused"
+                    | "kill-refused"
+                    | "exit-check-refused"
+                    | "lost-after-acceptance"
+                    | "fast-exec"
+            ) {
                 return Ok(()); // exec cat, held live by the launcher
             }
             if mode == "mask" {
@@ -572,6 +742,184 @@ fn fixture() {
             }
             return;
         }
+        if case == "dead-after-release" {
+            let child = result.unwrap();
+            let mut info = std::mem::zeroed();
+            check(libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            ))
+            .unwrap();
+            let accepted = receiver.accept_release(child, |_, _| Ok(()));
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            assert!(accepted.is_err(), "accepted a relay that left no receipt");
+            return;
+        }
+        if case == "pidfd-wait-refused" {
+            let mut child = result.unwrap();
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            refuse_pidfd_waits();
+            let refused = receiver.accept_release(child, |_, _| Ok(()));
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            let errno = io::Error::last_os_error().raw_os_error();
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            assert_eq!(
+                (remaining, errno),
+                (-1, Some(libc::ECHILD)),
+                "a refused pidfd wait left the relay uncollected"
+            );
+            return;
+        }
+        if case == "harden-wait-refused" {
+            let child = result.unwrap();
+            refuse_blocking_pidfd_waits();
+            let refused = receiver.accept_release(child, |_, _| Ok(()));
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            let errno = io::Error::last_os_error().raw_os_error();
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            assert_eq!(
+                refused.err().map(|e| e.to_string()).as_deref(),
+                Some("Build supervisor could not be confined; build stopped.")
+            );
+            assert_eq!(
+                (remaining, errno),
+                (-1, Some(libc::ECHILD)),
+                "a refused pidfd wait left a relay that stopped the build uncollected"
+            );
+            return;
+        }
+        if matches!(
+            case.as_str(),
+            "shutdown-refused" | "cancel-refused" | "kill-refused"
+        ) {
+            let mut child = result.unwrap();
+            let relay = child.id() as i32;
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            // Hang guard: an undelivered cancellation leaves the launcher
+            // waiting on a relay whose payload's input stays open.
+            libc::alarm(30);
+            refuse(libc::SYS_shutdown, Vec::new());
+            if case != "shutdown-refused" {
+                refuse(libc::SYS_sendto, Vec::new());
+                // The relay must be ended through its pidfd, never by number.
+                refuse(libc::SYS_kill, Vec::new());
+            }
+            if case == "kill-refused" {
+                refuse(libc::SYS_pidfd_send_signal, Vec::new());
+            }
+            let refused = receiver.accept_release(child, |_, _| {
+                Err::<(), _>(io::Error::from_raw_os_error(libc::EMFILE))
+            });
+            let collected = libc::waitpid(relay, std::ptr::null_mut(), libc::WNOHANG) == -1;
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            libc::alarm(0);
+            if case == "kill-refused" {
+                // Nothing can end the relay, so the launcher returns at once.
+                // The relay cancels itself once its control socket closes.
+                assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+                return;
+            }
+            assert!(collected, "the launcher left its relay uncollected");
+            if case == "shutdown-refused" {
+                assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EMFILE));
+                assert_eq!(remaining, -1, "the relay left a member uncollected");
+            } else {
+                assert!(refused.is_err());
+            }
+            return;
+        }
+        if case == "exit-check-refused" {
+            let mut child = result.unwrap();
+            let relay = child.id() as i32;
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            // Hang guard: a relay that took the acceptance runs until the
+            // payload's input closes.
+            libc::alarm(30);
+            let refused = receiver.accept_release(child, |_, _| {
+                // From here on, only the exit check after acceptance polls.
+                refuse(libc::SYS_ppoll, Vec::new());
+                #[cfg(target_arch = "x86_64")]
+                refuse(libc::SYS_poll, Vec::new());
+                Ok(())
+            });
+            let collected = libc::waitpid(relay, std::ptr::null_mut(), libc::WNOHANG) == -1;
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            libc::alarm(0);
+            assert!(
+                refused.is_err(),
+                "accepted a relay whose exit went unchecked"
+            );
+            assert!(collected, "the launcher left its relay uncollected");
+            return;
+        }
+        if case == "lost-after-acceptance" {
+            let mut child = result.unwrap();
+            let pid = child.id() as i32;
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            let (_child, relay, ()) = receiver.accept_release(child, |_, _| Ok(())).unwrap();
+            let signal = |signal: libc::c_int| {
+                let sent = libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    relay.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                );
+                (sent, io::Error::last_os_error().raw_os_error())
+            };
+            assert_eq!(
+                signal(0).0,
+                0,
+                "the returned handle does not name the relay"
+            );
+            // Another waiter collects the relay by number after acceptance.
+            drop(input);
+            assert_eq!(libc::waitpid(pid, std::ptr::null_mut(), 0), pid);
+            assert_eq!(
+                signal(libc::SIGKILL),
+                (-1, Some(libc::ESRCH)),
+                "the returned handle reached a process after its relay was collected"
+            );
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            return;
+        }
+        if case == "panic" {
+            let mut child = result.unwrap();
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                receiver.accept_release(child, |_, _| -> io::Result<()> {
+                    panic!("member validation panicked")
+                })
+            }));
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            let errno = io::Error::last_os_error().raw_os_error();
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            assert!(unwound.is_err(), "the panic did not reach the caller");
+            assert_eq!(
+                (remaining, errno),
+                (-1, Some(libc::ECHILD)),
+                "a panicking validator left the relay uncollected"
+            );
+            return;
+        }
         if matches!(case.as_str(), "validation" | "observer") {
             let mut child = result.unwrap();
             let input = child.stdin.take();
@@ -604,7 +952,7 @@ fn fixture() {
             case.as_str(),
             "ignore" | "no-cldwait" | "mask" | "wait-payload"
         ) {
-            let (mut child, ()) = receiver
+            let (mut child, _, ()) = receiver
                 .accept_release(result.unwrap(), |_, _| Ok(()))
                 .unwrap();
             let status = child.wait().unwrap();
@@ -619,7 +967,7 @@ fn fixture() {
             Err(error) => Some(error),
             Ok(child) => match receiver.accept_release(child, |_, _| Ok(())) {
                 Err(error) => Some(error),
-                Ok((mut child, ())) => {
+                Ok((mut child, _, ())) => {
                     child.wait().unwrap();
                     None
                 }

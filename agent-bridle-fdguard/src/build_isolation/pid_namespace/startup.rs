@@ -1,7 +1,8 @@
 //! The credentialed handle report and the relay's independent startup result.
-use super::{check, credentialed_pair, read_byte, send_byte};
+use super::{check, credentialed_pair, read_byte, send_byte, signal_pidfd};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::panic::{self, AssertUnwindSafe};
 use std::process::Child;
 
 pub(super) const RELEASED: u8 = b'G';
@@ -89,12 +90,14 @@ impl StartupReport {
     /// Validate the member report on the spawning thread before acknowledging
     /// permission for the payload to proceed. A release can precede death in
     /// pre-exec, or a successful fast exec. Proving entry into the intended
-    /// image requires a witness from that image. Only success returns the relay.
+    /// image requires a witness from that image. Only success returns the relay,
+    /// with its own pidfd: once this returns, another waiter can collect the
+    /// relay and free its number, so wait and signal through the pidfd.
     pub fn accept_release<T>(
         self,
         relay: Child,
         validate: impl FnOnce(OwnedFd, u32) -> io::Result<T>,
-    ) -> io::Result<(Child, T)> {
+    ) -> io::Result<(Child, OwnedFd, T)> {
         self.released_with(relay, validate, |report, pid| {
             let mut byte = [0];
             let packet = crate::receive_message(report.identity.as_fd(), &mut byte)?;
@@ -115,24 +118,46 @@ impl StartupReport {
         relay: Child,
         validate: impl FnOnce(OwnedFd, u32) -> io::Result<T>,
         open: impl FnOnce(&Self, u32) -> io::Result<[OwnedFd; 2]>,
-    ) -> io::Result<(Child, T)> {
+    ) -> io::Result<(Child, OwnedFd, T)> {
         let pid = relay.id();
         let [fd, receipt] = match open(&self, pid) {
             Ok(pair) => pair,
             // No descriptor could be received (for example EMFILE). Only the
             // just-spawned child of this thread may be waited for by number.
             Err(error) => {
-                return Self::cancel_and_collect(&self.control, libc::P_PID, pid, pid, error)
+                return Self::cancel_and_collect(&self.control, pid, libc::P_PID, pid, error)
             }
         };
         let observed = with_waitable_relay(&fd, || Self::receive_status(pid, &fd, &receipt));
         let relay_fd = fd.as_raw_fd() as u32;
+        // A validator that panics still owes the relay its cancellation and
+        // collection: run them, then resume the unwind.
+        let control = &self.control;
+        let validate = |handles, pid| {
+            panic::catch_unwind(AssertUnwindSafe(|| validate(handles, pid))).unwrap_or_else(
+                |unwind| {
+                    let error = io::Error::other("member validation panicked");
+                    let _ =
+                        Self::cancel_and_collect::<T>(control, pid, libc::P_PIDFD, relay_fd, error);
+                    panic::resume_unwind(unwind)
+                },
+            )
+        };
+        let mut accepted = false;
         let validated = match observed {
             Ok(Decision::Released) => validate(self.handles, pid).and_then(|members| {
                 with_waitable_relay(&fd, || {
                     // The relay may already have collected a fast payload.
                     match unsafe { send_byte(self.control.as_raw_fd(), ACCEPTED) } {
-                        Ok(()) => Ok(members),
+                        Ok(()) => {
+                            accepted = true;
+                            if exited(&fd)? {
+                                // A fork alias can take the byte after the relay
+                                // is gone, so an exited relay must show its receipt.
+                                Self::confirm_collection(&self.control, pid)?;
+                            }
+                            Ok(members)
+                        }
                         Err(e)
                             if matches!(e.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) =>
                         {
@@ -144,29 +169,42 @@ impl StartupReport {
                 })
             }),
             Ok(Decision::Collected(error)) => {
-                collect(libc::P_PIDFD, relay_fd)?;
+                collect_relay(pid, libc::P_PIDFD, relay_fd)?;
                 return Err(error);
             }
             Err(error) => Err(error),
         };
         match validated {
-            Ok(members) => Ok((relay, members)),
+            Ok(members) => Ok((relay, fd, members)),
+            // A relay that took the acceptance runs the build and no longer
+            // hears a cancellation, so end it rather than wait the build out.
+            Err(error) if accepted => {
+                kill_relay(libc::P_PIDFD, relay_fd)?;
+                collect_relay(pid, libc::P_PIDFD, relay_fd)?;
+                Err(error)
+            }
             Err(error) => {
-                Self::cancel_and_collect(&self.control, libc::P_PIDFD, relay_fd, pid, error)
+                Self::cancel_and_collect(&self.control, pid, libc::P_PIDFD, relay_fd, error)
             }
         }
     }
 
     fn cancel_and_collect<T>(
         control: &OwnedFd,
+        pid: u32,
         kind: libc::idtype_t,
         id: libc::id_t,
-        pid: u32,
         error: io::Error,
     ) -> io::Result<T> {
         // Shutdown reaches the relay past fork aliases and needs no new fd.
-        unsafe { libc::shutdown(control.as_raw_fd(), libc::SHUT_WR) };
-        collect(kind, id)?;
+        // Where it is refused, a cancellation byte does; where that is
+        // refused too, end the relay rather than wait on it.
+        if unsafe { libc::shutdown(control.as_raw_fd(), libc::SHUT_WR) } != 0
+            && unsafe { send_byte(control.as_raw_fd(), CANCELED) }.is_err()
+        {
+            kill_relay(kind, id)?;
+        }
+        collect_relay(pid, kind, id)?;
         Self::confirm_collection(control, pid)?;
         Err(error)
     }
@@ -250,6 +288,25 @@ pub(super) fn with_waitable_relay<T>(
     use_handle()
 }
 
+/// Whether the relay has exited, collected or not: its pidfd polls readable.
+fn exited(pidfd: &OwnedFd) -> io::Result<bool> {
+    let mut fds = [libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    loop {
+        // SAFETY: the descriptor and its poll slot live across poll.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) } >= 0 {
+            return Ok(fds[0].revents & libc::POLLIN != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 enum Decision {
     Released,
     Collected(io::Error),
@@ -263,6 +320,54 @@ fn collect(kind: libc::idtype_t, id: libc::id_t) -> io::Result<()> {
         Err(e) if e.raw_os_error() == Some(libc::ECHILD) => Ok(()),
         result => result,
     }
+}
+
+/// Collect the relay by its number `pid` when the wait by `kind` and `id` is
+/// refused: a refused wait must not leave the relay uncollected. Like every
+/// wait here, it takes only this thread's children: once a competing waiter
+/// frees the relay's number, another thread's child can have it.
+pub(super) fn collect_relay(pid: u32, kind: libc::idtype_t, id: libc::id_t) -> io::Result<()> {
+    collect(kind, id).or_else(|_| loop {
+        let pid = pid as libc::pid_t;
+        // SAFETY: no status is read.
+        match check(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::__WNOTHREAD) }) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // A competing waiter already collected the relay.
+            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return Ok(()),
+            result => return result,
+        }
+    })
+}
+
+/// Kill the relay only through a pidfd: `id` itself, or one opened for its
+/// number and checked to name this thread's child, since a competing waiter
+/// may have freed the number. Without a descriptor to spare, this fails
+/// rather than signal by number. A relay already gone needs nothing.
+pub(super) fn kill_relay(kind: libc::idtype_t, id: libc::id_t) -> io::Result<()> {
+    let killed = if kind == libc::P_PIDFD {
+        signal_pidfd(id as i32, libc::SIGKILL)
+    } else {
+        open_child(id).and_then(|fd| signal_pidfd(fd.as_raw_fd(), libc::SIGKILL))
+    };
+    match killed {
+        // Collected already, or never this thread's child.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ECHILD)) => Ok(()),
+        result => result,
+    }
+}
+
+/// A pidfd for `pid`, checked to name an uncollected child of this thread.
+fn open_child(pid: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as i32;
+    check(fd)?;
+    // SAFETY: pidfd_open returned this descriptor, and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    wait_for(
+        libc::P_PIDFD,
+        fd.as_raw_fd() as u32,
+        libc::WNOWAIT | libc::WNOHANG,
+    )?;
+    Ok(fd)
 }
 
 fn wait_for(kind: libc::idtype_t, id: libc::id_t, flags: i32) -> io::Result<()> {
