@@ -160,6 +160,11 @@ impl ConfinedProcess {
 /// On Windows a confined process is always an ordinary child. Its handle lets
 /// a supervisor hold the process in a job object. Waiting on the handle
 /// collects nothing: Windows keeps the exit status for every holder.
+///
+/// The handle carries full access: a holder can also end the process, with an
+/// exit code that `wait` then reports, and can duplicate the handle. The child
+/// is already running, so what it starts before it joins a job stays outside
+/// that job.
 #[cfg(windows)]
 impl AsHandle for ConfinedProcess {
     fn as_handle(&self) -> BorrowedHandle<'_> {
