@@ -11,8 +11,9 @@
 //!    permitted set);
 //! 4. mints a [`ToolContext`] from the effective caveats and the sandbox kind.
 //!
-//! Because `ToolContext` has no other constructor, step 4 is the only way a
-//! tool can ever obtain the proof it needs to run.
+//! Because `ToolContext` has no other constructor, a tool can obtain the
+//! proof it needs to run only from a gate method that mints one: `authorize`
+//! (step 4), `evaluate` or `authorize_with_discharge`.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -197,7 +198,8 @@ impl Gate {
         self.generation
     }
 
-    /// The **only** path to a [`ToolContext`].
+    /// One of the three methods that mint a [`ToolContext`], with
+    /// [`Gate::evaluate`] and [`Gate::authorize_with_discharge`].
     ///
     /// See the module docs for the four enforcement steps. Order matters: we
     /// deny on authority/generation *before* charging the budget, so a denied
@@ -278,7 +280,7 @@ impl Gate {
     }
 }
 
-/// Step-up admission (human-presence capabilities) — see [`crate::step_up`].
+/// Step-up admission (human-presence capabilities) — see [`StepUpPolicy`].
 ///
 /// [`Gate::evaluate`] is the pure entry point; when a step-up is owed it returns
 /// [`Decision::NeedsDischarge`] without minting or charging. The caller obtains a
@@ -316,7 +318,8 @@ impl Gate {
         }
     }
 
-    /// Admit a call that owes a step-up by verifying a [`Discharge`].
+    /// Admit a call that owes a step-up by verifying a
+    /// [`Discharge`](crate::Discharge).
     ///
     /// Recomputes the bound [`Challenge`] from `request`, the gate's generation,
     /// and `nonce`, then asks `verifier` to check the proof. On success mints the

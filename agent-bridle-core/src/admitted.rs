@@ -272,8 +272,8 @@ impl AdmittedFence {
     ///
     /// 1. **L3 harness-disjoint:** the runtime closure — the backend-declared
     ///    closure plus the declared `closure`'s `fs_read` entries — touches no
-    ///    harness-private store and no undecidable axis
-    ///    ([`closure_is_harness_disjoint`]).
+    ///    harness-private store and no undecidable axis (the crate checks that
+    ///    the closure is disjoint from harness stores).
     /// 2. **L3 scope (ruleset grain):** the backend's *resolved* authority — the
     ///    conservative upper bound on what the installed fence permits a hostile
     ///    child — is `⊆ delegated ∪ runtime_closure`, with the closure of item 1

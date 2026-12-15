@@ -326,7 +326,7 @@ pub struct Discharge {
     /// `authenticator_data ‖ SHA-256(client_data_json)`.
     pub signature: Vec<u8>,
     /// WebAuthn `authenticatorData` (binary: `rpIdHash‖flags‖signCount‖…`), set
-    /// only when the proof is a WebAuthn/CTAP2 assertion ([`WebAuthnVerifier`]).
+    /// only when the proof is a WebAuthn/CTAP2 assertion (the `WebAuthnVerifier`).
     /// `None` for the raw-Ed25519 path. Backward-compatible on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authenticator_data: Option<Vec<u8>>,
@@ -635,9 +635,10 @@ impl DischargeVerifier for WebAuthnVerifier {
 
 /// The **ES256** (COSE alg −7) sibling of [`WebAuthnVerifier`]. Most platform
 /// passkeys (phone / laptop) sign ECDSA-P256, not EdDSA, so this is what lets
-/// real hardware work. Shares [`webauthn_verify_common`] for the presence/flag/
-/// challenge gating and differs only in the signature suite: an ASN.1-DER ECDSA
-/// signature over `authenticatorData ‖ SHA-256(clientDataJSON)`, verified with a
+/// real hardware work. Shares the crate's common WebAuthn verification
+/// (the private presence/flag/challenge gating) and differs only in the
+/// signature suite: an ASN.1-DER ECDSA signature over
+/// `authenticatorData ‖ SHA-256(clientDataJSON)`, verified with a
 /// P-256 (SEC1) public key (`p256::ecdsa` hashes with SHA-256 internally).
 /// **Off by default** — enable the `verifier-webauthn-es256` cargo feature
 /// (pulls `p256`). Same out-of-scope as the sibling (ADR 0007): no attestation

@@ -11,9 +11,12 @@
 //! alone: a denied host is flagged with a `! DENIED` marker, not a hue.
 //!
 //! Usage:
-//!   BRIDLE_NET_AUDIT=/tmp/egress.jsonl <run the agent>   # producer
-//!   bridle-netmon /tmp/egress.jsonl                       # this monitor
-//!   tail -F /tmp/egress.jsonl | bridle-netmon             # or pipe via stdin
+//!
+//! ```text
+//! BRIDLE_NET_AUDIT=/tmp/egress.jsonl <run the agent>   # producer
+//! bridle-netmon /tmp/egress.jsonl                      # this monitor
+//! tail -F /tmp/egress.jsonl | bridle-netmon            # or pipe via stdin
+//! ```
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};

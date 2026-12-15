@@ -103,7 +103,7 @@ impl GrantBudget {
 }
 
 /// A minted grant: authority ([`Caveats`]) bound to a shared, unforgeable
-/// [`GrantBudget`]. Pass it to [`Registry::dispatch`] and **reuse it across
+/// grant-budget cell. Pass it to [`Registry::dispatch`] and **reuse it across
 /// calls** so the `max_calls` budget persists — mint it once per session
 /// (`Registry::mint_grant`), not per call (a fresh grant per call gives per-call
 /// budget semantics). Cloning a grant shares the *same* budget, and the budget
@@ -278,7 +278,7 @@ impl Registry {
     /// Mint a [`Grant`] from `caveats`. **Reuse the returned grant across calls**
     /// so the `max_calls` budget persists — mint once per session, not per call
     /// (AB-001, #264). Two grants minted from equal caveats carry **independent**
-    /// budgets (each mint allocates its own [`GrantBudget`] cell); a *clone* of one
+    /// budgets (each mint allocates its own budget cell); a *clone* of one
     /// grant shares that grant's budget.
     #[must_use]
     pub fn mint_grant(&self, caveats: Caveats) -> Grant {

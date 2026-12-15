@@ -7,14 +7,15 @@
 //! `agent-mesh-protocol` so every host and tool speaks one lattice.
 //!
 //! The non-bypassable invariant (DESIGN §2): a [`Tool`] can only act through a
-//! [`ToolContext`], and a `ToolContext` can only be minted inside
-//! [`Gate::authorize`]. So the only path to running a tool runs through the
-//! leash, and the tool receives the *meet* of granted-and-required authority —
-//! least authority by construction.
+//! [`ToolContext`], and a `ToolContext` can only be minted inside the
+//! [`Gate`]: by [`Gate::authorize`], [`Gate::evaluate`] or
+//! [`Gate::authorize_with_discharge`]. So the only path to running a tool runs
+//! through the leash, and the tool receives the *meet* of granted-and-required
+//! authority — least authority by construction.
 //!
 //! Dependency budget is deliberately tiny — `anyhow`, `serde`, `serde_json`,
 //! `async-trait`, `agent-mesh-protocol`. No tokio. No brush. Heavy runtimes
-//! live in leaf tool crates only. The [`step_up`] module's content-addressing
+//! live in leaf tool crates only. The `step_up` module's content-addressing
 //! reuses `agent-mesh-protocol`'s BLAKE3 primitive (no new runtime dep); its
 //! production `Ed25519Verifier` is gated behind the off-by-default
 //! `verifier-ed25519` feature (pulls `ed25519-dalek`), so the default build

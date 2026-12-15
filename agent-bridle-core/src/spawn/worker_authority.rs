@@ -3,8 +3,8 @@
 //! Constructible only by decoding a core-framed [`super::TrustedWorkerRequest`]
 //! (no public constructor), so a worker cannot assemble one from tool-specific
 //! payload fields. [`WorkerAuthority::authorize`] mints through
-//! [`Gate::authorize`] — the one mint site — stamping the sandbox kind from the
-//! fence evidence core captured at spawn (#499).
+//! [`Gate::authorize`], stamping the sandbox kind from the fence evidence
+//! core captured at spawn (#499).
 
 use crate::{
     Caveats, EnforcementFloor, FenceEvidence, Gate, Scope, Tool, ToolContext, ToolError, ToolResult,

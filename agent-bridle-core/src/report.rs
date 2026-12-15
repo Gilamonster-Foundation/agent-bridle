@@ -587,7 +587,7 @@ pub fn fence_strength(report: &EnforcementReport) -> Option<AxisEnforcement> {
 /// # The filesystem axes are structurally pinned to `Kernel`
 ///
 /// Every legitimate floor ([`Self::DEFAULT`], [`Self::CONFINED`],
-/// [`Self::from_scalar`], [`Self::uniform`]) requires [`AxisEnforcement::Kernel`]
+/// [`Self::from_scalar`]) requires [`AxisEnforcement::Kernel`]
 /// on both filesystem axes (`uniform` is the sole exception and is documented as
 /// a testing/uniform helper — production callers use the presets). A restricted
 /// filesystem axis must **never** be admitted below a real OS boundary, so a
