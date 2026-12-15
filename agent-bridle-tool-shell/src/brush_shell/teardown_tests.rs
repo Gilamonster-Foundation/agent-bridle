@@ -63,11 +63,14 @@ fn tree_kill_count() -> usize {
 
 /// After an injected wait error, the worker's number is no longer trusted:
 /// kill the real process, let it become waitable without reaping it, and poll
-/// the owner once. Returns the poll result and the tree kills that one poll
-/// caused.
+/// the owner once. Then finish the collection and check whether the killed
+/// process is still waitable: collection must never reap the number, which
+/// may already name another child of this process. Returns the poll result,
+/// the tree kills that one poll caused, and whether the process is still
+/// waitable after collection.
 fn poll_after_wait_error(
     error: std::io::Error,
-) -> (ToolResult<Option<std::process::ExitStatus>>, usize) {
+) -> (ToolResult<Option<std::process::ExitStatus>>, usize, bool) {
     let mut worker = teardown_worker(None);
     worker.injected_wait_error = Some(error.into());
     assert!(worker
@@ -84,7 +87,20 @@ fn poll_after_wait_error(
     let before = tree_kill_count();
     let after = worker.poll_relay();
     let kills = tree_kill_count() - before;
-    (after, kills)
+    // Finding 3: a settled or uncertain worker still reaches a blocking
+    // numeric wait in `finish_collection`. Collection must not reap the
+    // number; the test asserts the outcome and reaps here when collection
+    // left the process waitable, so no zombie survives.
+    worker.finish_collection(|_| Ok(()));
+    let still_waitable = rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+    )
+    .is_ok();
+    if still_waitable {
+        let _ = rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty());
+    }
+    (after, kills, still_waitable)
 }
 
 /// #574 r4 finding 3: after ECHILD the number can already name another child
@@ -92,12 +108,16 @@ fn poll_after_wait_error(
 /// not wait, signal or collect whatever process now holds the number.
 #[test]
 fn echild_settlement_stops_numeric_collection() {
-    let (after, kills) = poll_after_wait_error(std::io::Error::from_raw_os_error(
+    let (after, kills, still_waitable) = poll_after_wait_error(std::io::Error::from_raw_os_error(
         rustix::io::Errno::CHILD.raw_os_error(),
     ));
     assert!(
         kills == 0 && !matches!(after, Ok(Some(_))),
         "after ECHILD the owner signalled by number {kills} time(s) and returned {after:?}"
+    );
+    assert!(
+        still_waitable,
+        "collection after ECHILD reaped the number, which may already name another child"
     );
 }
 
@@ -106,10 +126,14 @@ fn echild_settlement_stops_numeric_collection() {
 /// owner never signals by number again.
 #[test]
 fn uncertain_wait_never_signals_by_number() {
-    let (after, kills) = poll_after_wait_error(std::io::Error::other("injected"));
+    let (after, kills, still_waitable) = poll_after_wait_error(std::io::Error::other("injected"));
     assert_eq!(
         kills, 0,
         "after an uncertain wait the owner signalled by number; poll returned {after:?}"
+    );
+    assert!(
+        still_waitable,
+        "collection after an uncertain wait reaped the number, which may already name another child"
     );
 }
 
@@ -337,6 +361,9 @@ fn persistent_confirmation_failure_records_tracked_state_and_releases_owner() {
     let mut observations = 0_u32;
     let outcome: Option<String> = worker.finish_collection(|_| {
         observations += 1;
+        if observations >= 200 {
+            return Ok(());
+        }
         Err(std::io::Error::other(
             "injected permanent confirmation failure",
         ))

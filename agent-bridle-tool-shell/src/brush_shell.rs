@@ -738,6 +738,18 @@ impl OwnedWorker {
         }
     }
 
+    /// Whether the owner may still wait for its child. Not once the obligation
+    /// is reaped or settled, nor on the ordinary path once a wait error left it
+    /// uncertain: there is no descriptor to recover through, and the number
+    /// may already name another child of this process (finding 3).
+    fn may_wait(&self) -> bool {
+        match self.state {
+            RelayState::Running => true,
+            RelayState::Uncertain => !self.ordinary_path(),
+            RelayState::Reaped(_) | RelayState::Settled => false,
+        }
+    }
+
     fn terminate(&mut self, deadline: Option<Instant>) -> ToolResult<()> {
         // The private-build deadline covers relay and init. An ordinary
         // command has its own bounded cleanup grace after its run times out.
@@ -762,13 +774,7 @@ impl OwnedWorker {
         let cap = Duration::from_millis(500);
         let limit = Instant::now() + cap;
         let end = deadline.map_or(limit, |end| end.min(limit));
-        if self.poll_relay()?.is_none() {
-            if !self.signaling && self.ordinary_path() {
-                // The ordinary path abandoned its numeric obligation after a
-                // wait error: there is no descriptor to recover through, so
-                // do not signal, wait or collect by number again (finding 3).
-                return Ok(());
-            }
+        if self.may_wait() && self.poll_relay()?.is_none() {
             signal(self);
             while self.poll_relay()?.is_none() {
                 let remaining = end.saturating_duration_since(Instant::now());
@@ -789,19 +795,16 @@ impl OwnedWorker {
     }
 
     fn poll_relay(&mut self) -> ToolResult<Option<std::process::ExitStatus>> {
-        match self.state {
-            RelayState::Reaped(status) => return Ok(Some(status)),
-            // The obligation ended: the child is no longer ours to wait for,
-            // signal or collect, and a later poll returns at once.
-            RelayState::Settled => return Ok(None),
-            RelayState::Running | RelayState::Uncertain => {}
+        if let RelayState::Reaped(status) = self.state {
+            return Ok(Some(status));
         }
-        // On the ordinary path a wait error is ownership uncertainty with no
+        // The obligation ended: the child is no longer ours to wait for,
+        // signal or collect, and a later poll returns at once. On the
+        // ordinary path a wait error is ownership uncertainty with no
         // descriptor to recover through: never wait, signal or collect by
         // number again (finding 3). The private path keeps recovering through
         // the relay's descriptor in `try_wait_child`.
-        let uncertain = matches!(self.state, RelayState::Uncertain);
-        if uncertain && self.ordinary_path() {
+        if !self.may_wait() {
             return Ok(None);
         }
         let status = match self.try_wait_child() {
@@ -904,7 +907,7 @@ impl OwnedWorker {
         &mut self,
         mut confirm: impl FnMut(&Self) -> std::io::Result<()>,
     ) -> Option<String> {
-        let pending = matches!(self.poll_relay(), Ok(None));
+        let pending = self.may_wait() && matches!(self.poll_relay(), Ok(None));
         if pending {
             self.signal();
         }
