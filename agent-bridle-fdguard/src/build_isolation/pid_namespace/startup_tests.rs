@@ -288,6 +288,29 @@ fn an_unchecked_acceptance_ends_the_relay() {
     run_case("exit-check-refused");
 }
 
+/// A launcher refused the signal through the relay's pidfd returns that
+/// refusal. It does not fall back to a signal by number, which a policy may
+/// still allow.
+#[test]
+fn a_refused_pidfd_kill_never_falls_back_to_a_number() {
+    run_case("kill-pidfd-only-refused");
+}
+
+/// A launcher that may not signal an accepted relay through its pidfd returns
+/// at once rather than wait out the build, and never signals it by number.
+#[test]
+fn a_refused_kill_after_acceptance_returns_rather_than_waits() {
+    run_case("exit-kill-refused");
+}
+
+/// An acceptance send refused while the relay still waits is cancelled, so
+/// the relay collects its members and confirms that before the launcher
+/// returns.
+#[test]
+fn a_refused_acceptance_send_still_cancels() {
+    run_case("accept-send-refused");
+}
+
 /// Acceptance returns the relay's own pidfd. Once another waiter collects
 /// the relay, a signal through it fails rather than following the number.
 #[test]
@@ -498,6 +521,9 @@ fn fixture() {
             | "cancel-refused"
             | "kill-refused"
             | "exit-check-refused"
+            | "kill-pidfd-only-refused"
+            | "exit-kill-refused"
+            | "accept-send-refused"
             | "lost-after-acceptance" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
@@ -651,6 +677,9 @@ fn fixture() {
                     | "cancel-refused"
                     | "kill-refused"
                     | "exit-check-refused"
+                    | "kill-pidfd-only-refused"
+                    | "exit-kill-refused"
+                    | "accept-send-refused"
                     | "lost-after-acceptance"
                     | "fast-exec"
             ) {
@@ -863,6 +892,91 @@ fn fixture() {
                 "accepted a relay whose exit went unchecked"
             );
             assert!(collected, "the launcher left its relay uncollected");
+            return;
+        }
+        if case == "kill-pidfd-only-refused" {
+            let mut child = result.unwrap();
+            let relay = child.id() as i32;
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            // Hang guard: a relay nobody ended runs until the payload's input
+            // closes.
+            libc::alarm(30);
+            // Nothing may cancel the relay or signal it through its pidfd; a
+            // signal by number is still allowed.
+            refuse(libc::SYS_shutdown, Vec::new());
+            refuse(libc::SYS_sendto, Vec::new());
+            refuse(libc::SYS_pidfd_send_signal, Vec::new());
+            let refused = receiver.accept_release(child, |_, _| {
+                Err::<(), _>(io::Error::from_raw_os_error(libc::EMFILE))
+            });
+            drop(input);
+            let mut status = 0;
+            let ended = libc::waitpid(relay, &mut status, 0);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            libc::alarm(0);
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            assert!(
+                ended == relay && libc::WIFEXITED(status),
+                "the relay was signalled by number"
+            );
+            return;
+        }
+        if case == "exit-kill-refused" {
+            let mut child = result.unwrap();
+            let relay = child.id() as i32;
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            // Hang guard: a relay that took the acceptance runs until the
+            // payload's input closes.
+            libc::alarm(30);
+            let refused = receiver.accept_release(child, |_, _| {
+                // From here on, only the exit check after acceptance polls,
+                // and nothing may signal the relay through its pidfd.
+                refuse(libc::SYS_ppoll, Vec::new());
+                #[cfg(target_arch = "x86_64")]
+                refuse(libc::SYS_poll, Vec::new());
+                refuse(libc::SYS_pidfd_send_signal, Vec::new());
+                Ok(())
+            });
+            drop(input);
+            let mut status = 0;
+            let ended = libc::waitpid(relay, &mut status, 0);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            libc::alarm(0);
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            assert!(
+                ended == relay && libc::WIFEXITED(status),
+                "the accepted relay was signalled by number"
+            );
+            return;
+        }
+        if case == "accept-send-refused" {
+            let mut child = result.unwrap();
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            // Hang guard: an undelivered cancellation leaves the launcher
+            // waiting on a relay whose payload's input stays open.
+            libc::alarm(30);
+            // The acceptance byte cannot be sent; a shutdown still cancels.
+            let refused = receiver.accept_release(child, |_, _| {
+                refuse(libc::SYS_sendto, Vec::new());
+                Ok(())
+            });
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            let errno = io::Error::last_os_error().raw_os_error();
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            libc::alarm(0);
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            assert_eq!(
+                (remaining, errno),
+                (-1, Some(libc::ECHILD)),
+                "a refused acceptance send was not cancelled"
+            );
             return;
         }
         if case == "lost-after-acceptance" {
