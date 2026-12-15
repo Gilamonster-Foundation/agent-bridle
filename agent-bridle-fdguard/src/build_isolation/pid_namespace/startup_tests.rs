@@ -3,6 +3,10 @@
 //! can be tested without wedging the runner.
 
 use super::*;
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule,
+};
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -32,25 +36,11 @@ fn run_case(case: &str) {
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
 }
 
-/// This thread's `waitid` on a pidfd fails with EACCES; `waitpid` still works.
-fn refuse_pidfd_waits() {
-    use seccompiler::{
-        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-        SeccompRule,
-    };
-    let pidfd = SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Dword,
-        SeccompCmpOp::Eq,
-        libc::P_PIDFD as u64,
-    )
-    .unwrap();
+/// This thread's `call` fails with EACCES where it matches `rules`, or always
+/// if there are none.
+fn refuse(call: i64, rules: Vec<SeccompRule>) {
     let program: BpfProgram = SeccompFilter::new(
-        [(
-            libc::SYS_waitid,
-            vec![SeccompRule::new(vec![pidfd]).unwrap()],
-        )]
-        .into(),
+        [(call, rules)].into(),
         SeccompAction::Allow,
         SeccompAction::Errno(libc::EACCES as u32),
         std::env::consts::ARCH.try_into().unwrap(),
@@ -59,6 +49,21 @@ fn refuse_pidfd_waits() {
     .try_into()
     .unwrap();
     seccompiler::apply_filter(&program).unwrap();
+}
+
+/// This thread's `waitid` on a pidfd fails with EACCES; `waitpid` still works.
+fn refuse_pidfd_waits() {
+    let pidfd = SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Eq,
+        libc::P_PIDFD as u64,
+    )
+    .unwrap();
+    refuse(
+        libc::SYS_waitid,
+        vec![SeccompRule::new(vec![pidfd]).unwrap()],
+    );
 }
 
 #[test]
@@ -233,6 +238,20 @@ fn a_refused_pidfd_wait_still_collects_the_relay() {
     run_case("pidfd-wait-refused");
 }
 
+/// A launcher that may not shut down its endpoint still cancels the relay,
+/// and the relay still collects both members.
+#[test]
+fn a_refused_shutdown_still_cancels_the_relay() {
+    run_case("shutdown-refused");
+}
+
+/// A launcher that may neither shut down nor send ends the relay rather than
+/// wait on it.
+#[test]
+fn a_refused_cancellation_ends_the_relay() {
+    run_case("cancel-refused");
+}
+
 /// Refusal relinquishes the caller's Child even when raw waitid collected the relay.
 #[test]
 fn public_refusal_returns_no_reaped_child() {
@@ -393,7 +412,8 @@ fn fixture() {
         )
         .then(|| sender.control.try_clone().unwrap());
         let mut cmd = Command::new(match case.as_str() {
-            "validation" | "observer" | "panic" | "pidfd-wait-refused" => "cat",
+            "validation" | "observer" | "panic" | "pidfd-wait-refused" | "shutdown-refused"
+            | "cancel-refused" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
         });
@@ -538,7 +558,13 @@ fn fixture() {
             }
             if matches!(
                 mode,
-                "observer" | "validation" | "panic" | "pidfd-wait-refused" | "fast-exec"
+                "observer"
+                    | "validation"
+                    | "panic"
+                    | "pidfd-wait-refused"
+                    | "shutdown-refused"
+                    | "cancel-refused"
+                    | "fast-exec"
             ) {
                 return Ok(()); // exec cat, held live by the launcher
             }
@@ -660,6 +686,36 @@ fn fixture() {
                 (-1, Some(libc::ECHILD)),
                 "a refused pidfd wait left the relay uncollected"
             );
+            return;
+        }
+        if matches!(case.as_str(), "shutdown-refused" | "cancel-refused") {
+            let mut child = result.unwrap();
+            let relay = child.id() as i32;
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            // Hang guard: an undelivered cancellation leaves the launcher
+            // waiting on a relay whose payload's input stays open.
+            libc::alarm(30);
+            refuse(libc::SYS_shutdown, Vec::new());
+            if case == "cancel-refused" {
+                refuse(libc::SYS_sendto, Vec::new());
+            }
+            let refused = receiver.accept_release(child, |_, _| {
+                Err::<(), _>(io::Error::from_raw_os_error(libc::EMFILE))
+            });
+            let collected = libc::waitpid(relay, std::ptr::null_mut(), libc::WNOHANG) == -1;
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            libc::alarm(0);
+            assert!(collected, "the launcher left its relay uncollected");
+            if case == "shutdown-refused" {
+                assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EMFILE));
+                assert_eq!(remaining, -1, "the relay left a member uncollected");
+            } else {
+                assert!(refused.is_err());
+            }
             return;
         }
         if case == "panic" {

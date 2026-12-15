@@ -187,7 +187,13 @@ impl StartupReport {
         error: io::Error,
     ) -> io::Result<T> {
         // Shutdown reaches the relay past fork aliases and needs no new fd.
-        unsafe { libc::shutdown(control.as_raw_fd(), libc::SHUT_WR) };
+        // Where it is refused, a cancellation byte does; where that is
+        // refused too, end the relay rather than wait on it.
+        if unsafe { libc::shutdown(control.as_raw_fd(), libc::SHUT_WR) } != 0
+            && unsafe { send_byte(control.as_raw_fd(), CANCELED) }.is_err()
+        {
+            relay.kill()?;
+        }
         collect_relay(relay, kind, id)?;
         Self::confirm_collection(control, relay.id())?;
         Err(error)
