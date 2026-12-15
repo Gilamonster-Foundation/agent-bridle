@@ -3569,9 +3569,9 @@ mod tests {
     }
 
     /// The client end must close once shutdown has begun, before the proxy is
-    /// finalized. A 10 s read timeout — a hang guard below the worker's own
-    /// 30 s `CONN_TIMEOUT` — so only the proxy's shutdown handling can close
-    /// the client within it. Only end-of-file, a connection reset or a
+    /// finalized. Only the shutdown sweep can close the client: a worker that
+    /// times out drops only its own copies of the socket. The 10 s read
+    /// timeout is only a hang guard. Only end-of-file, a connection reset or a
     /// connection abort counts as closed; any other error (a timeout included)
     /// fails the test.
     fn assert_client_closed_within_hang_guard(client: &mut TcpStream) {
