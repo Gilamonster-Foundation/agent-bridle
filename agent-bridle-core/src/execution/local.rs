@@ -236,6 +236,10 @@ impl LocalExecutionBackend {
                 #[cfg(target_os = "linux")]
                 SignalTarget::Private(relay) => {
                     let _ = relay.signal(rustix::process::Signal::KILL);
+                    // A refused signal must not block on collection while the
+                    // build namespace still holds init's shutdown endpoint.
+                    // Dropping the namespace ends it first (#574 r9, finding 5).
+                    drop(build_namespace);
                     let _ = child.wait();
                 }
             }
@@ -384,10 +388,15 @@ fn abandon_unattached(child: &mut Child, pid: u32, proxy: Option<crate::net_prox
     drop(proxy);
 }
 
-fn wait_for_leader(child: &mut Child, ctx: &Reaping) -> std::io::Result<std::process::ExitStatus> {
+fn wait_for_leader(
+    child: &mut Child,
+    ctx: &mut Reaping,
+) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(target_os = "linux")]
     if let Some(relay) = child.private_relay().cloned() {
-        return ctx.control.wait_private(&relay, || child.wait());
+        return ctx
+            .control
+            .wait_private(&relay, &mut ctx.build_namespace, || child.wait());
     }
     let status = child.wait();
     ctx.control.retire_leader(false);
@@ -399,7 +408,7 @@ fn reap(child: &mut Child, mut ctx: Reaping) {
         sink: ctx.sink.clone(),
         control: Arc::clone(&ctx.control),
     };
-    let status = wait_for_leader(child, &ctx);
+    let status = wait_for_leader(child, &mut ctx);
     // A private build's members are gone only once init exits.
     #[cfg(target_os = "linux")]
     if let Err(error) = ctx.build_namespace.as_ref().map_or(Ok(()), |namespace| {
@@ -633,6 +642,7 @@ impl LocalControl {
     fn wait_private(
         &self,
         relay: &crate::PrivateRelay,
+        namespace: &mut Option<crate::BuildNamespace>,
         reap: impl FnOnce() -> std::io::Result<std::process::ExitStatus>,
     ) -> std::io::Result<std::process::ExitStatus> {
         let observed = relay.wait();
@@ -640,6 +650,10 @@ impl LocalControl {
         if let Err(error) = observed {
             if error.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error()) {
                 let _ = relay.signal(rustix::process::Signal::KILL);
+                // A refused signal must not block on collection while the
+                // build namespace still holds init's shutdown endpoint.
+                // Dropping it ends the namespace first (#574 r9, finding 5).
+                drop(namespace.take());
                 let _ = reap();
             }
             return Err(error);
@@ -854,7 +868,7 @@ mod reaping_tests {
         control.arm(SignalTarget::Private(relay.clone()));
         let mut signals = Vec::new();
         control
-            .wait_private(&relay, || {
+            .wait_private(&relay, &mut None, || {
                 let status = child.wait()?;
                 control.kill_with(|pid, _| signals.push(pid)).unwrap();
                 Ok(status)
