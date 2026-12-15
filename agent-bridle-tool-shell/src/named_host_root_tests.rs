@@ -212,7 +212,7 @@ fn disabled_route_does_not_parse_or_change_ordinary_errors() {
     );
 }
 
-/// A source past the inspector's nesting bounds keeps the ordinary route,
+/// A source past the inspector's token-scan bounds keeps the ordinary route,
 /// which owns its own worker input bounds: the lowering returns `Ok(None)`
 /// rather than refusing. `bash -n` accepts every source below.
 #[test]
@@ -310,7 +310,7 @@ fn a_word_past_its_own_nesting_weight_keeps_the_ordinary_route() {
     );
 }
 
-/// Past a nesting bound, malformed syntax keeps the ordinary route too.
+/// Past a token-scan bound, malformed syntax keeps the ordinary route too.
 /// Two kinds of source still fail closed there: one the tokenizer rejects,
 /// and one that panics the tokenizer.
 #[test]
@@ -318,7 +318,7 @@ fn past_a_nesting_bound_malformed_syntax_keeps_the_ordinary_route() {
     let malformed = format!("{}; fi", "( ".repeat(9));
     assert!(
         lower_named_host_root_command(&malformed).unwrap().is_none(),
-        "a syntax error past a nesting bound keeps the ordinary route: {malformed:?}"
+        "a syntax error past a token-scan bound keeps the ordinary route: {malformed:?}"
     );
     let unterminated_quote = format!("{}'x", "( ".repeat(9));
     let error = lower_named_host_root_command(&unterminated_quote)

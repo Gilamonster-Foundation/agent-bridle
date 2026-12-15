@@ -32,9 +32,11 @@ use crate::shell_inspect::{
 /// case bounds, or an array index's weight) returns `Ok(None)` without
 /// parsing. Otherwise malformed Brush syntax returns the normal parse error,
 /// and a source that panics the parser returns an error. After the parse,
-/// the root and each argument are read in order: a word past its own
-/// nesting weight returns `Ok(None)`, and one that panics the parser returns
-/// an error, whichever comes first.
+/// the command is read from its start, and the first word or form that
+/// keeps the ordinary route or panics the parser decides: an assignment, a
+/// redirect, a dynamic word, a root that is relative or holds `..`, or a
+/// word past its own nesting weight returns `Ok(None)`, and a word that
+/// panics the parser returns an error.
 pub fn lower_named_host_root_command(
     source: &str,
 ) -> Result<Option<(String, Vec<String>)>, ShellInspectionError> {
@@ -54,7 +56,8 @@ fn lower_literal_command(
     // Past any bound of the scans, the lowering keeps the ordinary route,
     // which owns its existing worker input bounds: the parent parses
     // nothing on that route. Within the bounds, malformed syntax and a
-    // parser panic fail closed in the parse below. A source the tokenizer
+    // parser panic fail closed in the program parse below; `# Errors` gives
+    // the order in which the words after it are read. A source the tokenizer
     // rejects or panics on fails closed past a token-scan bound too. The
     // scan tokenizes first, so a tokenizer panic fails closed there. A
     // rejected source gives the scan no tokens, so the parse below reports
