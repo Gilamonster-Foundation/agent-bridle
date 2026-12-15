@@ -1,7 +1,7 @@
 //! The credentialed handle report and the relay's independent startup result.
-use super::{check, credentialed_pair, read_byte, send_byte};
+use super::{check, credentialed_pair, read_byte, send_byte, signal_pidfd};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::Child;
 
@@ -194,7 +194,7 @@ impl StartupReport {
         if unsafe { libc::shutdown(control.as_raw_fd(), libc::SHUT_WR) } != 0
             && unsafe { send_byte(control.as_raw_fd(), CANCELED) }.is_err()
         {
-            relay.kill()?;
+            kill_relay(kind, id)?;
         }
         collect_relay(relay, kind, id)?;
         Self::confirm_collection(control, relay.id())?;
@@ -314,10 +314,56 @@ fn collect(kind: libc::idtype_t, id: libc::id_t) -> io::Result<()> {
     }
 }
 
-/// Collect the relay, through its `Child` when the wait by `kind` and `id` is
-/// refused: a refused wait must not drop the relay's only owner.
-fn collect_relay(relay: &mut Child, kind: libc::idtype_t, id: libc::id_t) -> io::Result<()> {
-    collect(kind, id).or_else(|_| relay.wait().map(drop))
+/// Collect the relay by number when the wait by `kind` and `id` is refused:
+/// a refused wait must not drop the relay's only owner. Like every wait
+/// here, it takes only this thread's children: once a competing waiter
+/// frees the relay's number, another thread's child can have it.
+pub(super) fn collect_relay(
+    relay: &mut Child,
+    kind: libc::idtype_t,
+    id: libc::id_t,
+) -> io::Result<()> {
+    collect(kind, id).or_else(|_| loop {
+        let pid = relay.id() as libc::pid_t;
+        // SAFETY: no status is read.
+        match check(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::__WNOTHREAD) }) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // A competing waiter already collected the relay.
+            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return Ok(()),
+            result => return result,
+        }
+    })
+}
+
+/// Kill the relay only through a pidfd: `id` itself, or one opened for its
+/// number and checked to name this thread's child, since a competing waiter
+/// may have freed the number. Without a descriptor to spare, this fails
+/// rather than signal by number. A relay already gone needs nothing.
+pub(super) fn kill_relay(kind: libc::idtype_t, id: libc::id_t) -> io::Result<()> {
+    let killed = if kind == libc::P_PIDFD {
+        signal_pidfd(id as i32, libc::SIGKILL)
+    } else {
+        open_child(id).and_then(|fd| signal_pidfd(fd.as_raw_fd(), libc::SIGKILL))
+    };
+    match killed {
+        // Collected already, or never this thread's child.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ECHILD)) => Ok(()),
+        result => result,
+    }
+}
+
+/// A pidfd for `pid`, checked to name an uncollected child of this thread.
+fn open_child(pid: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as i32;
+    check(fd)?;
+    // SAFETY: pidfd_open returned this descriptor, and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    wait_for(
+        libc::P_PIDFD,
+        fd.as_raw_fd() as u32,
+        libc::WNOWAIT | libc::WNOHANG,
+    )?;
+    Ok(fd)
 }
 
 fn wait_for(kind: libc::idtype_t, id: libc::id_t, flags: i32) -> io::Result<()> {
