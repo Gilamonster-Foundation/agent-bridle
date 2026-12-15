@@ -137,6 +137,36 @@ fn uncertain_wait_never_signals_by_number() {
     );
 }
 
+/// A wait error at `finish_collection`'s own poll leaves an ordinary worker
+/// uncertain, with no descriptor to recover through. Collection must not wait
+/// for the number, which may already name another child of this process.
+#[test]
+fn a_poll_error_at_collection_never_collects_by_number() {
+    let mut worker = teardown_worker(None);
+    let pid = rustix::process::Pid::from_raw(worker.confined.child.id() as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+    rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+    )
+    .unwrap();
+    // One wait error, consumed by finish_collection's own poll.
+    worker.injected_wait_error = Some(std::io::Error::other("injected").into());
+    worker.finish_collection(|_| Ok(()));
+    let still_waitable = rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+    )
+    .is_ok();
+    if still_waitable {
+        let _ = rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty());
+    }
+    assert!(
+        still_waitable,
+        "collection after a poll error reaped the number, which may already name another child"
+    );
+}
+
 /// #574: losing our child at the wait boundary must disarm every later
 /// termination request. The recorder never delivers a signal.
 #[test]
@@ -543,15 +573,17 @@ fn a_failed_confirmation_ends_the_namespace_before_collecting() {
     );
 }
 
-/// A wait error at `finish_collection`'s own poll leaves the relay not
-/// pending. With every confirmation failing, the namespace must still end
-/// before the readers' join: the payload's reader otherwise waits on a member
-/// that init's open shutdown endpoint keeps alive. The 20 s receive is a hang
-/// guard: without the fix, the join never returns.
+/// A wait error at `finish_collection`'s own poll leaves the relay uncertain,
+/// and a private relay is still collected through its descriptor. With every
+/// confirmation failing, the namespace must end before that collection and
+/// the readers' join: the payload's reader otherwise waits on a member that
+/// init's open shutdown endpoint keeps alive. The 20 s receive is a hang
+/// guard: without the namespace's end, the join never returns.
 #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
 #[test]
 fn a_poll_error_at_collection_still_releases_the_readers() {
     use agent_bridle_core::{ChildNetworkPolicy, ConfinedCommand, ConfinedStdio};
+    use std::os::fd::AsFd;
     if !agent_bridle_core::landlock_is_supported() {
         assert!(std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none());
         return;
@@ -596,6 +628,13 @@ fn a_poll_error_at_collection_still_releases_the_readers() {
     let stdin = build.child.stdin.take().unwrap();
     let mut out = build.child.stdout.take().unwrap();
     let relay = namespace.relay().clone();
+    // Opened while the relay is surely this test's child, so the check below
+    // cannot reach a reused number.
+    let relay_pidfd = rustix::process::pidfd_open(
+        rustix::process::Pid::from_raw(build.child.id() as i32).unwrap(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .unwrap();
     let mut worker = teardown_worker(None);
     worker.confined.child.kill().unwrap();
     worker.confined.child.wait().unwrap();
@@ -612,7 +651,18 @@ fn a_poll_error_at_collection_still_releases_the_readers() {
     let started = Instant::now();
     let collector = std::thread::spawn(move || {
         let failure = worker.finish_collection(|_| Err(std::io::Error::other("refused")));
-        let _ = done_tx.send(failure);
+        // The relay is collected through its descriptor before
+        // finish_collection returns, so its pidfd has no child left to wait
+        // for. Without that collection, the relay is still running or a
+        // zombie.
+        let collected = matches!(
+            rustix::process::waitid(
+                rustix::process::WaitId::PidFd(relay_pidfd.as_fd()),
+                rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOHANG,
+            ),
+            Err(rustix::io::Errno::CHILD)
+        );
+        let _ = done_tx.send((failure, collected));
         worker
     });
     let returned = done_rx.recv_timeout(Duration::from_secs(20));
@@ -621,7 +671,11 @@ fn a_poll_error_at_collection_still_releases_the_readers() {
     let _ = relay.signal(rustix::process::Signal::KILL);
     drop(collector.join().unwrap());
     assert!(
-        matches!(returned, Ok(Some(_))),
+        matches!(returned, Ok((Some(_), _))),
         "finish_collection must release the readers within the hang guard: {returned:?} after {waited:?}"
+    );
+    assert!(
+        matches!(returned, Ok((_, true))),
+        "the relay must be collected through its descriptor: {returned:?}"
     );
 }

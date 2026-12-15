@@ -907,7 +907,12 @@ impl OwnedWorker {
         &mut self,
         mut confirm: impl FnMut(&Self) -> std::io::Result<()>,
     ) -> Option<String> {
-        let pending = self.may_wait() && matches!(self.poll_relay(), Ok(None));
+        // The poll can end the obligation (a status, or ECHILD) or leave it
+        // uncertain. An uncertain private relay is still collected through
+        // its descriptor, so check `may_wait` again after the poll instead
+        // of treating a poll error as the end.
+        let pending =
+            self.may_wait() && !matches!(self.poll_relay(), Ok(Some(_))) && self.may_wait();
         if pending {
             self.signal();
         }
