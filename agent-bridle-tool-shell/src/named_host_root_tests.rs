@@ -310,6 +310,50 @@ fn a_word_past_its_own_nesting_weight_keeps_the_ordinary_route() {
     );
 }
 
+/// A word that would panic the parser, after a word past its own nesting
+/// weight, keeps the ordinary route: the lowering stops reading at the
+/// first, where main's lowering read on and refused. After a word that
+/// lowers, the same panic fails closed.
+#[test]
+fn a_panic_after_a_word_past_its_own_weight_keeps_the_ordinary_route() {
+    let source = |count: usize| {
+        format!(
+            "/bin/echo '$(cat <<X\n)\nX\n){}' {{1..2..99999999999999999999}}",
+            "$(:)".repeat(count)
+        )
+    };
+    assert!(
+        lower_named_host_root_command(&source(10))
+            .unwrap()
+            .is_none(),
+        "a panicking word after ten `$(:)` and a hidden closer keeps the ordinary route"
+    );
+    let error = lower_named_host_root_command(&source(9))
+        .expect_err("a panicking word after a word that lowers fails closed");
+    assert!(error.message().contains("panicked"), "{error}");
+}
+
+/// More than four `case W in` runs open at once among a command's arguments
+/// keep the ordinary route, as inspection refuses them, where main's lowering
+/// named its root. Four, or five that an `esac` closes each, still lower.
+#[test]
+fn case_runs_open_at_once_among_arguments_keep_the_ordinary_route() {
+    let open = |count: usize| format!("/bin/echo{}", " case x in".repeat(count));
+    assert!(
+        lower_named_host_root_command(&open(5)).unwrap().is_none(),
+        "five open `case x in` runs keep the ordinary route"
+    );
+    assert!(
+        lower_named_host_root_command(&open(4)).unwrap().is_some(),
+        "four open `case x in` runs still lower to a named root"
+    );
+    let closed = format!("/bin/echo{}", " case x in esac".repeat(5));
+    assert!(
+        lower_named_host_root_command(&closed).unwrap().is_some(),
+        "five runs that an `esac` closes still lower to a named root"
+    );
+}
+
 /// Past a token-scan bound, malformed syntax keeps the ordinary route too.
 /// Two kinds of source still fail closed there: one the tokenizer rejects,
 /// and one that panics the tokenizer.
