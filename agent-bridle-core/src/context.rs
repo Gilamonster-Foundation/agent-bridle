@@ -4,8 +4,9 @@
 //!
 //! - has **private fields** and **no public constructor**, so it cannot be
 //!   forged outside this crate;
-//! - is minted **only** by [`crate::Gate::authorize`] (via the crate-private
-//!   [`ToolContext::mint`]);
+//! - is minted **only** by the gate, through the crate-private
+//!   [`ToolContext::mint`], which [`crate::Gate::authorize`], [`crate::Gate::evaluate`]
+//!   and [`crate::Gate::authorize_with_discharge`] call;
 //! - carries the **effective** caveats (`granted.meet(required)`) plus the
 //!   [`SandboxKind`] actually in force.
 //!
@@ -21,8 +22,9 @@ use crate::{Caveats, EnforcementFloor, SandboxKind, Scope, ToolError, ToolResult
 /// Proof that a tool invocation has passed the capability leash, carrying the
 /// least-authority caveats it is permitted to act under.
 ///
-/// Constructible only inside this crate (via the crate-private minting entry
-/// point, called solely by [`crate::Gate::authorize`]). There is intentionally no public
+/// Constructible only inside this crate: its crate-private constructor is
+/// called only by [`crate::Gate::authorize`], [`crate::Gate::evaluate`] and
+/// [`crate::Gate::authorize_with_discharge`]. There is intentionally no public
 /// constructor and no `pub` field — that un-forgeability is the enforcement.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -37,8 +39,10 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
-    /// The **only** mint site. Crate-private so that [`crate::Gate::authorize`]
-    /// is the single place a `ToolContext` can come into existence.
+    /// The **only** mint site. Crate-private so that only the gate's admission
+    /// paths, [`crate::Gate::authorize`], [`crate::Gate::evaluate`] and
+    /// [`crate::Gate::authorize_with_discharge`], can bring a `ToolContext` into
+    /// existence.
     pub(crate) fn mint(
         effective: Caveats,
         sandbox_kind: SandboxKind,

@@ -197,7 +197,8 @@ impl Gate {
         self.generation
     }
 
-    /// The **only** path to a [`ToolContext`].
+    /// One of the three paths to a [`ToolContext`], with [`Gate::evaluate`] and
+    /// [`Gate::authorize_with_discharge`].
     ///
     /// See the module docs for the four enforcement steps. Order matters: we
     /// deny on authority/generation *before* charging the budget, so a denied
@@ -278,7 +279,7 @@ impl Gate {
     }
 }
 
-/// Step-up admission (human-presence capabilities) — see the `step_up` module.
+/// Step-up admission (human-presence capabilities) — see [`StepUpPolicy`].
 ///
 /// [`Gate::evaluate`] is the pure entry point; when a step-up is owed it returns
 /// [`Decision::NeedsDischarge`] without minting or charging. The caller obtains a
@@ -316,7 +317,8 @@ impl Gate {
         }
     }
 
-    /// Admit a call that owes a step-up by verifying a [`crate::step_up::Discharge`].
+    /// Admit a call that owes a step-up by verifying a
+    /// [`Discharge`](crate::Discharge).
     ///
     /// Recomputes the bound [`Challenge`] from `request`, the gate's generation,
     /// and `nonce`, then asks `verifier` to check the proof. On success mints the

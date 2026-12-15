@@ -338,9 +338,9 @@ pub trait Sandbox: Send + Sync {
     /// runtime substrate (the loader, library/system-data read base, the resolved
     /// image of a granted program, device sinks) but MUST be disjoint from
     /// harness-private authority (secrets, keys, control sockets, the authority/
-    /// provenance store) — the crate's canonical harness-disjointness check,
-    /// the one canonical guard `AdmittedFence::admit` applies. The default
-    /// declares nothing (`empty_closure`); each backend overrides with the
+    /// provenance store) — see `closure_is_harness_disjoint`, the one canonical
+    /// guard [`AdmittedFence::admit`](crate::AdmittedFence::admit) applies. The
+    /// default declares nothing (`empty_closure`); each backend overrides with the
     /// substrate it actually adds, so a *legitimate* grant admits as `Subset`
     /// while an undeclared widening still refuses.
     fn runtime_closure(&self, effective: &Caveats) -> crate::ResolvedAuthority {
@@ -1935,7 +1935,7 @@ pub(crate) mod landlock_impl {
     /// kernel ≥ 6.7). Probed non-destructively — creates but never
     /// `restrict_self`s a throwaway ruleset. This is the *capability* threshold
     /// (TCP rules first appear at V4), distinct from the configurable request
-    /// floor in the crate's ABI-from-u32 conversion.
+    /// floor, [`SandboxPolicy::landlock_net_abi_floor`](crate::SandboxPolicy::landlock_net_abi_floor).
     pub fn landlock_net_is_supported() -> bool {
         Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)

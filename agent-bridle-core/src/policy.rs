@@ -63,8 +63,8 @@
 //!   invalid `sig` are DROPPED, loudly — fail-closed to "no durable grant",
 //!   i.e. the harness prompts. `deny`/`ask`/`passkey` files load unsigned.
 //! - Verification is a pure seam ([`ApproveVerifier`]), mirroring the step-up
-//!   [`crate::step_up::DischargeVerifier`] pattern: no ceremony, no IO. The
-//!   production Ed25519 impl (`Ed25519ApproveVerifier`) is feature-gated
+//!   [`DischargeVerifier`](crate::DischargeVerifier) pattern: no ceremony, no IO.
+//!   The production Ed25519 impl (`Ed25519ApproveVerifier`) is feature-gated
 //!   behind `verifier-ed25519` (ADR 0007's dependency posture).
 //!
 //! **Known limit (documented, not solved):** deleting an entry does not revoke
