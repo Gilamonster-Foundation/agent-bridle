@@ -244,8 +244,9 @@ fn an_exited_relay_without_a_receipt_is_refused() {
     run_case("dead-after-release");
 }
 
-/// A refused pidfd wait in the launcher still collects the relay, through
-/// its `Child`, and the relay still collects both members.
+/// A refused pidfd wait in the launcher still collects the relay by number,
+/// among this thread's children only, and the relay still collects both
+/// members.
 #[test]
 fn a_refused_pidfd_wait_still_collects_the_relay() {
     run_case("pidfd-wait-refused");
