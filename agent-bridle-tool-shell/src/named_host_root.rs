@@ -18,16 +18,19 @@ use crate::shell_inspect::{
 /// exact root in the effective exec allowlist and obtain NamedRoot admission.
 /// Valid compound or dynamic syntax returns `Ok(None)` and keeps the ordinary
 /// Brush route, as does a source past the inspector's size or nesting bounds,
-/// array indexes included.
+/// array indexes included. Past a nesting bound, a source the tokenizer
+/// rejects or panics on still fails closed (see Errors).
 /// Parent-directory traversal likewise selects no new operation.
 ///
 /// # Errors
 ///
-/// Within the inspector's size and nesting bounds, returns the normal parse
-/// error for malformed Brush syntax, and an error for a source that panics
-/// the parser. Past them it returns `Ok(None)` without parsing. Past a
-/// nesting bound, a source the tokenizer rejects still returns its parse
-/// error.
+/// Past the size bound or the driver budget, returns `Ok(None)` without
+/// tokenizing. Otherwise a source the tokenizer rejects returns its parse
+/// error, and one that panics the tokenizer returns an error, whatever else
+/// it holds. Any other source past a bound of the nesting scan returns
+/// `Ok(None)` without parsing. Within every bound, malformed Brush syntax
+/// returns the normal parse error, and a source that panics the parser
+/// returns an error.
 pub fn lower_named_host_root_command(
     source: &str,
 ) -> Result<Option<(String, Vec<String>)>, ShellInspectionError> {
@@ -47,9 +50,10 @@ fn lower_literal_command(
     // Past any bound of the scans, the lowering keeps the ordinary route,
     // which owns its existing worker input bounds: the parent parses
     // nothing on that route. Within the bounds, malformed syntax and a
-    // parser panic fail closed in the parse below. So does a source the
-    // tokenizer rejects, past a bound too: the scan sees no tokens, so the
-    // parse reports the error.
+    // parser panic fail closed in the parse below. A source the tokenizer
+    // rejects or panics on fails closed past a bound too. The scan
+    // tokenizes first, so a tokenizer panic fails closed there. A rejected
+    // source gives the scan no tokens, so the parse below reports its error.
     if ensure_nesting_is_bounded(source, &options).is_err() {
         return Ok(None);
     }

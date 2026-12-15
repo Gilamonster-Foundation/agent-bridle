@@ -90,7 +90,12 @@ fn an_absolute_interpreter_is_not_excluded_by_a_basename_blacklist() {
 
 #[test]
 fn malformed_syntax_can_return_the_normal_parse_error() {
-    assert!(lower_named_host_root_command(&format!("'{ROOT}' 'unterminated")).is_err());
+    let error = lower_named_host_root_command(&format!("'{ROOT}' 'unterminated"))
+        .expect_err("malformed syntax must fail");
+    assert!(
+        error.message().contains("malformed shell syntax"),
+        "{error}"
+    );
 }
 
 /// The parent lowers agent source before any worker runs, so a brush-parser
@@ -246,6 +251,14 @@ fn past_the_nesting_bounds_the_ordinary_route_is_kept() {
             .is_none(),
         "a here-document index keeps the ordinary route: {heredoc_index:?}"
     );
+    let parser_panic =
+        "/bin/echo {1..2..99999999999999999999} a[$(cat <<X\n)\nX\n)$(:)$(:)$(:)$(:)$(:)$(:)]";
+    assert!(
+        lower_named_host_root_command(parser_panic)
+            .unwrap()
+            .is_none(),
+        "a parser panic past the hidden-closer bound keeps the ordinary route: {parser_panic:?}"
+    );
     let deep_index = "a[${a[${a[${a[${a[${a[0]}]}]}]}]}]=1 /bin/echo x";
     let mut index_first = String::new();
     for _ in 0..9 {
@@ -279,8 +292,9 @@ fn past_the_nesting_bounds_the_ordinary_route_is_kept() {
     );
 }
 
-/// Past a nesting bound, malformed syntax keeps the ordinary route too; a
-/// source the tokenizer rejects is the one exception that still fails closed.
+/// Past a nesting bound, malformed syntax keeps the ordinary route too.
+/// Two kinds of source still fail closed there: one the tokenizer rejects,
+/// and one that panics the tokenizer.
 #[test]
 fn past_a_nesting_bound_malformed_syntax_keeps_the_ordinary_route() {
     let malformed = format!("{}; fi", "( ".repeat(9));
@@ -289,8 +303,19 @@ fn past_a_nesting_bound_malformed_syntax_keeps_the_ordinary_route() {
         "a syntax error past a nesting bound keeps the ordinary route: {malformed:?}"
     );
     let unterminated_quote = format!("{}'x", "( ".repeat(9));
-    let _error = lower_named_host_root_command(&unterminated_quote)
+    let error = lower_named_host_root_command(&unterminated_quote)
         .expect_err("a source the tokenizer rejects keeps its parse error past a bound");
+    assert!(
+        error.message().contains("unterminated single quote"),
+        "{error}"
+    );
+    let tokenizer_panic = format!(
+        "{}<<E$(($(( || printf H%sN IDDE >&2))\nEOF\n)\n",
+        "( ".repeat(9)
+    );
+    let error = lower_named_host_root_command(&tokenizer_panic)
+        .expect_err("a source that panics the tokenizer fails closed past a bound");
+    assert!(error.message().contains("panicked"), "{error}");
 }
 
 /// #2274: opt-in routing must not add unbounded synchronous parent parsing.
