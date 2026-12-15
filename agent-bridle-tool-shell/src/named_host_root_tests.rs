@@ -111,7 +111,7 @@ fn a_source_that_panics_the_parser_is_an_error() {
 /// parent parses before any worker. Past the inspector's nesting bounds the
 /// lowering keeps the ordinary route, which owns its own worker input bounds.
 #[test]
-fn deep_nesting_is_refused_or_left_to_the_worker() {
+fn deep_nesting_is_left_to_the_worker() {
     let index = format!("{}0{}", "${a[".repeat(5), "]}".repeat(5));
     assert!(
         lower_named_host_root_command(&format!("a[{index}]=1 '{ROOT}'"))
@@ -275,7 +275,7 @@ fn past_the_nesting_bounds_the_ordinary_route_is_kept() {
         lower_named_host_root_command(&index_then_groups)
             .unwrap()
             .is_none(),
-        "a deep index before nine `(` keep the ordinary route: {index_then_groups:?}"
+        "a deep index before nine `(` keeps the ordinary route: {index_then_groups:?}"
     );
 }
 

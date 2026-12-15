@@ -264,7 +264,7 @@ fn open_groups_are_refused_before_parsing() {
 /// brush-parser parses a `case` item's body twice when the item ends in
 /// nothing (no `;;`, legal sh) or anything inside it fails, so each nesting
 /// level doubles the work: the shape below at depth 24 took about 53 s in a
-/// release build, inside every bound.
+/// release build, inside every other bound.
 #[test]
 fn nested_cases_are_refused_before_parsing() {
     let open = |count: usize| format!("{}x", "case x in x) ".repeat(count));
