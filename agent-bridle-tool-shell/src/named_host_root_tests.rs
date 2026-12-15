@@ -292,6 +292,24 @@ fn past_the_nesting_bounds_the_ordinary_route_is_kept() {
     );
 }
 
+/// A word whose nesting weight passes 20 only once a hidden-closer `$(`
+/// counts as open keeps the ordinary route, even inside single quotes, where
+/// main's lowering named its root. One `$(` fewer still lowers.
+#[test]
+fn a_word_past_its_own_nesting_weight_keeps_the_ordinary_route() {
+    let source = |count: usize| format!("/bin/echo '$(cat <<X\n)\nX\n){}'", "$(:)".repeat(count));
+    assert!(
+        lower_named_host_root_command(&source(10))
+            .unwrap()
+            .is_none(),
+        "ten `$(:)` after a hidden closer keep the ordinary route"
+    );
+    assert!(
+        lower_named_host_root_command(&source(9)).unwrap().is_some(),
+        "nine `$(:)` after a hidden closer still lower to a named root"
+    );
+}
+
 /// Past a nesting bound, malformed syntax keeps the ordinary route too.
 /// Two kinds of source still fail closed there: one the tokenizer rejects,
 /// and one that panics the tokenizer.
