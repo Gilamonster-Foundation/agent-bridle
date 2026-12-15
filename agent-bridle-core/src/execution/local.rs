@@ -914,10 +914,12 @@ mod reaping_tests {
         }
     }
 
-    /// A refused wait must end the namespace before it collects: the refusal
-    /// arm closes init's shutdown endpoint while keeping the namespace, so the
-    /// stand-in init — a `cat` reading its stdin — sees end-of-file and exits
-    /// before the collection closure runs. The 30 s poll is only a hang guard.
+    /// A refused wait must request the namespace's shutdown before it
+    /// collects: the refusal arm closes init's shutdown endpoint while
+    /// keeping the namespace, so the stand-in init — a `cat` reading its
+    /// stdin — sees end-of-file and exits. The collection closure waits for
+    /// that exit, which never comes unless the request came first. The 30 s
+    /// poll is only a hang guard.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_refused_wait_ends_the_namespace_before_collecting() {
@@ -970,12 +972,15 @@ mod reaping_tests {
     /// After a refused wait — the leader's pidfd rejected even the kill — the
     /// reaper must still reach its terminal within its bound. The stand-in
     /// init is a `sleep 600` that ignores the shutdown endpoint, like an init
-    /// with a member stuck in the kernel. The 20 s receive is only a hang
+    /// with a member stuck in the kernel. Unlike that init, a KILL ends it,
+    /// while its member, outside any namespace, lives on; so the test also
+    /// fails a refusal arm that kills init. The 20 s receive is only a hang
     /// guard; the bound under test is the reaper's own grace.
     #[cfg(target_os = "linux")]
     #[test]
     fn reap_stays_bounded_after_a_refused_wait() {
         use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        use std::os::fd::AsFd;
         let (shutdown, _shutdown_peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut init = std::process::Command::new("sleep")
             .arg("600")
@@ -994,6 +999,10 @@ mod reaping_tests {
             .spawn()
             .unwrap();
         let relay_child = std::process::Command::new("true").spawn().unwrap();
+        // Opened while `true` is surely this test's child, so the reap at the
+        // end cannot reach a reused number.
+        let relay_child_pidfd =
+            pidfd_open(Pid::from_child(&relay_child), PidfdFlags::empty()).unwrap();
         let mut child = crate::ConfinedProcess::private(relay_child, relay.clone());
         let control = Arc::new(LocalControl::for_test());
         control.arm(SignalTarget::Private(relay.clone()));
@@ -1052,6 +1061,11 @@ mod reaping_tests {
         let _ = init.kill();
         let _ = init.wait();
         reaper.join().unwrap();
+        // The refusal arm never collects the stand-in relay; reap it here.
+        let _ = rustix::process::waitid(
+            rustix::process::WaitId::PidFd(relay_child_pidfd.as_fd()),
+            rustix::process::WaitIdOptions::EXITED,
+        );
         let terminal = handle.wait().unwrap();
         assert!(
             bounded,

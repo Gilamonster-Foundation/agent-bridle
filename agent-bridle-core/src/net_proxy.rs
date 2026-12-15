@@ -3579,14 +3579,17 @@ mod tests {
     }
 
     /// The client end must close once shutdown has begun, before the proxy is
-    /// finalized. Only the shutdown sweep can close the client: a worker that
-    /// times out drops only its own copies of the socket. The 10 s read
-    /// timeout is only a hang guard. Only end-of-file, a connection reset or a
-    /// connection abort counts as closed; any other error (a timeout included)
-    /// fails the test.
+    /// finalized. Only the proxy's shutdown handling closes it in time: at
+    /// point 1 the admission re-check's `close_all` (the sweep ran before the
+    /// connection registered), and at point 2 the sweep's or the re-check's.
+    /// Without them, the client closes only when the closer is dropped, after
+    /// the worker's own `CONN_TIMEOUT` ends it. So the read times out at a
+    /// third of `CONN_TIMEOUT`, and a timeout fails the test. Only
+    /// end-of-file, a connection reset or a connection abort counts as
+    /// closed; any other error fails the test too.
     fn assert_client_closed_within_hang_guard(client: &mut TcpStream) {
         client
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(CONN_TIMEOUT / 3))
             .expect("set the client read timeout");
         let mut sink = Vec::new();
         match client.read_to_end(&mut sink) {
