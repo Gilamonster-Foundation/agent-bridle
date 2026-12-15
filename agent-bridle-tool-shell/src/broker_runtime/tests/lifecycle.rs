@@ -253,7 +253,11 @@ fn helper_authorization_requires_current_parent_handle() {
         .spawn(&context)
         .unwrap()
         .child;
-    let stale = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).unwrap();
+    let stale = pidfd_open(
+        Pid::from_raw(child.id() as i32).unwrap(),
+        PidfdFlags::empty(),
+    )
+    .unwrap();
     child.wait().unwrap();
     assert!(agent_bridle_core::process_handle_pid(stale.as_fd()).is_err());
     *session.registered.lock().unwrap() = Some(registered_parent(&peer));
@@ -407,7 +411,7 @@ fn exited_native_child_is_acknowledged_not_registered() {
         .spawn(&context)
         .unwrap()
         .child;
-    let pid = Pid::from_child(&live);
+    let pid = Pid::from_raw(live.id() as i32).unwrap();
     let handle = pidfd_open(pid, PidfdFlags::empty()).unwrap();
     let registered = client.request_with_process(
         &encode(&Request::Spawn {
@@ -466,7 +470,7 @@ fn exited_native_child_is_acknowledged_not_registered() {
         .spawn(&context)
         .unwrap()
         .child;
-    let pid = Pid::from_child(&child);
+    let pid = Pid::from_raw(child.id() as i32).unwrap();
     waitid(
         WaitId::Pid(pid),
         WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
@@ -539,7 +543,11 @@ fn exit_wait_sees_a_late_exit_and_not_a_live_child() {
         .spawn(&context)
         .unwrap()
         .child;
-    let handle = pidfd_open(Pid::from_child(&late), PidfdFlags::empty()).unwrap();
+    let handle = pidfd_open(
+        Pid::from_raw(late.id() as i32).unwrap(),
+        PidfdFlags::empty(),
+    )
+    .unwrap();
     let stdin = late.stdin.take().unwrap();
     let closer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
@@ -558,7 +566,11 @@ fn exit_wait_sees_a_late_exit_and_not_a_live_child() {
         .spawn(&context)
         .unwrap()
         .child;
-    let handle = pidfd_open(Pid::from_child(&live), PidfdFlags::empty()).unwrap();
+    let handle = pidfd_open(
+        Pid::from_raw(live.id() as i32).unwrap(),
+        PidfdFlags::empty(),
+    )
+    .unwrap();
     assert!(
         !handle_exits_within(&handle.as_fd(), Duration::from_millis(100)),
         "a running child was seen as exited"

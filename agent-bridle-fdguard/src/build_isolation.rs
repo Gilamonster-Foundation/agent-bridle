@@ -13,6 +13,7 @@ use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -225,8 +226,42 @@ impl SameObjectBind {
 pub fn confine<'a>(
     command: &mut Command,
     fences: BuildFences,
+    scratch: (u64, &[PathBuf]),
+    roots: impl Iterator<Item = &'a Path>,
+) -> io::Result<(Arc<AtomicBool>, Option<StartupReport>)> {
+    confine_inner(command, fences, scratch, roots, None)
+}
+
+/// Prepare a one-spawn command with a parent-owned shutdown endpoint.
+/// Shutting down its write half ends init's lifeline even if the startup
+/// report and all attempts to acquire a relay handle fail.
+pub fn confine_with_shutdown<'a>(
+    command: &mut Command,
+    fences: BuildFences,
+    scratch: (u64, &[PathBuf]),
+    roots: impl Iterator<Item = &'a Path>,
+) -> io::Result<(Arc<AtomicBool>, Option<StartupReport>, UnixStream)> {
+    let (init, shutdown) = UnixStream::pair()?;
+    // Neither endpoint may occupy a standard stream during spawn.
+    let above_stdio = |socket: UnixStream| {
+        if socket.as_raw_fd() < 3 {
+            socket.try_clone()
+        } else {
+            Ok(socket)
+        }
+    };
+    let init = above_stdio(init)?;
+    let shutdown = above_stdio(shutdown)?;
+    let (fallback, report) = confine_inner(command, fences, scratch, roots, Some(init))?;
+    Ok((fallback, report, shutdown))
+}
+
+fn confine_inner<'a>(
+    command: &mut Command,
+    fences: BuildFences,
     (scratch_access, private_scratch): (u64, &[PathBuf]),
     roots: impl Iterator<Item = &'a Path>,
+    shutdown: Option<UnixStream>,
 ) -> io::Result<(Arc<AtomicBool>, Option<StartupReport>)> {
     // Map to the same numeric identity so build tools do not suddenly run as
     // uid 0. Kernel credentials continue to name the original host identity.
@@ -331,7 +366,12 @@ pub fn confine<'a>(
                 let missing = || io::Error::from_raw_os_error(RETRY_DENY_ALL);
                 let sender = sender.as_ref().ok_or_else(missing)?;
                 let argv = argv.as_ref().ok_or_else(missing)?;
-                pid_namespace::private_pids(&fences.fallback, sender.raw(), argv)?;
+                pid_namespace::private_pids(
+                    &fences.fallback,
+                    sender.raw(),
+                    argv,
+                    shutdown.as_ref().map(AsRawFd::as_raw_fd),
+                )?;
                 pid_namespace::private_proc(ruleset, scratch_access)
                     .map_err(|_| io::Error::from_raw_os_error(RETRY_DENY_ALL))?;
             }

@@ -96,10 +96,11 @@ fn unix_socket_grants_stay_advisory_on_every_backend_including_seatbelt() {
 #[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
 mod seatbelt {
     use super::*;
+    use agent_bridle_core::ConfinedProcess as Child;
     use agent_bridle_core::{ConfinedCommand, ConfinedStdio, Gate, Tool, ToolContext, ToolResult};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, ExitStatus};
+    use std::process::ExitStatus;
     use std::time::Duration;
 
     struct Endpoints {

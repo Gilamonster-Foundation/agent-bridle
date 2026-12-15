@@ -46,6 +46,8 @@ pub struct BuildPreparation {
     /// was chosen before fork.
     #[cfg(target_os = "linux")]
     pub(crate) report: Option<agent_bridle_fdguard::build_isolation::StartupReport>,
+    #[cfg(target_os = "linux")]
+    pub(crate) shutdown: std::os::unix::net::UnixStream,
 }
 
 /// A read root the caller already HOLDS as a directory descriptor, for a
@@ -2284,12 +2286,14 @@ pub(crate) mod landlock_impl {
                     .flatten()
                     .map(std::path::Path::new)
                     .chain(build_inputs.iter().map(std::path::PathBuf::as_path));
-                use agent_bridle_fdguard::build_isolation::{confine, BuildFences, Fences};
+                use agent_bridle_fdguard::build_isolation::{
+                    confine_with_shutdown, BuildFences, Fences,
+                };
                 // Each program's socket rule is a denylist. Private mode denies
                 // AF_PACKET and keeps inet sockets, which reach only the new
                 // namespace's loopback. The fallback denies AF_INET, AF_INET6 and
                 // AF_PACKET, as DenyDirect does. Neither filters other families.
-                let (fallback, report) = confine(
+                let (fallback, report, shutdown) = confine_with_shutdown(
                     command.expect("private build requires a command"),
                     BuildFences {
                         private: Fences {
@@ -2307,7 +2311,11 @@ pub(crate) mod landlock_impl {
                     (kernel_handled(scratch_access).bits(), private_scratch),
                     roots,
                 )?;
-                return Ok(Some(super::BuildPreparation { fallback, report }));
+                return Ok(Some(super::BuildPreparation {
+                    fallback,
+                    report,
+                    shutdown,
+                }));
             }
             let status = ruleset.restrict_self().map_err(landlock_denied)?;
 

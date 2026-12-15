@@ -63,6 +63,7 @@ host-shell = ["dep:tokio"]
 # the facade enables it by default through `carried-coreutils`.
 brush = [
     "dep:tokio",
+    "tokio/sync",
     "dep:brush-ocap-core",
     "dep:brush-ocap-builtins",
     "dep:brush-parser",

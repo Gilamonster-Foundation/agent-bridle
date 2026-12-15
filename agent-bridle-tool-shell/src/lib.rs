@@ -116,12 +116,26 @@ mod shell_tool;
 #[cfg(any(feature = "shell", feature = "host-shell"))]
 mod supervisor;
 
+#[cfg(test)]
+thread_local! {
+    // Test-only: how many times `kill_child_tree` has been called on this
+    // thread, so a test can prove no later cleanup signals by number.
+    static TREE_KILL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Stop the existing stage/worker process group before terminating its members.
 /// Killing a waited-on child first can wake a shell long enough to run its next
 /// command before the group's kill reaches it. Callers retain their wait/reap
 /// handling; this does not reach descendants that leave the process group.
 #[cfg(any(feature = "shell", feature = "brush", feature = "host-shell"))]
-fn kill_child_tree(child: &mut std::process::Child) {
+fn kill_child_tree(child: &mut agent_bridle_core::ConfinedProcess) {
+    #[cfg(test)]
+    TREE_KILL_COUNT.with(|count| count.set(count.get() + 1));
+    #[cfg(target_os = "linux")]
+    if child.private_relay().is_some() {
+        let _ = child.kill();
+        return;
+    }
     #[cfg(unix)]
     if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::STOP);

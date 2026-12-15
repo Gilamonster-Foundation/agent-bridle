@@ -669,7 +669,17 @@ impl ConnCloser {
     }
 
     fn set_origin(&self, origin: Box<dyn Conn>) {
+        // If shutdown already aborted this connection, the origin
+        // must be force-closed the moment it is registered — a late dialer
+        // would otherwise keep an idle tunnel's origin alive past the sweep.
+        // Store first, then check: `close_all` marks the outcome Aborted
+        // before it reads the origin, so whichever runs second sees the other.
         *lock(&self.origin) = Some(origin);
+        if matches!(*lock(&self.outcome), Some(ConnOutcome::Aborted)) {
+            if let Some(o) = lock(&self.origin).as_deref() {
+                let _ = o.shutdown(Shutdown::Both);
+            }
+        }
     }
 
     /// Force-close every proxy-owned socket end for this connection. Idempotent
@@ -684,7 +694,7 @@ impl ConnCloser {
 }
 
 /// Test-only synchronization seam (#372 acceptance tests): production always
-/// runs with [`ConnHooks::default`] (both hooks `None`, zero overhead beyond an
+/// runs with [`ConnHooks::default`] (every hook `None`, zero overhead beyond an
 /// `Option` check). A test can pause a connection worker at a chosen point —
 /// right on entry, or right after its allow-list decision is recorded — to
 /// drive the proxy's shutdown path against a worker that is deterministically
@@ -697,6 +707,13 @@ struct ConnHooks {
     /// audit record / refused-host bookkeeping) is finalized, before the
     /// response is written.
     decided: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Fired twice for a connection that reaches registration, at the accept
+    /// loop's two registration boundaries: right after the loop-top lifecycle
+    /// check and before registration, and after registration and before the
+    /// admission re-check. No lock is held at either call. Production passes
+    /// none. A capacity reject, an injected 503, a dup failure or an accept
+    /// error fires it once.
+    admitting: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ConnHooks {
@@ -707,6 +724,11 @@ impl ConnHooks {
     }
     fn fire_decided(&self) {
         if let Some(f) = &self.decided {
+            f();
+        }
+    }
+    fn fire_admitting(&self) {
+        if let Some(f) = &self.admitting {
             f();
         }
     }
@@ -877,26 +899,8 @@ impl ProxyHandle {
         self.teardown()
     }
 
-    /// The shared shutdown-and-join engine behind both [`Self::shutdown_and_join`]
-    /// and `Drop` — see the module-level lifecycle note for why the two share
-    /// this rather than Drop being a distinct, weaker path. Idempotent: once the
-    /// first call has drained `accept`/`workers`, a second call (Drop running
-    /// after `shutdown_and_join` already did the real work) finds nothing left
-    /// to do and returns the same frozen snapshot cheaply.
-    fn teardown(&mut self) -> Result<ProxyFinalEvidence, ProxyFinalizeError> {
-        // Idempotent fast path: `Drop` always runs `teardown` again after
-        // `shutdown_and_join` already did the real work (see the module-level
-        // lifecycle note) — by then `accept`/`workers` are already empty, so
-        // this would just re-lock and re-scan for nothing. The returned value
-        // is discarded by `Drop` either way; skip straight to a cheap snapshot.
-        if self.shared.lifecycle.load(Ordering::SeqCst) == LIFECYCLE_QUIESCENT {
-            let ev = lock(&self.shared.evidence);
-            return Ok(ev.snapshot(
-                self.shared.cap,
-                self.shared.high_water.load(Ordering::SeqCst),
-            ));
-        }
-
+    /// Stop admission and force-close active connections before a blocking join.
+    pub(crate) fn begin_shutdown(&self) {
         // Linearize: stop admitting new connections. Idempotent — a failed CAS
         // just means shutdown was already signaled (or is already Quiescent).
         let _ = self.shared.lifecycle.compare_exchange(
@@ -917,6 +921,29 @@ impl ProxyHandle {
                 closer.close_all();
             }
         }
+    }
+
+    /// The shared shutdown-and-join engine behind both [`Self::shutdown_and_join`]
+    /// and `Drop` — see the module-level lifecycle note for why the two share
+    /// this rather than Drop being a distinct, weaker path. Idempotent: once the
+    /// first call has drained `accept`/`workers`, a second call (Drop running
+    /// after `shutdown_and_join` already did the real work) finds nothing left
+    /// to do and returns the same frozen snapshot cheaply.
+    fn teardown(&mut self) -> Result<ProxyFinalEvidence, ProxyFinalizeError> {
+        // Idempotent fast path: `Drop` always runs `teardown` again after
+        // `shutdown_and_join` already did the real work (see the module-level
+        // lifecycle note) — by then `accept`/`workers` are already empty, so
+        // this would just re-lock and re-scan for nothing. The returned value
+        // is discarded by `Drop` either way; skip straight to a cheap snapshot.
+        if self.shared.lifecycle.load(Ordering::SeqCst) == LIFECYCLE_QUIESCENT {
+            let ev = lock(&self.shared.evidence);
+            return Ok(ev.snapshot(
+                self.shared.cap,
+                self.shared.high_water.load(Ordering::SeqCst),
+            ));
+        }
+
+        self.begin_shutdown();
 
         // Wake and join the accept worker. The listener itself is owned by that
         // thread's closure, so it is closed the moment the thread returns.
@@ -1087,6 +1114,7 @@ fn start_internal(
                     if shared.lifecycle.load(Ordering::SeqCst) != LIFECYCLE_RUNNING {
                         break;
                     }
+                    hooks.fire_admitting();
                     let Ok(client) = stream else { continue };
                     let client: Box<dyn Conn> = Box::new(client);
                     // Bound every write this accept loop itself might make
@@ -1141,45 +1169,70 @@ fn start_internal(
                     let shared_for_worker = Arc::clone(&shared);
                     let hooks_for_worker = hooks.clone();
                     let closer_for_worker = Arc::clone(&closer);
-                    let spawn_result = thread::Builder::new()
-                        .name("agent-bridle-egress-conn".to_string())
-                        .spawn(move || {
-                            let env = ConnEnv {
-                                policy: &policy,
-                                connector: connector.as_ref(),
-                                resolver: resolver.as_ref(),
-                                sink: sink.as_ref(),
-                            };
-                            run_worker(
-                                client,
-                                &env,
-                                &shared_for_worker.evidence,
-                                &closer_for_worker,
-                                &hooks_for_worker,
-                            )
-                        });
-                    match spawn_result {
-                        Ok(handle) => {
-                            let count = {
-                                let mut book = lock(&shared.workers);
-                                let id = book.next_id;
-                                book.next_id += 1;
-                                book.active.insert(id, (handle, closer));
-                                book.active.len()
-                            };
-                            shared.high_water.fetch_max(count, Ordering::SeqCst);
-                            lock(&shared.evidence).accepted += 1;
+                    // Register the closer BEFORE spawning, so a
+                    // concurrent `begin_shutdown` sweep can never miss this
+                    // connection (a worker spawned before its closer was
+                    // registered would be waited on but never force-closed).
+                    let (id, handle) = {
+                        let mut book = lock(&shared.workers);
+                        let id = book.next_id;
+                        book.next_id += 1;
+                        let handle = thread::Builder::new()
+                            .name("agent-bridle-egress-conn".to_string())
+                            .spawn(move || {
+                                let env = ConnEnv {
+                                    policy: &policy,
+                                    connector: connector.as_ref(),
+                                    resolver: resolver.as_ref(),
+                                    sink: sink.as_ref(),
+                                };
+                                run_worker(
+                                    client,
+                                    &env,
+                                    &shared_for_worker.evidence,
+                                    &closer_for_worker,
+                                    &hooks_for_worker,
+                                )
+                            });
+                        match handle {
+                            Ok(h) => {
+                                book.active.insert(id, (h, Arc::clone(&closer)));
+                                (id, true)
+                            }
+                            Err(_) => (id, false),
                         }
-                        Err(_) => {
-                            // `client` was moved into the failed spawn attempt's
-                            // closure and is gone with it; `closer` (not yet
-                            // registered anywhere) still holds a live dup, so the
-                            // client gets the same 503 the capacity/injected
-                            // paths give it rather than a bare reset.
-                            lock(&shared.evidence).worker_spawn_failures += 1;
-                            let guard = lock(&closer.client);
-                            let _ = respond(guard.as_ref(), 503, "Service Unavailable");
+                    };
+                    hooks.fire_admitting();
+                    // A spawned worker is accepted before the re-check: the
+                    // evidence type promises `completed == accepted` in every
+                    // `Ok` result, and the re-check's abort path tallies the
+                    // join into `completed`. Counting here keeps that promise
+                    // on the abort path too.
+                    if handle {
+                        let count = lock(&shared.workers).active.len();
+                        shared.high_water.fetch_max(count, Ordering::SeqCst);
+                        lock(&shared.evidence).accepted += 1;
+                    }
+                    // Admission decision after registration: a shutdown that
+                    // began while this connection was being admitted is
+                    // already covered — the closer is in the book, so the
+                    // sweep's force-close and the drain's join both see it.
+                    if handle && shared.lifecycle.load(Ordering::SeqCst) != LIFECYCLE_RUNNING {
+                        let mut book = lock(&shared.workers);
+                        if let Some((h, closer)) = book.active.remove(&id) {
+                            drop(book);
+                            closer.close_all();
+                            tally_join(&shared, h.join());
+                            continue;
                         }
+                    }
+                    if !handle {
+                        // The spawn failed; `closer` was never registered,
+                        // so no sweep can reach it. Give the client the same
+                        // 503 the capacity/injected paths give it.
+                        lock(&shared.evidence).worker_spawn_failures += 1;
+                        let guard = lock(&closer.client);
+                        let _ = respond(guard.as_ref(), 503, "Service Unavailable");
                     }
                 }
             })?
@@ -1747,6 +1800,24 @@ mod tests {
         )
     }
 
+    /// Like [`start_null`], with explicit connection hooks for the tests that
+    /// drive the accept loop's admission boundaries.
+    fn start_with_hooks(
+        hosts: impl IntoIterator<Item = String>,
+        resolver: Arc<dyn Resolver>,
+        hooks: ConnHooks,
+    ) -> io::Result<ProxyHandle> {
+        start_internal(
+            hosts,
+            [] as [String; 0],
+            resolver,
+            Arc::new(NullSink),
+            Arc::new(TcpConnector),
+            DEFAULT_WORKER_CAP,
+            hooks,
+        )
+    }
+
     /// An audit sink that collects every event into a shared vec, for assertions.
     #[derive(Clone, Default)]
     struct CapturingSink(Arc<Mutex<Vec<NetAuditEvent>>>);
@@ -1776,6 +1847,7 @@ mod tests {
     /// are no-ops unless a test installs a shutdown hook.
     #[derive(Clone, Default)]
     struct ScriptedConn {
+        shutdown: Option<std::sync::mpsc::Sender<()>>,
         /// Bytes the proxy reads FROM this endpoint (the client's request, or the
         /// origin's canned response). Drained by `read`; empty ⇒ EOF.
         to_read: Arc<Mutex<VecDeque<u8>>>,
@@ -1784,6 +1856,53 @@ mod tests {
         written: Arc<Mutex<Vec<u8>>>,
         /// Optional rendezvous when this endpoint sends EOF to its peer.
         on_eof: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl ProxyHandle {
+        #[cfg(all(unix, feature = "spawn-tokio"))]
+        pub(crate) fn shutdown_recorder() -> (Self, std::sync::mpsc::Receiver<()>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let shared = Arc::new(Shared::new(1));
+            let closer = Arc::new(ConnCloser::new(Box::new(ScriptedConn {
+                shutdown: Some(tx),
+                ..Default::default()
+            })));
+            let connection = std::thread::spawn(|| ConnOutcome::Aborted);
+            lock(&shared.workers).active.insert(0, (connection, closer));
+            (
+                Self {
+                    addr: ([127, 0, 0, 1], 0).into(),
+                    accept: None,
+                    shared,
+                },
+                rx,
+            )
+        }
+
+        /// A live proxy whose lifecycle is already shut
+        /// down, plus a receiver that fires when the sweep force-closes a
+        /// client end.
+        pub(crate) fn admission_recorder() -> (Self, std::sync::mpsc::Receiver<()>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let shared = Arc::new(Shared::new(1));
+            let closer = Arc::new(ConnCloser::new(Box::new(ScriptedConn {
+                shutdown: Some(tx),
+                ..Default::default()
+            })));
+            let connection = std::thread::spawn(|| ConnOutcome::Aborted);
+            lock(&shared.workers).active.insert(0, (connection, closer));
+            shared
+                .lifecycle
+                .store(LIFECYCLE_SHUTTING_DOWN, Ordering::SeqCst);
+            (
+                Self {
+                    addr: ([127, 0, 0, 1], 0).into(),
+                    accept: None,
+                    shared,
+                },
+                rx,
+            )
+        }
     }
 
     impl ScriptedConn {
@@ -1829,6 +1948,9 @@ mod tests {
             Ok(Box::new(self.clone()))
         }
         fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            if let Some(record) = &self.shutdown {
+                let _ = record.send(());
+            }
             if matches!(how, Shutdown::Both | Shutdown::Write) {
                 if let Some(hook) = &self.on_eof {
                     hook();
@@ -2485,6 +2607,22 @@ mod tests {
             let g = self.clone();
             Arc::new(move || g.wait())
         }
+        /// A hook for the two-point `admitting` seam: the first call returns
+        /// at once, every later call waits on this gate. Lets a point-2 test
+        /// drive the post-registration boundary without the accept loop
+        /// parking at point 1.
+        fn let_then_gate(&self) -> Arc<dyn Fn() + Send + Sync> {
+            use std::sync::atomic::AtomicBool;
+            let g = self.clone();
+            let seen = AtomicBool::new(false);
+            Arc::new(move || {
+                use std::sync::atomic::Ordering::SeqCst;
+                if !seen.swap(true, SeqCst) {
+                    return; // Point 1: let the loop proceed.
+                }
+                g.wait(); // Point 2 (and any later call): park until released.
+            })
+        }
     }
 
     /// Poll (bounded) until the proxy's active-worker count reaches `want` —
@@ -2550,6 +2688,7 @@ mod tests {
         let hooks = ConnHooks {
             entered: Some(gate.as_hook()),
             decided: None,
+            admitting: None,
         };
         let proxy = start_internal(
             ["x".to_string()],
@@ -2611,6 +2750,7 @@ mod tests {
         let hooks = ConnHooks {
             entered: None,
             decided: Some(gate.as_hook()),
+            admitting: None,
         };
         let proxy = start_internal(
             ["allowed.test".to_string()],
@@ -3315,6 +3455,150 @@ mod tests {
         );
 
         drop(proxy);
+    }
+
+    /// Registration boundary A: an origin registered on a
+    /// connection whose outcome was already forced to Aborted (the sweep ran
+    /// between worker start and origin registration) must be force-closed
+    /// immediately instead of surviving the sweep idle.
+    #[test]
+    fn late_origin_registration_is_closed_when_aborted() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let closer = ConnCloser::new(Box::new(ScriptedConn {
+            shutdown: Some(tx.clone()),
+            ..Default::default()
+        }));
+        closer.close_all();
+        assert!(
+            rx.try_recv().is_ok(),
+            "the sweep must force-close the client end"
+        );
+        let origin = ScriptedConn {
+            shutdown: Some(tx),
+            ..Default::default()
+        };
+        closer.set_origin(Box::new(origin));
+        rx.recv_timeout(Duration::from_millis(200))
+            .expect("an origin registered after the sweep must be closed at once");
+    }
+
+    /// Registration boundary B: a connection whose closer is
+    /// registered while shutdown is already in flight is force-closed by the
+    /// sweep's close_all (the admission race the serialized registration
+    /// closes).
+    #[test]
+    fn sweep_closes_a_connection_registered_during_shutdown() {
+        let (proxy, rx) = ProxyHandle::admission_recorder();
+        proxy.begin_shutdown();
+        rx.recv_timeout(Duration::from_millis(500))
+            .expect("the shutdown sweep must force-close the tracked client end");
+    }
+
+    /// Admission seam, point 1: shutdown begins while the accept loop waits
+    /// between its loop-top lifecycle check and registration. The loop still
+    /// registers the connection, and the admission re-check then aborts it:
+    /// the final evidence counts it as accepted and completed, and the client
+    /// end closes within the hang guard.
+    #[test]
+    fn shutdown_at_the_pre_registration_boundary_keeps_the_accounting_honest() {
+        let _serial = net_test_lock();
+        let gate = Gate::default();
+        let hooks = ConnHooks {
+            admitting: Some(gate.as_hook()),
+            ..ConnHooks::default()
+        };
+        let proxy = start_with_hooks(["x".to_string()], Arc::new(StdResolver), hooks).unwrap();
+        let mut client = TcpStream::connect(proxy.addr()).unwrap();
+        gate.wait_arrived(1);
+        proxy.begin_shutdown();
+        gate.release();
+        assert_client_closed_within_hang_guard(&mut client);
+        let evidence = finalize_within_hang_guard(proxy);
+        assert_eq!(
+            evidence.high_water_workers, 1,
+            "the worker count must peak at the admitted connection: {evidence:?}"
+        );
+        assert_eq!(
+            evidence.accepted, 1,
+            "the admitted connection must be counted: {evidence:?}"
+        );
+        assert_eq!(
+            evidence.completed, 1,
+            "every accepted connection must complete: {evidence:?}"
+        );
+    }
+
+    /// Admission seam, point 2: shutdown begins while the accept loop waits
+    /// between registration and the admission re-check. The re-check must see
+    /// the shutdown and abort the connection through the bookkeeping path —
+    /// still counted as accepted — so the final evidence keeps
+    /// `completed == accepted` and the client end closes within the hang
+    /// guard.
+    #[test]
+    fn shutdown_between_registration_and_the_recheck_keeps_the_accounting_honest() {
+        let _serial = net_test_lock();
+        let gate = Gate::default();
+        let hooks = ConnHooks {
+            admitting: Some(gate.let_then_gate()),
+            ..ConnHooks::default()
+        };
+        let proxy = start_with_hooks(["x".to_string()], Arc::new(StdResolver), hooks).unwrap();
+        let mut client = TcpStream::connect(proxy.addr()).unwrap();
+        // The wrapper parks the loop only at the second arrival; the first
+        // (point 1) returns at once, so one arrival proves the loop is parked
+        // at the post-registration boundary.
+        gate.wait_arrived(1);
+        proxy.begin_shutdown();
+        gate.release();
+        assert_client_closed_within_hang_guard(&mut client);
+        let evidence = finalize_within_hang_guard(proxy);
+        assert_eq!(
+            evidence.high_water_workers, 1,
+            "the worker count must peak at the admitted connection: {evidence:?}"
+        );
+        assert_eq!(
+            evidence.accepted, 1,
+            "the admitted connection must be counted: {evidence:?}"
+        );
+        assert_eq!(
+            evidence.completed, 1,
+            "every accepted connection must complete: {evidence:?}"
+        );
+    }
+
+    /// A 30 s hang guard around the explicit finalizer: the fix's own paths
+    /// end in microseconds; only a regression may park here.
+    fn finalize_within_hang_guard(proxy: ProxyHandle) -> ProxyFinalEvidence {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(proxy.shutdown_and_join());
+        });
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("hang guard: shutdown_and_join never finished")
+            .expect("an Ok final evidence")
+    }
+
+    /// The client end must close once shutdown has begun, before the proxy is
+    /// finalized. Only the proxy's shutdown handling closes it in time: at
+    /// point 1 the admission re-check's `close_all` (the sweep ran before the
+    /// connection registered), and at point 2 the sweep's or the re-check's.
+    /// Without them, the client closes only when the closer is dropped, after
+    /// the worker's own `CONN_TIMEOUT` ends it. So the read times out at a
+    /// third of `CONN_TIMEOUT`, and a timeout fails the test. Only
+    /// end-of-file, a connection reset or a connection abort counts as
+    /// closed; any other error fails the test too.
+    fn assert_client_closed_within_hang_guard(client: &mut TcpStream) {
+        client
+            .set_read_timeout(Some(CONN_TIMEOUT / 3))
+            .expect("set the client read timeout");
+        let mut sink = Vec::new();
+        match client.read_to_end(&mut sink) {
+            Ok(_) => {} // EOF: the proxy end is closed.
+            Err(ref e)
+                if e.kind() == io::ErrorKind::ConnectionReset
+                    || e.kind() == io::ErrorKind::ConnectionAborted => {}
+            Err(e) => panic!("the client end never closed: {e}"),
+        }
     }
 
     /// The other always-on REAL-socket test: it must exercise the actual

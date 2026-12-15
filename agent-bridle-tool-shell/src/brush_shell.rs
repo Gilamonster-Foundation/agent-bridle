@@ -18,13 +18,13 @@
 //! it. The curated builtin set removes `exec`: replacing the authenticated
 //! worker would destroy its framed response protocol.
 
+use agent_bridle_core::ConfinedProcess as Child;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_bridle_core::{
     default_exec_path, human_gate, is_unbridled, Disclosure, SandboxPolicy, SandboxedWorker,
@@ -409,22 +409,32 @@ impl Tool for BrushShellTool {
         let execution_lease = self.execution_lease.clone();
         let command_broker = self.command_broker.clone();
         let context = cx.clone();
-        let supervised = tokio::task::spawn_blocking(move || {
-            // Keep resources in the process owner's lifetime, not just the
-            // cancellable async waiter's stack.
-            let _execution_lease = execution_lease;
-            supervise_worker(
-                confined,
-                &payload,
-                timeout,
-                max_output,
-                worker_output,
-                &cancelled,
-                command_broker.map(|broker| (broker, context)),
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let owner = OwnedWorker::new(confined, execution_lease);
+        tokio::task::spawn_blocking(move || {
+            report_supervision(
+                owner,
+                |worker| {
+                    supervise_worker(
+                        worker,
+                        &payload,
+                        timeout,
+                        max_output,
+                        worker_output,
+                        &cancelled,
+                        command_broker.map(|broker| (broker, context)),
+                    )
+                },
+                |outcome| {
+                    let _ = reply.send(outcome);
+                },
             )
-        })
-        .await
-        .map_err(|error| ToolError::Exec(std::io::Error::other(format!("join: {error}"))))??;
+        });
+        let supervised = result.await.map_err(|_| {
+            ToolError::Exec(std::io::Error::other(
+                "brush supervisor stopped before reporting its outcome",
+            ))
+        })??;
         match supervised {
             Supervised::Complete(outcome) => {
                 let WorkerOutcome {
@@ -473,8 +483,26 @@ enum Supervised {
     TimedOut,
 }
 
+fn report_supervision<T>(
+    mut worker: OwnedWorker,
+    supervise: impl FnOnce(&mut OwnedWorker) -> ToolResult<T>,
+    reply: impl FnOnce(ToolResult<T>),
+) {
+    // Report a bounded teardown failure while this same blocking task still
+    // owns the child, namespace, readers and lease. Drop finishes collection.
+    let outcome = supervise(&mut worker);
+    // Once the worker is reaped, its broker stops and joins its service
+    // threads before the outcome is reported, so no brokered work outlives
+    // the reply. Otherwise Drop releases the broker after reaping the worker.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if matches!(worker.state, RelayState::Reaped(_)) {
+        worker.broker_runtime = None;
+    }
+    reply(outcome);
+}
+
 fn supervise_worker(
-    confined: SandboxedWorkerChild,
+    worker: &mut OwnedWorker,
     payload: &WorkerPayload,
     timeout: Duration,
     max_output: usize,
@@ -485,9 +513,9 @@ fn supervise_worker(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut broker_runtime = None;
     let deadline = std::time::Instant::now() + timeout;
-    // No broker endpoint exists before the worker hello is verified.
-    // The blocking owner holds the broker argument until after its locals
-    // drop. The worker guard reaps first, then the runtime joins callbacks.
+    // No broker endpoint exists before the worker hello is verified. The
+    // runtime then moves into the worker's owner, which reaps the worker
+    // before the runtime joins its callbacks.
     let delegate = |worker_pid| {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         match &command_broker {
@@ -510,18 +538,17 @@ fn supervise_worker(
             Ok(None)
         }
     };
-    let mut worker = OwnedWorker {
-        confined,
-        reaped: false,
-    };
     if cancelled.load(Ordering::Acquire) {
         return Err(ToolError::denied("brush invocation cancelled"));
     }
-    let auth_started = std::time::Instant::now();
-    if let Err(error) =
-        authenticate_worker(&mut worker.confined, payload, timeout, cancelled, delegate)
+    let authenticated =
+        authenticate_worker(&mut worker.confined, payload, timeout, cancelled, delegate);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        worker.terminate()?;
+        worker.broker_runtime = broker_runtime;
+    }
+    if let Err(error) = authenticated {
+        worker.terminate(Some(deadline))?;
         let stdout = worker
             .confined
             .child
@@ -535,16 +562,14 @@ fn supervise_worker(
             .take()
             .ok_or_else(|| ToolError::denied("brush worker stderr reader is missing"))?;
         let protocol_cap = max_output.saturating_mul(4).saturating_add(1024 * 1024);
-        let stdout_reader = std::thread::spawn(move || read_capped(stdout, protocol_cap));
-        let stderr_reader =
-            std::thread::spawn(move || read_capped(stderr, max_output.saturating_add(4096)));
-
-        let stdout = stdout_reader
-            .join()
-            .map_err(|_| ToolError::denied("brush worker stdout reader panicked"))??;
-        let stderr = stderr_reader
-            .join()
-            .map_err(|_| ToolError::denied("brush worker stderr reader panicked"))??;
+        let (stdout, stderr) = std::thread::scope(|scope| {
+            let stderr = scope.spawn(move || read_capped(stderr, max_output.saturating_add(4096)));
+            let stdout = read_capped(stdout, protocol_cap);
+            let stderr = stderr
+                .join()
+                .map_err(|_| ToolError::denied("brush worker stderr reader panicked"))?;
+            Ok::<_, ToolError>((stdout?, stderr?))
+        })?;
         let reason = brush_worker_handshake_error_message(&error.to_string(), &stdout, &stderr);
         return Err(ToolError::denied(format!(
             "brush worker authentication handshake failed: {reason}"
@@ -565,20 +590,31 @@ fn supervise_worker(
         .ok_or_else(|| ToolError::denied("brush worker stderr reader is missing"))?;
 
     let limits = stream_limits(max_output)?;
-    let stdout_reader = std::thread::spawn(move || {
-        read_stream(stdout, limits, |stream, chunk| {
-            output.emit(stream, chunk);
-        })
-    });
-    let stderr_reader =
-        std::thread::spawn(move || read_capped(stderr, max_output.saturating_add(4096)));
+    supervise_readers(
+        worker,
+        deadline,
+        cancelled,
+        move || read_stream(stdout, limits, |stream, chunk| output.emit(stream, chunk)),
+        move || read_capped(stderr, max_output.saturating_add(4096)),
+        wait_worker_namespace,
+    )
+}
 
-    let deadline = auth_started + timeout;
+fn supervise_readers(
+    worker: &mut OwnedWorker,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    stdout: impl FnOnce() -> ToolResult<WorkerOutcome> + Send + 'static,
+    stderr: impl FnOnce() -> ToolResult<Vec<u8>> + Send + 'static,
+    wait_namespace: impl Fn(&SandboxedWorkerChild, Duration) -> ToolResult<()>,
+) -> ToolResult<Supervised> {
+    worker.stdout = Some(std::thread::Builder::new().spawn(stdout)?);
+    worker.stderr = Some(std::thread::Builder::new().spawn(stderr)?);
     let status = loop {
         if cancelled.load(Ordering::Acquire) {
             break None;
         }
-        if let Some(status) = worker.try_reap()? {
+        if let Some(status) = worker.try_reap_with(deadline, &wait_namespace)? {
             break Some(status);
         }
         let now = std::time::Instant::now();
@@ -592,18 +628,23 @@ fn supervise_worker(
         );
     };
     if status.is_none() {
-        worker.terminate()?;
-        let _ = stdout_reader.join();
-        let _ = stderr_reader.join();
+        worker.terminate(Some(deadline))?;
+        worker.join_readers();
         if cancelled.load(Ordering::Acquire) {
             return Err(ToolError::denied("brush invocation cancelled"));
         }
         return Ok(Supervised::TimedOut);
     }
-    let mut outcome = stdout_reader
+    let mut outcome = worker
+        .stdout
+        .take()
+        .expect("stdout reader started")
         .join()
         .map_err(|_| ToolError::denied("brush worker stdout reader panicked"))??;
-    let stderr = stderr_reader
+    let stderr = worker
+        .stderr
+        .take()
+        .expect("stderr reader started")
         .join()
         .map_err(|_| ToolError::denied("brush worker stderr reader panicked"))??;
     let response = &outcome.response;
@@ -622,38 +663,307 @@ fn supervise_worker(
     Ok(Supervised::Complete(outcome))
 }
 
-/// Every exit path owns cleanup. In particular, a protocol/reader error must
-/// not drop an unreaped child while the invocation's resource lease is freed.
+/// The blocking supervisor retains every resource needed after reporting a
+/// teardown error. Its lease is released after both readers have joined.
 struct OwnedWorker {
     confined: SandboxedWorkerChild,
-    reaped: bool,
+    state: RelayState,
+    /// Whether the owner may still signal the worker by number. Disarmed by
+    /// the first wait error, whichever kind it was: `ECHILD` settles the
+    /// obligation for good, and any other error moves the owner to
+    /// `Uncertain`, where the ordinary path stops polling by number and the
+    /// private path recovers only through the relay's descriptor. A later
+    /// cleanup therefore never signals a PID whose ownership is uncertain or
+    /// that has already been reaped.
+    signaling: bool,
+    #[cfg(test)]
+    /// Test-only: one wait failure injected at the next relay
+    /// poll; `try_wait_child` consumes it once.
+    injected_wait_error: Option<ToolError>,
+    stdout: Option<std::thread::JoinHandle<ToolResult<WorkerOutcome>>>,
+    stderr: Option<std::thread::JoinHandle<ToolResult<Vec<u8>>>>,
+    // Released only once the worker is reaped: by `report_supervision`, or
+    // else after Drop reaps it. Either way it goes before the lease.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    broker_runtime: Option<crate::broker_runtime::BrokerRuntime>,
+    _lease: Option<crate::ExecutionLease>,
+}
+
+#[derive(Clone, Copy)]
+enum RelayState {
+    Running,
+    Reaped(std::process::ExitStatus),
+    /// A wait error left collection uncertain: the descriptor collector is
+    /// retained for recovery, but numeric signaling stays disarmed.
+    Uncertain,
+    /// The obligation ended: the child is no longer ours to wait for, signal
+    /// or collect. A later poll returns at once.
+    Settled,
 }
 
 impl OwnedWorker {
-    fn terminate(&mut self) -> ToolResult<()> {
-        crate::kill_child_tree(&mut self.confined.child);
-        self.confined.child.wait().map_err(ToolError::from)?;
-        self.reaped = true;
-        // A private build's child is its relay: the workers inside its PID
-        // namespace are gone only once the namespace's init is.
-        #[cfg(target_os = "linux")]
-        if let Some(namespace) = &self.confined.build_namespace {
-            namespace.wait_gone(agent_bridle_core::BUILD_TEARDOWN_BOUND)?;
+    fn new(confined: SandboxedWorkerChild, lease: Option<crate::ExecutionLease>) -> Self {
+        Self {
+            confined,
+            state: RelayState::Running,
+            signaling: true,
+            #[cfg(test)]
+            injected_wait_error: None,
+            stdout: None,
+            stderr: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            broker_runtime: None,
+            _lease: lease,
         }
-        Ok(())
     }
 
-    fn try_reap(&mut self) -> ToolResult<Option<std::process::ExitStatus>> {
-        let status = reap_worker_tree_if_exited(&mut self.confined.child)?;
-        self.reaped = status.is_some();
+    fn signal(&mut self) {
+        if !self.signaling {
+            // Ownership is uncertain or settled: never signal by number.
+            return;
+        }
+        crate::kill_child_tree(&mut self.confined.child);
+    }
+
+    /// True when the worker has no private relay descriptor to recover
+    /// through, so an uncertain wait ends every numeric obligation.
+    fn ordinary_path(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.confined.child.private_relay().is_none()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
+    /// Whether the owner may still wait for its child. Not once the obligation
+    /// is reaped or settled, nor on the ordinary path once a wait error left it
+    /// uncertain: there is no descriptor to recover through, and the number
+    /// may already name another child of this process.
+    fn may_wait(&self) -> bool {
+        match self.state {
+            RelayState::Running => true,
+            RelayState::Uncertain => !self.ordinary_path(),
+            RelayState::Reaped(_) | RelayState::Settled => false,
+        }
+    }
+
+    fn terminate(&mut self, deadline: Option<Instant>) -> ToolResult<()> {
+        // The private-build deadline covers relay and init. An ordinary
+        // command has its own bounded cleanup grace after its run times out.
+        #[cfg(target_os = "linux")]
+        let deadline = deadline.filter(|_| self.confined.build_namespace.is_some());
+        #[cfg(not(target_os = "linux"))]
+        let deadline = {
+            let _ = deadline;
+            None
+        };
+        self.terminate_with(deadline, Self::signal)
+    }
+
+    fn terminate_with(
+        &mut self,
+        deadline: Option<Instant>,
+        signal: impl FnOnce(&mut Self),
+    ) -> ToolResult<()> {
+        #[cfg(target_os = "linux")]
+        let cap = agent_bridle_core::BUILD_TEARDOWN_BOUND;
+        #[cfg(not(target_os = "linux"))]
+        let cap = Duration::from_millis(500);
+        let limit = Instant::now() + cap;
+        let end = deadline.map_or(limit, |end| end.min(limit));
+        if self.may_wait() && self.poll_relay()?.is_none() {
+            signal(self);
+            while self.poll_relay()?.is_none() {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "brush relay teardown did not finish within its bound",
+                    )
+                    .into());
+                }
+                std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
+            }
+        }
+        wait_worker_namespace(
+            &self.confined,
+            end.saturating_duration_since(Instant::now()),
+        )
+    }
+
+    fn poll_relay(&mut self) -> ToolResult<Option<std::process::ExitStatus>> {
+        if let RelayState::Reaped(status) = self.state {
+            return Ok(Some(status));
+        }
+        // The obligation ended: the child is no longer ours to wait for,
+        // signal or collect, and a later poll returns at once. On the
+        // ordinary path a wait error is ownership uncertainty with no
+        // descriptor to recover through: never wait, signal or collect by
+        // number again. The private path keeps recovering through
+        // the relay's descriptor in `try_wait_child`.
+        if !self.may_wait() {
+            return Ok(None);
+        }
+        let status = match self.try_wait_child() {
+            Ok(status) => status,
+            Err(error) => {
+                // A wait error establishes nothing about whether the private
+                // child was collected. ECHILD means the child is no longer
+                // waitable here — a competing waiter already collected it, or
+                // the number can already name another child of this process —
+                // so the obligation ends for good. Any other
+                // error is ownership uncertainty: disarm numeric signaling and
+                // move to Uncertain. On the private path the descriptor
+                // collector stays, so a later poll can still recover the
+                // status; the ordinary path has no descriptor, so an
+                // Uncertain worker is never polled, signalled or collected by
+                // number again.
+                self.signaling = false;
+                #[cfg(unix)]
+                let settled = matches!(
+                    &error,
+                    ToolError::Exec(e)
+                        if e.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())
+                );
+                #[cfg(not(unix))]
+                let settled = false;
+                self.state = if settled {
+                    RelayState::Settled
+                } else {
+                    RelayState::Uncertain
+                };
+                return Err(error);
+            }
+        };
+        if let Some(status) = status {
+            self.state = RelayState::Reaped(status);
+        }
         Ok(status)
+    }
+
+    fn try_wait_child(&mut self) -> ToolResult<Option<std::process::ExitStatus>> {
+        #[cfg(test)]
+        if let Some(error) = self.injected_wait_error.take() {
+            // Fixture: a one-shot wait failure at the relay boundary.
+            return Err(error);
+        }
+        #[cfg(target_os = "linux")]
+        if self.confined.child.private_relay().is_some() {
+            return self.confined.child.try_wait().map_err(ToolError::from);
+        }
+        reap_worker_tree_if_exited(&mut self.confined.child)
+    }
+
+    fn try_reap_with(
+        &mut self,
+        deadline: Instant,
+        wait_namespace: impl FnOnce(&SandboxedWorkerChild, Duration) -> ToolResult<()>,
+    ) -> ToolResult<Option<std::process::ExitStatus>> {
+        let status = self.poll_relay()?;
+        if status.is_some() {
+            wait_namespace(
+                &self.confined,
+                deadline.saturating_duration_since(Instant::now()),
+            )?;
+        }
+        Ok(status)
+    }
+
+    fn join_readers(&mut self) {
+        if let Some(stdout) = self.stdout.take() {
+            let _ = stdout.join();
+        }
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.join();
+        }
+    }
+}
+
+/// A confirmation failure is retried this many times before it is recorded
+/// as a permanent observation failure. Each retry sleeps 50 ms,
+/// so the bounded window is about 500 ms — the same order as the namespace
+/// teardown bound, enough for a transient error while members exit.
+const CONFIRMATION_RETRY_LIMIT: usize = 10;
+
+fn wait_worker_namespace(worker: &SandboxedWorkerChild, remaining: Duration) -> ToolResult<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(namespace) = &worker.build_namespace {
+        namespace.wait_gone(remaining.min(agent_bridle_core::BUILD_TEARDOWN_BOUND))?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (worker, remaining);
+    Ok(())
+}
+
+impl OwnedWorker {
+    /// Confirm collection, retrying transient confirmation errors a bounded
+    /// number of times. Returns the last failure when the retries run out, so
+    /// the caller can report it; the readers and the lease are released either
+    /// way.
+    fn finish_collection(
+        &mut self,
+        mut confirm: impl FnMut(&Self) -> std::io::Result<()>,
+    ) -> Option<String> {
+        // The poll can end the obligation (a status, or ECHILD) or leave it
+        // uncertain. An uncertain private relay is still collected through
+        // its descriptor, so check `may_wait` again after the poll instead
+        // of treating a poll error as the end.
+        let pending =
+            self.may_wait() && !matches!(self.poll_relay(), Ok(Some(_))) && self.may_wait();
+        if pending {
+            self.signal();
+        }
+        // A confirmation error leaves init's state unknown. Retry a bounded
+        // number of times (transient errors: a namespace member still
+        // exiting), then return the permanent failure instead of holding this
+        // blocking-pool thread, the readers and the lease forever.
+        let mut attempts = 0;
+        let mut failure = None;
+        while let Err(error) = confirm(self) {
+            attempts += 1;
+            if attempts >= CONFIRMATION_RETRY_LIMIT {
+                failure = Some(error.to_string());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // A failed confirmation leaves init's shutdown endpoint open. A relay
+        // whose signaling a wait error disarmed waits for its members, and so
+        // do the readers. End the namespace before the blocking collection and
+        // the readers' join, whether or not the relay is still pending.
+        #[cfg(target_os = "linux")]
+        if failure.is_some() {
+            drop(self.confined.build_namespace.take());
+        }
+        if pending {
+            let _ = self.confined.child.wait();
+        }
+        self.join_readers();
+        failure
     }
 }
 
 impl Drop for OwnedWorker {
     fn drop(&mut self) {
-        if !self.reaped {
-            let _ = self.terminate();
+        // After the bounded retries, a persistent confirmation
+        // failure is reported here and the readers and the lease are released
+        // with init unconfirmed, instead of looping forever on this
+        // blocking-pool thread. The bounded retry covers transient errors (a
+        // namespace member still exiting).
+        if let Some(failure) = self.finish_collection(|worker| {
+            #[cfg(target_os = "linux")]
+            if let Some(ns) = &worker.confined.build_namespace {
+                return ns.terminate_and_wait();
+            }
+            let _ = worker;
+            Ok(())
+        }) {
+            eprintln!(
+                "brush worker teardown: init confirmation failed after {CONFIRMATION_RETRY_LIMIT} attempts; releasing the owner with init unconfirmed: {failure}"
+            );
         }
     }
 }
@@ -671,17 +981,30 @@ fn authenticate_worker(
             .ok()
             .and_then(rustix::process::Pid::from_raw)
             .ok_or_else(|| ToolError::denied("invalid brush worker PID"))?;
-        watch_worker_authentication(pid, cancelled, || {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let endpoint = delegate(confined.authenticate(timeout)?)?;
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let _ = delegate;
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some(endpoint) = endpoint {
-                return confined.send_payload_with_control_channel(payload, endpoint, timeout);
-            }
-            confined.send_payload(payload, timeout)
-        })
+        #[cfg(target_os = "linux")]
+        let relay = confined.child.private_relay().cloned();
+        watch_worker_authentication(
+            cancelled,
+            move || {
+                #[cfg(target_os = "linux")]
+                if let Some(relay) = relay {
+                    let _ = relay.signal(rustix::process::Signal::KILL);
+                    return;
+                }
+                stop_authenticating_group(pid);
+            },
+            || {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let endpoint = delegate(confined.authenticate(timeout)?)?;
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                let _ = delegate;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(endpoint) = endpoint {
+                    return confined.send_payload_with_control_channel(payload, endpoint, timeout);
+                }
+                confined.send_payload(payload, timeout)
+            },
+        )
     }
     // Private worker authentication is currently supported only on macOS and
     // Linux. Preserve the existing refusal on other platforms.
@@ -693,24 +1016,38 @@ fn authenticate_worker(
 }
 
 #[cfg(unix)]
+fn stop_authenticating_group(pid: rustix::process::Pid) {
+    use rustix::process::{
+        kill_process, kill_process_group, waitid, Signal, WaitId, WaitIdOptions,
+    };
+    if rustix::io::retry_on_intr(|| {
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+        )
+    })
+    .is_ok()
+    {
+        let _ = kill_process_group(pid, Signal::STOP);
+        let _ = kill_process_group(pid, Signal::KILL);
+        let _ = kill_process(pid, Signal::KILL);
+    }
+}
+
+#[cfg(unix)]
 fn watch_worker_authentication<T>(
-    pid: rustix::process::Pid,
     cancelled: &AtomicBool,
+    stop: impl FnOnce() + Send,
     authenticate: impl FnOnce() -> ToolResult<T>,
 ) -> ToolResult<T> {
-    // The caller owns an UNREAPED child throughout this scope. The watcher is
-    // disarmed and joined before any wait/reap, so it can never signal a reused
-    // PID. Killing the worker closes its private control endpoint and unblocks
-    // authentication without shortening the configured startup timeout.
+    // Killing the worker closes its control endpoint and unblocks authentication.
     std::thread::scope(|scope| {
         let (finished, completion) = std::sync::mpsc::channel::<()>();
         let watcher = std::thread::Builder::new()
             .name("brush-auth-cancellation".into())
             .spawn_scoped(scope, move || loop {
                 if cancelled.load(Ordering::Acquire) {
-                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::STOP);
-                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                    stop();
                     break;
                 }
                 match completion.recv_timeout(Duration::from_millis(10)) {
@@ -796,18 +1133,18 @@ fn reap_worker_tree_if_exited(child: &mut Child) -> ToolResult<Option<std::proce
     let Some(pid) = Pid::from_raw(raw) else {
         return child.try_wait().map_err(ToolError::from);
     };
-    let exited = matches!(
+    let exited = rustix::io::retry_on_intr(|| {
         waitid(
             WaitId::Pid(pid),
             WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        ),
-        Ok(Some(_))
-    );
-    if !exited {
+        )
+    })
+    .map_err(std::io::Error::from)?;
+    if exited.is_none() {
         return Ok(None);
     }
     crate::kill_child_tree(child);
-    child.wait().map(Some).map_err(ToolError::from)
+    child.try_wait().map_err(ToolError::from)
 }
 
 /// No process groups with POSIX semantics here; fall back to the direct child.
@@ -1132,6 +1469,9 @@ mod schema_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod teardown_tests;
+
 /// FIX 2 cancellation-seam tests. These call `run_in_brush` directly in the test
 /// process to exercise its per-run cancellation hook; production timeout
 /// supervision instead terminates the dedicated worker from outside. They are
@@ -1172,12 +1512,16 @@ mod cancel_tests {
                 ready.recv().unwrap();
                 cancellation.store(true, Ordering::Release);
             });
-            watch_worker_authentication(pid, &cancelled, || {
-                auth_started.send(()).unwrap();
-                channel
-                    .read_to_end(&mut Vec::new())
-                    .map_err(ToolError::from)
-            })
+            watch_worker_authentication(
+                &cancelled,
+                || stop_authenticating_group(pid),
+                || {
+                    auth_started.send(()).unwrap();
+                    channel
+                        .read_to_end(&mut Vec::new())
+                        .map_err(ToolError::from)
+                },
+            )
         });
         // The identity remains owned and unreaped until the watcher has joined.
         let status = child.wait().expect("reap authentication stand-in");
@@ -1219,14 +1563,19 @@ mod cancel_tests {
             .allow_control_endpoint()
             .spawn(&context, "early-hello", std::path::Path::new("/"))
             .unwrap();
-        let handle = pidfd_open(Pid::from_child(&confined.child), PidfdFlags::empty()).unwrap();
+        let handle = pidfd_open(
+            Pid::from_raw(confined.child.id() as i32).unwrap(),
+            PidfdFlags::empty(),
+        )
+        .unwrap();
         assert_eq!(
             agent_bridle_core::process_handle_pid(handle.as_fd()).unwrap(),
             confined.child.id()
         );
         let (observe, observed) = std::sync::mpsc::channel();
+        let mut worker = OwnedWorker::new(confined, None);
         let result = supervise_worker(
-            confined,
+            &mut worker,
             &WorkerPayload::new(":".into(), None, String::new(), BTreeMap::new(), 128),
             Duration::from_secs(5),
             128,
@@ -1244,7 +1593,7 @@ mod cancel_tests {
     }
 
     /// Mint a `ToolContext` the only legitimate way — through the gate.
-    fn ctx(granted: Caveats) -> agent_bridle_core::ToolContext {
+    pub(super) fn ctx(granted: Caveats) -> agent_bridle_core::ToolContext {
         struct AnyTool;
         #[async_trait]
         impl Tool for AnyTool {
@@ -1265,6 +1614,48 @@ mod cancel_tests {
         Gate::new(0)
             .authorize(&AnyTool, &granted)
             .expect("authorize")
+    }
+
+    /// #567: normal completion cannot authorize reader joins when a writer
+    /// is still open. An expired invocation has zero wait budget at this point.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exited_worker_checks_namespace_before_joining_readers() {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+        let confined = SandboxedWorker::brush()
+            .spawn(
+                &ctx(Caveats::top()),
+                "teardown-test",
+                std::path::Path::new("/"),
+            )
+            .unwrap();
+        let mut worker = OwnedWorker::new(confined, None);
+        worker.confined.child.kill().unwrap();
+        waitid(
+            WaitId::Pid(Pid::from_raw(worker.confined.child.id() as i32).unwrap()),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        // The namespace is live while this flag is set. A socket would be a
+        // poor stand-in: a parallel test can fork while it is open, and the
+        // child holds a copy until it execs.
+        let namespace_live = std::cell::Cell::new(true);
+        let wait_namespace = |_: &SandboxedWorkerChild, bound| {
+            assert_eq!(bound, Duration::ZERO, "wait exceeded invocation deadline");
+            if namespace_live.get() {
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+            } else {
+                Ok(())
+            }
+        };
+        let result = worker.try_reap_with(Instant::now(), wait_namespace);
+        namespace_live.set(false);
+        let drained = worker.try_reap_with(Instant::now(), wait_namespace);
+        assert!(
+            matches!(&result, Err(ToolError::Exec(e)) if e.kind() == std::io::ErrorKind::TimedOut),
+            "live namespace permitted reader joins: {result:?}"
+        );
+        assert!(drained.unwrap().is_some(), "lost the reaped relay status");
     }
 
     /// With a live namespace independent of the worker's relay, termination
@@ -1289,6 +1680,7 @@ mod cancel_tests {
         let mut build = ConfinedCommand::new("/bin/cat")
             .new_process_group()
             .stdin(ConfinedStdio::Piped)
+            .stdout(ConfinedStdio::Piped)
             .sandbox_policy(policy)
             .spawn(&grant)
             .unwrap();
@@ -1296,7 +1688,11 @@ mod cancel_tests {
             drop(build.child.stdin.take());
             use rustix::event::{poll, PollFd, PollFlags};
             use rustix::process::{pidfd_open, Pid, PidfdFlags};
-            let fd = pidfd_open(Pid::from_child(&build.child), PidfdFlags::empty()).unwrap();
+            let fd = pidfd_open(
+                Pid::from_raw(build.child.id() as i32).unwrap(),
+                PidfdFlags::empty(),
+            )
+            .unwrap();
             let mut fds = [PollFd::new(&fd, PollFlags::IN)];
             poll(&mut fds, Some(&Duration::from_secs(5).try_into().unwrap())).unwrap();
             build
@@ -1307,18 +1703,40 @@ mod cancel_tests {
             assert!(std::env::var_os("BRIDLE_REQUIRE_USERNS").is_none());
             return;
         };
-        let mut worker = OwnedWorker {
-            confined: SandboxedWorker::brush()
+        let mut worker = OwnedWorker::new(
+            SandboxedWorker::brush()
                 .spawn(
                     &ctx(Caveats::top()),
                     "teardown-test",
                     std::path::Path::new("/"),
                 )
                 .unwrap(),
-            reaped: false,
-        };
+            None,
+        );
         worker.confined.build_namespace = Some(namespace);
-        let refused = worker.terminate();
+        worker.confined.child.stdout = build.child.stdout.take();
+        worker.confined.child.kill().unwrap();
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+        waitid(
+            WaitId::Pid(Pid::from_raw(worker.confined.child.id() as i32).unwrap()),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        let completion = worker.try_reap_with(Instant::now(), wait_worker_namespace);
+        // DenyDirect enforces the same empty net grant for the stand-in
+        // without creating a second private PID namespace.
+        worker.confined.child = ConfinedCommand::new("/bin/cat")
+            .new_process_group()
+            .stdin(ConfinedStdio::Piped)
+            .sandbox_policy(Arc::new(SandboxPolicy {
+                child_network: ChildNetworkPolicy::DenyDirect,
+                ..SandboxPolicy::default()
+            }))
+            .spawn(&grant)
+            .unwrap()
+            .child;
+        worker.state = RelayState::Running;
+        let refused = worker.terminate(None);
         let still_live = worker
             .confined
             .build_namespace
@@ -1327,8 +1745,8 @@ mod cancel_tests {
             .wait_gone(Duration::ZERO);
         // Put the actual relay back under this owner for the successful leg.
         worker.confined.child = build.child;
-        worker.reaped = false;
-        worker.terminate().unwrap();
+        worker.state = RelayState::Running;
+        worker.terminate(None).unwrap();
         worker
             .confined
             .build_namespace
@@ -1336,6 +1754,10 @@ mod cancel_tests {
             .unwrap()
             .wait_gone(Duration::ZERO)
             .expect("successful teardown returned with namespace members alive");
+        assert!(
+            matches!(&completion, Err(ToolError::Exec(error)) if error.kind() == std::io::ErrorKind::TimedOut),
+            "normal completion with a live namespace returned {completion:?}"
+        );
         assert_eq!(still_live.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
         assert!(
             matches!(&refused, Err(ToolError::Exec(error)) if error.kind() == std::io::ErrorKind::TimedOut),

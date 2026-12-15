@@ -1,7 +1,9 @@
 //! A private build's PID namespace: the relay's startup report, checked
 //! against the kernel, and pidfds for the namespace's init and payload.
 
+use super::private_relay::{spawning_thread_only, PrivateRelay};
 use agent_bridle_fdguard::build_isolation::STARTUP_REPORT_TAG;
+use rustix::process::{waitid, Signal, WaitId, WaitIdOptions};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +14,9 @@ use std::time::{Duration, Instant};
 /// credentials, not task metadata, vouch for such a handle.
 #[derive(Debug)]
 pub struct BuildNamespace {
+    pub(crate) relay: PrivateRelay,
+    /// Keep the parent shutdown endpoint open while init is owned here.
+    _shutdown: std::os::unix::net::UnixStream,
     init: OwnedFd,
     payload: OwnedFd,
     waited: AtomicBool,
@@ -20,16 +25,15 @@ pub struct BuildNamespace {
     pub payload_pid: u32,
 }
 
-/// How long dropping a [`BuildNamespace`] waits for its teardown. A member
-/// stuck in uninterruptible kernel I/O can outlast it; the wait then reports
-/// that, never that the member stopped.
+/// Maximum time spent waiting for init during drop if no earlier wait was
+/// attempted. After any earlier wait, including a zero-duration poll, drop
+/// uses a zero wait bound. Members blocked in kernel I/O can outlive the wait.
+/// Call [`BuildNamespace::terminate`] or [`BuildNamespace::wait_gone`] and
+/// check its result when the caller needs confirmation of an empty namespace.
 pub const BUILD_TEARDOWN_BOUND: Duration = Duration::from_millis(500);
 
 impl Drop for BuildNamespace {
-    /// Kill every member through init. A drop cannot report: an owner that
-    /// needs the outcome calls [`BuildNamespace::terminate`] or
-    /// [`BuildNamespace::wait_gone`] first, after which this only re-sends the
-    /// kill and does not wait again.
+    /// Request teardown through init's pidfd and discard the bounded result.
     fn drop(&mut self) {
         let bound = if self.waited.load(Ordering::Relaxed) {
             Duration::ZERO
@@ -46,7 +50,7 @@ impl BuildNamespace {
     pub(super) fn spawn(
         mut cmd: std::process::Command,
         prepared: crate::sandbox::BuildPreparation,
-        validate: impl FnOnce(OwnedFd, u32) -> io::Result<Self>,
+        validate: impl FnOnce(OwnedFd, u32) -> io::Result<(OwnedFd, OwnedFd, u32)>,
     ) -> io::Result<(std::process::Child, Option<Self>, Vec<u8>)> {
         use agent_bridle_fdguard::build_isolation::{FALLBACK, RETRY_DENY_ALL};
         use std::sync::atomic::Ordering::Relaxed;
@@ -60,7 +64,13 @@ impl BuildNamespace {
                     drop(cmd); // Close the launcher's relay endpoints before validation.
                     let banner = report.private_banner().to_vec();
                     let (child, members) = report.accept_release(child, validate)?;
-                    return Ok((child, Some(members), banner));
+                    let namespace = Self::finish_startup(
+                        &child,
+                        members,
+                        prepared.shutdown,
+                        PrivateRelay::acquire,
+                    )?;
+                    return Ok((child, Some(namespace), banner));
                 }
                 Err(e) if e.raw_os_error() == Some(RETRY_DENY_ALL) => {
                     prepared.fallback.store(true, Relaxed)
@@ -71,11 +81,51 @@ impl BuildNamespace {
         Ok((cmd.spawn()?, None, FALLBACK.as_bytes().to_vec()))
     }
 
+    /// Attach the spawning thread's relay handle to the accepted members. If
+    /// none can be acquired, end the namespace and collect the relay first.
+    fn finish_startup(
+        child: &std::process::Child,
+        (init, payload, payload_pid): (OwnedFd, OwnedFd, u32),
+        shutdown: std::os::unix::net::UnixStream,
+        acquire: impl FnOnce(&std::process::Child) -> io::Result<PrivateRelay>,
+    ) -> io::Result<Self> {
+        match acquire(child) {
+            Ok(relay) => Ok(Self {
+                relay,
+                _shutdown: shutdown,
+                init,
+                payload,
+                payload_pid,
+                waited: AtomicBool::new(false),
+            }),
+            Err(error) => {
+                // The socket was paired before spawn. EOF at init ends the
+                // namespace and releases the relay's payload wait, even if
+                // the relay descriptor is unusable.
+                let _ = shutdown.shutdown(std::net::Shutdown::Write);
+                let _ = rustix::process::pidfd_send_signal(&init, Signal::KILL);
+                // Only collect children of this spawning thread.
+                let _ = rustix::io::retry_on_intr(|| {
+                    waitid(
+                        WaitId::Pid(rustix::process::Pid::from_child(child)),
+                        spawning_thread_only() | WaitIdOptions::EXITED,
+                    )
+                });
+                Err(error)
+            }
+        }
+    }
+
+    /// The private relay's signaling and non-consuming observation handle.
+    pub fn relay(&self) -> &PrivateRelay {
+        &self.relay
+    }
+
     /// Read the relay's one record, after the spawn returned. `relay` is the
     /// spawned child's pid. The record was sent before the spawn could return,
     /// so the nonblocking reads reject a missing record or an extra packet
     /// queued at inspection time. A concurrently forked sender may remain open.
-    pub(super) fn receive(channel: OwnedFd, relay: u32) -> io::Result<Self> {
+    pub(super) fn receive(channel: OwnedFd, relay: u32) -> io::Result<(OwnedFd, OwnedFd, u32)> {
         rustix::io::ioctl_fionbio(&channel, true)?;
         let mut bytes = [0u8; 17];
         let record = agent_bridle_fdguard::receive_message(channel.as_fd(), &mut bytes)?;
@@ -98,36 +148,56 @@ impl BuildNamespace {
             another,
         )?;
         let [init, payload] = <[OwnedFd; 2]>::try_from(record.rights).map_err(|_| invalid())?;
-        Ok(Self {
-            init,
-            payload,
-            waited: AtomicBool::new(false),
-            payload_pid: pids[1],
-        })
+        Ok((init, payload, pids[1]))
     }
 
     /// Wait at most `bound` for init to be gone. The kernel ends init only
     /// after every other member is gone, so `Ok` means the namespace is empty.
     /// Expiry is an error, never a claim that the members stopped.
     pub fn wait_gone(&self, bound: Duration) -> io::Result<()> {
+        self.wait_init(Some(bound))
+    }
+
+    /// Finish cleanup on a collector that can keep ownership until init exits.
+    pub fn terminate_and_wait(&self) -> io::Result<()> {
+        if let Err(error) = self.kill_init() {
+            // A positive exit observation suffices even if signaling failed.
+            // Otherwise let the collector retry the failed request.
+            return self.wait_gone(Duration::ZERO).map_err(|_| error);
+        }
+        self.wait_init(None)
+    }
+
+    fn wait_init(&self, bound: Option<Duration>) -> io::Result<()> {
         use rustix::event::{poll, PollFd, PollFlags, Timespec};
         self.waited.store(true, Ordering::Relaxed);
         let start = Instant::now();
         loop {
-            let remaining =
-                Timespec::try_from(bound.saturating_sub(start.elapsed())).map_err(|_| {
+            let remaining = bound
+                .map(|bound| Timespec::try_from(bound.saturating_sub(start.elapsed())))
+                .transpose()
+                .map_err(|_| {
                     io::Error::other("private PID namespace teardown bound is too long")
                 })?;
             let mut init = [PollFd::new(&self.init, PollFlags::IN)];
-            match poll(&mut init, Some(&remaining)) {
+            match poll(&mut init, remaining.as_ref()) {
                 Ok(_) if init[0].revents().intersects(PollFlags::IN | PollFlags::HUP) => {
                     return Ok(())
                 }
-                Ok(_) => {
+                // An expired bound reports no revents bits. Any other
+                // revents bit means the observation itself broke, not that
+                // init is live: report it as a permanent failure instead of
+                // folding it into a timeout a collector would retry forever.
+                Ok(_) if init[0].revents().is_empty() => {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "private PID namespace teardown did not finish within its bound; \
                          members may be blocked in the kernel",
+                    ))
+                }
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "private PID namespace init pidfd reported an unexpected event",
                     ))
                 }
                 Err(rustix::io::Errno::INTR) => continue,
@@ -138,9 +208,22 @@ impl BuildNamespace {
 
     /// Kill every member through init's handle, then [`Self::wait_gone`].
     pub fn terminate(&self, bound: Duration) -> io::Result<()> {
+        self.kill_init()?;
+        self.wait_gone(bound)
+    }
+
+    /// End init through the pre-armed parent endpoint. EOF releases init's
+    /// teardown wait, and the kernel then ends every namespace member. The
+    /// relay is outside the namespace: it exits once its members die. Request
+    /// this before any blocking collection on a refusal path.
+    pub(crate) fn request_shutdown(&self) {
+        let _ = self._shutdown.shutdown(std::net::Shutdown::Write);
+    }
+
+    fn kill_init(&self) -> io::Result<()> {
         match rustix::process::pidfd_send_signal(&self.init, rustix::process::Signal::KILL) {
             // ESRCH: init has already exited.
-            Ok(()) | Err(rustix::io::Errno::SRCH) => self.wait_gone(bound),
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -148,6 +231,27 @@ impl BuildNamespace {
     /// The payload's pidfd, for identity checks and polling for exit.
     pub fn payload_handle(&self) -> BorrowedFd<'_> {
         self.payload.as_fd()
+    }
+}
+
+/// A stand-in namespace over the given descriptors, for tests that need a
+/// namespace value without a spawned init.
+#[cfg(test)]
+impl BuildNamespace {
+    pub(crate) fn stand_in(
+        relay: PrivateRelay,
+        shutdown: std::os::unix::net::UnixStream,
+        init: OwnedFd,
+        payload: OwnedFd,
+    ) -> Self {
+        Self {
+            relay,
+            _shutdown: shutdown,
+            init,
+            payload,
+            waited: AtomicBool::new(false),
+            payload_pid: 1,
+        }
     }
 }
 
@@ -364,7 +468,8 @@ mod tests {
                     io::ErrorKind::InvalidData
                 );
             } else {
-                assert_eq!(received.unwrap().payload_pid, payload_pid);
+                let (_, _, received_pid) = received.unwrap();
+                assert_eq!(received_pid, payload_pid);
             }
         }
     }
@@ -430,6 +535,55 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "spawn-tokio")]
+    impl Owned {
+        fn wait_bounded(&mut self, bound: Duration) -> io::Result<std::process::ExitStatus> {
+            use rustix::event::{poll, PollFd, PollFlags};
+            use rustix::process::{pidfd_open, Pid, PidfdFlags};
+            let fd = pidfd_open(Pid::from_child(&self.0), PidfdFlags::empty())?;
+            let end = Instant::now() + bound;
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            loop {
+                let left = end
+                    .saturating_duration_since(Instant::now())
+                    .try_into()
+                    .unwrap();
+                match poll(&mut fds, Some(&left)) {
+                    Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                    Ok(_) => return self.0.try_wait()?.ok_or(io::ErrorKind::TimedOut.into()),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+    }
+
+    /// #574: the fixture guard must get control back even if cleanup never
+    /// kills its child. Closing stdin releases the stand-in on a regression.
+    #[cfg(feature = "spawn-tokio")]
+    #[test]
+    fn fixture_exit_observation_returns_at_an_expired_bound() {
+        let mut child = Owned(
+            std::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let writer = child.0.stdin.take().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = send.send(child.wait_bounded(Duration::ZERO));
+            });
+            let result = recv.recv_timeout(Duration::from_secs(3));
+            drop(writer);
+            assert!(
+                matches!(result, Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut),
+                "fixture wait did not return its timeout to the guard"
+            );
+        });
+    }
+
     /// A namespace whose handles both name a sleeping child of this test.
     fn sleeping() -> (Owned, BuildNamespace) {
         let child = Owned(
@@ -441,12 +595,205 @@ mod tests {
         let pid = rustix::process::Pid::from_child(&child.0);
         let handle = || rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty());
         let namespace = BuildNamespace {
+            relay: PrivateRelay::acquire(&child.0).unwrap(),
+            _shutdown: std::os::unix::net::UnixStream::pair().unwrap().0,
             init: handle().unwrap(),
             payload: handle().unwrap(),
             waited: AtomicBool::new(false),
             payload_pid: child.0.id(),
         };
         (child, namespace)
+    }
+
+    /// #574: a replacement child owned by another thread of the embedder
+    /// must never acquire private-relay signaling authority.
+    #[test]
+    fn relay_handle_refuses_a_different_threads_child() {
+        let child = Owned(std::process::Command::new("true").spawn().unwrap());
+        std::thread::scope(|scope| {
+            let result = scope
+                .spawn(|| PrivateRelay::acquire(&child.0))
+                .join()
+                .unwrap();
+            assert!(
+                matches!(result, Err(e) if e.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())),
+                "accepted another spawning thread's child as the relay"
+            );
+        });
+    }
+
+    /// #574: a cloned public observer and the movable collector see the
+    /// same exit; cleanup cannot fall back to signaling a process number.
+    #[test]
+    fn mixed_private_observations_share_status_and_signal_target() {
+        let raw = std::process::Command::new("true").spawn().unwrap();
+        let fd = rustix::process::pidfd_open(
+            rustix::process::Pid::from_child(&raw),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .unwrap();
+        let observer = PrivateRelay::acquire(&raw).unwrap();
+        let mut child = super::super::ConfinedProcess::private(raw, observer.clone());
+        let status = observer.wait().unwrap();
+        let still_waitable = waitid(
+            WaitId::PidFd(fd.as_fd()),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        )
+        .is_ok_and(|status| status.is_some());
+        let mut numeric_signals = 0;
+        let record_numeric = |_: &mut std::process::Child| {
+            numeric_signals += 1;
+            Ok::<_, io::Error>(())
+        };
+        child.kill_with(record_numeric).unwrap();
+        let owner_status = child.try_wait();
+        assert!(
+            still_waitable
+                && matches!(owner_status, Ok(Some(value)) if value == status)
+                && numeric_signals == 0,
+            "private cleanup lost the observed status or selected a numeric signal"
+        );
+        assert!(
+            matches!(
+                waitid(
+                    WaitId::PidFd(fd.as_fd()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+                ),
+                Err(rustix::io::Errno::CHILD)
+            ),
+            "collector left a waitable relay"
+        );
+        assert_eq!(child.wait().unwrap(), status);
+        assert_eq!(observer.try_wait().unwrap(), Some(status));
+    }
+
+    /// #574: a relay handle refused after acceptance must end the namespace
+    /// and collect the relay before returning. The independent writer
+    /// releases the stand-in relay on regression.
+    #[test]
+    fn relay_handle_refusal_stops_the_accepted_relay() {
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::ExitStatusExt;
+        let (input, stop) = UnixStream::pair().unwrap();
+        let rescue = stop.try_clone().unwrap();
+        // A stand-in init, whose handle must receive the kill.
+        let mut init = Owned(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let pid = rustix::process::Pid::from_child(&init.0);
+        let handle = || rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty());
+        let members = (handle().unwrap(), handle().unwrap(), init.0.id());
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let mut child = std::process::Command::new("cat")
+                    .stdin(OwnedFd::from(input))
+                    .spawn()
+                    .unwrap();
+                let failure = BuildNamespace::finish_startup(&child, members, stop, |_| {
+                    Err(io::Error::from_raw_os_error(libc::EMFILE))
+                })
+                .unwrap_err();
+                let reaped =
+                    matches!(child.try_wait(), Err(e) if e.raw_os_error() == Some(libc::ECHILD));
+                if !reaped {
+                    let _ = child.wait();
+                }
+                done.send((failure.raw_os_error(), reaped)).unwrap();
+            });
+            let observed = result.recv_timeout(Duration::from_secs(3));
+            rescue.shutdown(std::net::Shutdown::Write).unwrap();
+            worker.join().unwrap();
+            assert_eq!(
+                observed,
+                Ok((Some(libc::EMFILE), true)),
+                "refusal waited for an independent release"
+            );
+        });
+        let status = init.0.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(rustix::process::Signal::KILL.as_raw()),
+            "the accepted namespace's init was not killed"
+        );
+    }
+
+    /// A refused handoff with a pending relay
+    /// must request shutdown through the pre-armed parent endpoint before the
+    /// blocking collection. The observer sees the endpoint's EOF while the
+    /// collector is still blocked; releasing the fixture's writer then lets
+    /// collection finish with the relay collected.
+    #[cfg(feature = "spawn-tokio")]
+    #[test]
+    fn refused_relay_signal_ends_the_namespace_before_collection() {
+        use rustix::process::{pidfd_open, waitid, Pid, PidfdFlags, WaitId, WaitIdOptions};
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let (_init_child, mut namespace) = sleeping();
+        // An observable endpoint: init's end reports EOF only after the
+        // refusal path requests shutdown, never by closing the whole socket.
+        let (parent_end, mut init_end) = UnixStream::pair().unwrap();
+        namespace._shutdown = parent_end;
+        init_end.set_nonblocking(true).unwrap();
+        let mut pending = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let writer = pending.stdin.take().unwrap();
+        namespace.relay = PrivateRelay::acquire(&pending).unwrap();
+        let relay_fd = pidfd_open(Pid::from_child(&pending), PidfdFlags::empty()).unwrap();
+        let cleanup = super::super::tokio_spawn::ReapChild {
+            child: pending.into(),
+            #[cfg(target_os = "linux")]
+            _namespace: Some(namespace),
+            proxy: None,
+        };
+        let (eof_sender, eof) = std::sync::mpsc::channel::<bool>();
+        std::thread::scope(|scope| {
+            let observer = scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let mut probe = [0u8; 1];
+                let observed = loop {
+                    match init_end.read(&mut probe) {
+                        Ok(0) => break true,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                break false;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) | Ok(_) => break false,
+                    }
+                };
+                let _ = eof_sender.send(observed);
+            });
+            let dropper = scope.spawn(move || drop(cleanup));
+            // The observer reports EOF (or its expired deadline) while the
+            // collector is still blocked; only then release its writer.
+            let observed = eof
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the endpoint observer never reported");
+            drop(writer);
+            observer.join().unwrap();
+            dropper.join().unwrap();
+            assert!(
+                observed,
+                "the refusal did not request shutdown before the blocking collection"
+            );
+            assert!(
+                matches!(
+                    waitid(
+                        WaitId::PidFd(relay_fd.as_fd()),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+                    ),
+                    Err(rustix::io::Errno::CHILD)
+                ),
+                "the pending relay was not collected"
+            );
+        });
     }
 
     fn killed(child: &mut Owned) -> bool {
@@ -500,6 +847,7 @@ mod tests {
         let prepared = crate::sandbox::BuildPreparation {
             fallback: std::sync::Arc::new(AtomicBool::new(false)),
             report: None,
+            shutdown: std::os::unix::net::UnixStream::pair().unwrap().0,
         };
         // An attempted spawn would fail with NotFound.
         let cmd = std::process::Command::new("/absent-private-build-command");
@@ -526,6 +874,121 @@ mod tests {
         assert!(
             killed(&mut child),
             "terminate returned before init was gone"
+        );
+    }
+
+    /// #567: a rejected pipe must collect the relay. Init's exit signals
+    /// that namespace cleanup has run, even when the owner reaps off-thread.
+    #[cfg(feature = "spawn-tokio")]
+    #[tokio::test]
+    async fn invalid_tokio_pipe_collects_relay_and_init() {
+        assert_pipe_cleanup(None);
+    }
+
+    /// #574: losing the reaper thread must preserve both the registration
+    /// error and ownership of the child's final wait.
+    #[cfg(feature = "spawn-tokio")]
+    #[tokio::test]
+    async fn rejected_reaper_handoff_collects_relay() {
+        assert_pipe_cleanup(Some(|_| Err(io::Error::other("reaper unavailable"))));
+    }
+
+    #[cfg(feature = "spawn-tokio")]
+    fn registration_before_deadline<T: Send>(
+        writer: impl Send,
+        bound: Duration,
+        register: impl FnOnce() -> T + Send,
+    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        std::thread::scope(|scope| {
+            let (done, completion) = std::sync::mpsc::channel();
+            let worker = scope.spawn(move || {
+                let result = register();
+                let _ = done.send(());
+                result
+            });
+            let completed = completion.recv_timeout(bound);
+            drop(writer);
+            let result = worker.join().expect("registration worker panicked");
+            completed.map(|()| result)
+        })
+    }
+
+    /// #574: the fixture releases the writer and joins even when rejected
+    /// inline collection is pending. The outer timeout bounds the old fixture.
+    #[cfg(feature = "spawn-tokio")]
+    #[test]
+    fn fixture_releases_writer_before_joining_pending_registration() {
+        let (writer, input) = std::sync::mpsc::channel::<()>();
+        let mut joined = false;
+        let flag = &mut joined;
+        let result = registration_before_deadline(writer, Duration::ZERO, move || {
+            let eof = input.recv_timeout(Duration::from_secs(2));
+            *flag = eof == Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+        });
+        assert!(
+            result == Err(std::sync::mpsc::RecvTimeoutError::Timeout) && joined,
+            "fixture failed to release the writer and join its pending worker"
+        );
+    }
+
+    #[cfg(feature = "spawn-tokio")]
+    fn assert_pipe_cleanup(reaper: Option<super::super::tokio_spawn::StartReaper>) {
+        use rustix::process::{
+            pidfd_open, pidfd_send_signal, waitid, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions,
+        };
+        let (mut init, mut namespace) = sleeping();
+        let mut relay = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        namespace.relay = PrivateRelay::acquire(&relay).unwrap();
+        let writer = relay.stdin.take().unwrap();
+        let relay_fd = pidfd_open(Pid::from_child(&relay), PidfdFlags::empty()).unwrap();
+        // Fail the first pipe conversion while the real stdin stays open.
+        relay.stdin = Some(OwnedFd::from(std::fs::File::open("/dev/null").unwrap()).into());
+        use super::super::tokio_spawn::{register_pipes, register_pipes_with};
+        let relay = super::super::ConfinedProcess::private(relay, namespace.relay().clone());
+        let runtime = tokio::runtime::Handle::current();
+        let result = registration_before_deadline(writer, Duration::from_secs(5), move || {
+            let _runtime = runtime.enter();
+            match reaper {
+                Some(start) => register_pipes_with(
+                    relay,
+                    crate::SandboxKind::None,
+                    Vec::new(),
+                    None,
+                    Some(namespace),
+                    start,
+                ),
+                None => register_pipes(
+                    relay,
+                    crate::SandboxKind::None,
+                    Vec::new(),
+                    None,
+                    Some(namespace),
+                ),
+            }
+        })
+        .expect("pipe registration exceeded the fixture hang guard");
+        assert!(
+            matches!(result, Err(crate::ToolError::Exec(e)) if e.kind() == io::ErrorKind::InvalidInput),
+            "expected the original pipe conversion error"
+        );
+        let status = init
+            .wait_bounded(Duration::from_secs(5))
+            .expect("init exceeded the fixture hang guard");
+        let relay_id = || WaitId::PidFd(relay_fd.as_fd());
+        let after_cleanup = waitid(relay_id(), WaitIdOptions::EXITED | WaitIdOptions::NOHANG);
+        // Collect the fixture ourselves if the registration path abandoned it.
+        if matches!(after_cleanup, Ok(None)) {
+            pidfd_send_signal(&relay_fd, Signal::KILL).unwrap();
+            waitid(relay_id(), WaitIdOptions::EXITED).unwrap();
+        }
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+        assert!(
+            matches!(after_cleanup, Err(rustix::io::Errno::CHILD)),
+            "pipe conversion abandoned the relay"
         );
     }
 

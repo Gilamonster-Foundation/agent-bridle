@@ -31,8 +31,8 @@
 //! async host may start an execution from inside a Tokio runtime without any of
 //! this occupying a reactor worker.
 
+use crate::ConfinedProcess as Child;
 use std::io::{ErrorKind, Read, Write};
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -218,7 +218,6 @@ impl LocalExecutionBackend {
         let stderr = child.stderr.take();
         let stdin = child.stdin.take();
 
-        control.arm(pid);
         // `Started` means a real process tree exists — it is emitted here,
         // after the spawn returned a live child, never before.
         //
@@ -226,11 +225,27 @@ impl LocalExecutionBackend {
         // every early return must terminate and reap it. `Child::drop` does NOT
         // kill, so a bare `?` would leave a detached process behind an error the
         // caller sees as "nothing started".
+        let target = SignalTarget::for_child(
+            pid,
+            #[cfg(target_os = "linux")]
+            child.private_relay(),
+        );
         if let Err(error) = sink.started(pid, fence.clone()) {
-            abandon_unattached(&mut child, pid, proxy);
+            match target {
+                SignalTarget::Group(_) => abandon_unattached(&mut child, pid, proxy),
+                #[cfg(target_os = "linux")]
+                SignalTarget::Private(relay) => {
+                    let _ = relay.signal(rustix::process::Signal::KILL);
+                    // A refused signal must not block on collection while the
+                    // build namespace still holds init's shutdown endpoint.
+                    // Dropping the namespace ends it first.
+                    drop(build_namespace);
+                    let _ = child.wait();
+                }
+            }
             return Err(error);
         }
-
+        control.arm(target);
         let limits = request.limits;
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let mut drainers = Vec::new();
@@ -373,27 +388,29 @@ fn abandon_unattached(child: &mut Child, pid: u32, proxy: Option<crate::net_prox
     drop(proxy);
 }
 
+fn wait_for_leader(child: &mut Child, ctx: &Reaping) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(target_os = "linux")]
+    if let Some(relay) = child.private_relay().cloned() {
+        return ctx
+            .control
+            .wait_private(&relay, ctx.build_namespace.as_ref(), || child.wait());
+    }
+    let status = child.wait();
+    ctx.control.retire_leader(false);
+    status
+}
+
 fn reap(child: &mut Child, mut ctx: Reaping) {
     let guard = TerminalGuard {
         sink: ctx.sink.clone(),
         control: Arc::clone(&ctx.control),
     };
-    let status = child.wait();
+    let status = wait_for_leader(child, &ctx);
+    // A private build's members are gone only once init exits.
     #[cfg(target_os = "linux")]
-    let private_namespace = ctx.build_namespace.is_some();
-    #[cfg(not(target_os = "linux"))]
-    let private_namespace = false;
-    // The leader is reaped: no later signal may target this pid as a group id.
-    // A private build's members may outlive its relay for a moment; they are
-    // gone only once init is.
-    let quiescence = ctx.control.leader_reaped(private_namespace, || {
-        #[cfg(target_os = "linux")]
-        if let Some(namespace) = &ctx.build_namespace {
-            return namespace.wait_gone(ctx.limits.reap_grace());
-        }
-        Ok::<_, std::io::Error>(())
-    });
-    if let Err(error) = quiescence {
+    if let Err(error) = ctx.build_namespace.as_ref().map_or(Ok(()), |namespace| {
+        namespace.wait_gone(ctx.limits.reap_grace())
+    }) {
         let _ = ctx.control.publish(
             &ctx.sink,
             ExecutionTerminal::Failed {
@@ -526,12 +543,44 @@ fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
+enum SignalTarget {
+    Group(u32),
+    #[cfg(target_os = "linux")]
+    Private(crate::PrivateRelay),
+}
+
+impl SignalTarget {
+    fn for_child(
+        pid: u32,
+        #[cfg(target_os = "linux")] relay: Option<&crate::PrivateRelay>,
+    ) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some(relay) = relay {
+            return Self::Private(relay.clone());
+        }
+        Self::Group(pid)
+    }
+
+    fn send(&self, how: TreeSignal, group: impl FnOnce(u32, TreeSignal)) {
+        match self {
+            Self::Group(pid) => group(*pid, how),
+            #[cfg(target_os = "linux")]
+            Self::Private(relay) => {
+                use rustix::process::Signal;
+                let _ = relay.signal(match how {
+                    TreeSignal::Forced => Signal::KILL,
+                    TreeSignal::Graceful => Signal::TERM,
+                });
+            }
+        }
+    }
+}
+
 /// State shared between the handle, the drainers, and the reaper.
 struct TreeState {
-    /// The direct child's pid, and on Unix its process-group id. `None` until a
-    /// child actually exists, so a denied execution can never signal anything.
-    pid: Option<u32>,
-    /// Cleared once the direct child has been reaped.
+    /// Private builds can only arm a descriptor, including during escalation.
+    target: Option<SignalTarget>,
+    /// Cleared when the reaper retires signaling authority.
     leader_alive: bool,
     /// How termination was requested, if it was.
     requested: Option<ExitDisposition>,
@@ -542,7 +591,7 @@ struct TreeState {
 pub(super) struct LocalControl {
     limits: ExecutionLimits,
     /// Shared so the bounded cancel-escalation timer can re-check liveness
-    /// *under the same lock* that gates `leader_reaped` before it signals.
+    /// *under the same lock* that gates `retire_leader` before it signals.
     tree: Arc<Mutex<TreeState>>,
     terminal: Mutex<Option<ExecutionTerminal>>,
     terminal_ready: Condvar,
@@ -555,7 +604,7 @@ impl LocalControl {
         Self {
             limits,
             tree: Arc::new(Mutex::new(TreeState {
-                pid: None,
+                target: None,
                 leader_alive: false,
                 requested: None,
                 escalating: false,
@@ -573,9 +622,9 @@ impl LocalControl {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn arm(&self, pid: u32) {
+    fn arm(&self, target: SignalTarget) {
         let mut tree = self.lock_tree();
-        tree.pid = Some(pid);
+        tree.target = Some(target);
         tree.leader_alive = true;
     }
 
@@ -586,28 +635,61 @@ impl LocalControl {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
     }
 
-    /// Mark the direct child reaped, under the same lock a signal takes — so a
-    /// concurrent `kill` can never deliver to a pid that has just been recycled
-    /// — then run `teardown`. A private build's group number is retired too:
-    /// its namespace is ended through pidfds, never a number that may be reused.
-    fn leader_reaped<T>(&self, private_namespace: bool, teardown: impl FnOnce() -> T) -> T {
-        {
-            let mut tree = self.lock_tree();
-            tree.leader_alive = false;
-            if private_namespace {
-                tree.pid = None;
+    #[cfg(target_os = "linux")]
+    fn wait_private(
+        &self,
+        relay: &crate::PrivateRelay,
+        namespace: Option<&crate::BuildNamespace>,
+        reap: impl FnOnce() -> std::io::Result<std::process::ExitStatus>,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let observed = relay.wait();
+        self.retire_leader(true);
+        if let Err(error) = observed {
+            if error.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error()) {
+                let _ = relay.signal(rustix::process::Signal::KILL);
+                // A refused signal must not block on collection while the
+                // build namespace still holds init's shutdown endpoint.
+                // Close the endpoint, but keep the namespace: the reaper's
+                // bounded members-gone check still needs it.
+                if let Some(namespace) = namespace {
+                    namespace.request_shutdown();
+                }
+                let _ = reap();
             }
+            return Err(error);
         }
-        teardown()
+        reap()
+    }
+
+    /// Retire cancellation and escalation under their signaling lock.
+    /// Private builds use init's pidfd for subsequent namespace cleanup.
+    fn retire_leader(&self, private_namespace: bool) {
+        let mut tree = self.lock_tree();
+        tree.leader_alive = false;
+        if private_namespace {
+            tree.target = None;
+        }
     }
 
     /// Force-terminate the tree from inside the reaper, where the group is
     /// known to be non-empty (surviving descendants keep the group id valid).
     fn force_tree(&self) {
         let tree = self.lock_tree();
-        if let Some(pid) = tree.pid {
-            signal_tree(pid, TreeSignal::Forced);
+        if let Some(target) = &tree.target {
+            target.send(TreeSignal::Forced, signal_tree);
         }
+    }
+
+    fn kill_with(&self, signal: impl FnOnce(u32, TreeSignal)) -> ToolResult<()> {
+        let mut tree = self.lock_tree();
+        if !tree.leader_alive {
+            return Ok(());
+        }
+        tree.requested = Some(ExitDisposition::Killed);
+        if let Some(target) = &tree.target {
+            target.send(TreeSignal::Forced, signal);
+        }
+        Ok(())
     }
 
     fn disposition(&self, descendants_reaped: bool) -> ExitDisposition {
@@ -689,16 +771,15 @@ impl ExecutionControl for LocalControl {
             if tree.escalating {
                 // Idempotent: a second cancel re-sends the graceful signal but
                 // never arms a second escalation timer.
-                if let Some(pid) = tree.pid {
-                    signal_tree(pid, TreeSignal::Graceful);
+                if let Some(target) = &tree.target {
+                    target.send(TreeSignal::Graceful, signal_tree);
                 }
                 return Ok(());
             }
             tree.escalating = true;
-            if let Some(pid) = tree.pid {
-                // Graceful first, while still holding the lock that gates
-                // `leader_reaped`, so the signal cannot land after the reap.
-                signal_tree(pid, TreeSignal::Graceful);
+            if let Some(target) = &tree.target {
+                // Finish the signal before the reaper can retire the leader.
+                target.send(TreeSignal::Graceful, signal_tree);
             }
         }
         // Escalation is bounded and asynchronous: `cancel` returns promptly, and
@@ -715,23 +796,15 @@ impl ExecutionControl for LocalControl {
             if !tree.leader_alive {
                 return;
             }
-            if let Some(pid) = tree.pid {
-                signal_tree(pid, TreeSignal::Forced);
+            if let Some(target) = &tree.target {
+                target.send(TreeSignal::Forced, signal_tree);
             }
         });
         Ok(())
     }
 
     fn kill(&self) -> ToolResult<()> {
-        let mut tree = self.lock_tree();
-        if !tree.leader_alive {
-            return Ok(());
-        }
-        tree.requested = Some(ExitDisposition::Killed);
-        if let Some(pid) = tree.pid {
-            signal_tree(pid, TreeSignal::Forced);
-        }
-        Ok(())
+        self.kill_with(signal_tree)
     }
 
     fn abandon(&self) {
@@ -784,19 +857,226 @@ pub enum LocalTreeContainment {
 mod reaping_tests {
     use super::*;
 
+    /// #567: a signal request at the actual reap boundary must find the
+    /// private relay's numeric authority retired. Only the recorder is called.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_relay_retires_group_before_reap() {
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let control = LocalControl::for_test();
+        let relay = crate::PrivateRelay::for_child(&child);
+        control.arm(SignalTarget::Private(relay.clone()));
+        let mut signals = Vec::new();
+        control
+            .wait_private(&relay, None, || {
+                let status = child.wait()?;
+                control.kill_with(|pid, _| signals.push(pid)).unwrap();
+                Ok(status)
+            })
+            .unwrap();
+        assert!(signals.is_empty(), "group signal accepted after relay reap");
+        assert!(
+            control.lock_tree().requested.is_none(),
+            "control remained armed after relay reap"
+        );
+    }
+
+    /// #574: external collection can precede the owner's first wait. The
+    /// recorder must see no group signal even while cancellation is armed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn externally_collected_relay_cannot_signal_a_group() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let relay = crate::PrivateRelay::for_child(&child);
+        let control = LocalControl::for_test();
+        control.arm(SignalTarget::for_child(child.id(), Some(&relay)));
+        child.wait().unwrap();
+        let mut signals = Vec::new();
+        control.kill_with(|pid, _| signals.push(pid)).unwrap();
+        assert!(
+            signals.is_empty(),
+            "private cancellation addressed a numeric group"
+        );
+    }
+
     #[test]
     fn namespace_wait_retires_group_number_only_for_private_builds() {
         for private in [false, true] {
             let control = LocalControl::for_test();
             // `arm` only records the number; no signal is sent to it.
-            control.arm(42);
-            control.leader_reaped(private, || {
-                assert_eq!(
-                    control.lock_tree().pid,
-                    if private { None } else { Some(42) },
-                    "a private build's forced cleanup must not signal a number"
-                );
-            });
+            control.arm(SignalTarget::Group(42));
+            control.retire_leader(private);
+            assert_eq!(
+                matches!(control.lock_tree().target, Some(SignalTarget::Group(42))),
+                !private,
+                "a private build's forced cleanup must not signal a number"
+            );
+        }
+    }
+
+    /// A refused wait must request the namespace's shutdown before it
+    /// collects: the refusal arm closes init's shutdown endpoint while
+    /// keeping the namespace, so the stand-in init — a `cat` reading its
+    /// stdin — sees end-of-file and exits. The collection closure waits for
+    /// that exit, which never comes unless the request came first. The 30 s
+    /// poll is only a hang guard.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_wait_ends_the_namespace_before_collecting() {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        use std::os::unix::process::ExitStatusExt;
+        let (shutdown, cat_stdin) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut cat = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                cat_stdin,
+            )))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let cat_pid = Pid::from_child(&cat);
+        let pidfd = || pidfd_open(cat_pid, PidfdFlags::empty()).unwrap();
+        // A descriptor that is not a pidfd: both the observation and the
+        // KILL fail, reaching the refusal arm.
+        let not_a_pidfd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let relay = crate::PrivateRelay::for_fd(not_a_pidfd);
+        let namespace = Some(crate::BuildNamespace::stand_in(
+            relay.clone(),
+            shutdown,
+            pidfd(),
+            pidfd(),
+        ));
+        let control = LocalControl::for_test();
+        control.arm(SignalTarget::Private(relay.clone()));
+        let watch = pidfd();
+        let mut ended_first = None;
+        let result = control.wait_private(&relay, namespace.as_ref(), || {
+            let mut fds = [PollFd::new(&watch, PollFlags::IN)];
+            let guard = Timespec::try_from(std::time::Duration::from_secs(30)).unwrap();
+            ended_first = Some(matches!(poll(&mut fds, Some(&guard)), Ok(n) if n > 0));
+            Ok(std::process::ExitStatus::from_raw(0))
+        });
+        let _ = cat.kill();
+        let _ = cat.wait();
+        assert!(
+            matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EBADF)),
+            "the stand-in did not reach the refusal arm: {result:?}"
+        );
+        assert_eq!(
+            ended_first,
+            Some(true),
+            "the refusal collected while the namespace was live"
+        );
+    }
+
+    /// After a refused wait — the leader's pidfd rejected even the kill — the
+    /// reaper must still reach its terminal within its bound. The stand-in
+    /// init is a `sleep 600` that ignores the shutdown endpoint, like an init
+    /// with a member stuck in the kernel. Unlike that init, a KILL ends it,
+    /// while its member, outside any namespace, lives on; so the test also
+    /// fails a refusal arm that kills init. The 20 s receive is only a hang
+    /// guard; the bound under test is the reaper's own grace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reap_stays_bounded_after_a_refused_wait() {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        use std::os::fd::AsFd;
+        let (shutdown, _shutdown_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut init = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let init_pid = Pid::from_child(&init);
+        // A descriptor that is not a pidfd: both the observation and the
+        // KILL fail, reaching the refusal arm.
+        let not_a_pidfd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let relay = crate::PrivateRelay::for_fd(not_a_pidfd);
+        // The member holds the pipe's writer, so the drainer never sees EOF.
+        let (reader, writer) = std::io::pipe().unwrap();
+        let mut member = std::process::Command::new("sleep")
+            .arg("600")
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+        let relay_child = std::process::Command::new("true").spawn().unwrap();
+        // Opened while `true` is surely this test's child, so the reap at the
+        // end cannot reach a reused number.
+        let relay_child_pidfd =
+            pidfd_open(Pid::from_child(&relay_child), PidfdFlags::empty()).unwrap();
+        let mut child = crate::ConfinedProcess::private(relay_child, relay.clone());
+        let control = Arc::new(LocalControl::for_test());
+        control.arm(SignalTarget::Private(relay.clone()));
+        let limits = ExecutionLimits::default();
+        let (sink, handle) =
+            execution_stream(ExecutionId::next(), limits, Arc::clone(&control) as Arc<_>);
+        sink.accepted().unwrap();
+        let fence = FenceEvidence {
+            fence_id: crate::AdmittedFenceId(content_addressable::ContentId::from_canonical_bytes(
+                b"refused-wait-reap",
+            )),
+            sandbox_kind: crate::SandboxKind::Landlock,
+            egress_proxied: false,
+            admitted: None,
+        };
+        sink.started(1, fence.clone()).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let drainer = spawn_drainer(
+            reader,
+            OutputStream::Stdout,
+            sink.clone(),
+            limits.max_output_chunk_bytes(),
+            done_tx,
+        );
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let reaper_control = Arc::clone(&control);
+        let reaper = std::thread::spawn(move || {
+            reap(
+                &mut child,
+                Reaping {
+                    build_namespace: Some(crate::BuildNamespace::stand_in(
+                        relay,
+                        shutdown,
+                        pidfd_open(init_pid, PidfdFlags::empty()).unwrap(),
+                        pidfd_open(init_pid, PidfdFlags::empty()).unwrap(),
+                    )),
+                    sink,
+                    control: reaper_control,
+                    proxy: None,
+                    fence,
+                    limits,
+                    drainers: vec![drainer],
+                    expected_drainers: 1,
+                    done_rx,
+                    stdin_thread: None,
+                },
+            );
+            let _ = finished_tx.send(());
+        });
+        // 20 s is a hang guard for a reaper that stays within its bound.
+        let bounded = finished_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .is_ok();
+        let _ = member.kill();
+        let _ = member.wait();
+        let _ = init.kill();
+        let _ = init.wait();
+        reaper.join().unwrap();
+        // The refusal arm never collects the stand-in relay; reap it here.
+        let _ = rustix::process::waitid(
+            rustix::process::WaitId::PidFd(relay_child_pidfd.as_fd()),
+            rustix::process::WaitIdOptions::EXITED,
+        );
+        let terminal = handle.wait().unwrap();
+        assert!(
+            bounded,
+            "the reaper did not finish within its 20 s hang guard; terminal: {terminal:?}"
+        );
+        match &terminal {
+            ExecutionTerminal::Failed { message } => assert!(
+                message.contains("did not finish within its bound"),
+                "unexpected terminal message: {message:?}"
+            ),
+            other => panic!("expected a bounded teardown failure, got {other:?}"),
         }
     }
 
@@ -806,13 +1086,12 @@ mod reaping_tests {
         // A live leader with no number: a kill records its disposition but
         // cannot reach a real process.
         control.lock_tree().leader_alive = true;
-        control.leader_reaped(false, || {
-            control.kill().unwrap();
-            assert!(
-                control.lock_tree().requested.is_none(),
-                "the reaped leader must be retired before the teardown wait"
-            );
-        });
+        control.retire_leader(false);
+        control.kill().unwrap();
+        assert!(
+            control.lock_tree().requested.is_none(),
+            "the reaped leader must be retired before the teardown wait"
+        );
     }
 }
 

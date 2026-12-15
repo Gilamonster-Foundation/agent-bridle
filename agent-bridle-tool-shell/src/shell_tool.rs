@@ -25,10 +25,11 @@
 //! is behind a [`Spawner`] seam (mocked in unit tests; real path in
 //! `tests/real_spawn.rs`).
 
+use agent_bridle_core::ConfinedProcess as Child;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{PipeReader, PipeWriter, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -1593,7 +1594,7 @@ fn run_pipeline(
         }
         // `launch` closes ambient descriptors first (#319), whatever stdio was
         // chosen above.
-        let mut child = ok_or_kill(cmd.launch(), &mut children)?;
+        let mut child = Child::from(ok_or_kill(cmd.launch(), &mut children)?);
 
         if matches!(stage.stderr_disposition(), StderrTo::Capture) {
             let err = child.stderr.take().expect("stderr is piped");
