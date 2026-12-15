@@ -143,15 +143,21 @@ impl StartupReport {
                 },
             )
         };
+        let mut accepted = false;
         let validated = match observed {
             Ok(Decision::Released) => validate(self.handles, pid).and_then(|members| {
                 with_waitable_relay(&fd, || {
                     // The relay may already have collected a fast payload.
                     match unsafe { send_byte(self.control.as_raw_fd(), ACCEPTED) } {
-                        Ok(()) if !exited(&fd)? => Ok(members),
-                        // A fork alias can take the byte after the relay is
-                        // gone, so an exited relay must show its receipt.
-                        Ok(()) => Self::confirm_collection(&self.control, pid).map(|()| members),
+                        Ok(()) => {
+                            accepted = true;
+                            if exited(&fd)? {
+                                // A fork alias can take the byte after the relay
+                                // is gone, so an exited relay must show its receipt.
+                                Self::confirm_collection(&self.control, pid)?;
+                            }
+                            Ok(members)
+                        }
                         Err(e)
                             if matches!(e.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) =>
                         {
@@ -170,6 +176,13 @@ impl StartupReport {
         };
         match validated {
             Ok(members) => Ok((relay, fd, members)),
+            // A relay that took the acceptance runs the build and no longer
+            // hears a cancellation, so end it rather than wait the build out.
+            Err(error) if accepted => {
+                kill_relay(libc::P_PIDFD, relay_fd)?;
+                collect_relay(pid, libc::P_PIDFD, relay_fd)?;
+                Err(error)
+            }
             Err(error) => {
                 Self::cancel_and_collect(&self.control, pid, libc::P_PIDFD, relay_fd, error)
             }

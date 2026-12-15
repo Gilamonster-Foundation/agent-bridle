@@ -281,6 +281,13 @@ fn a_refused_kill_returns_rather_than_waits() {
     run_case("kill-refused");
 }
 
+/// A launcher that cannot tell whether an accepted relay still runs ends it,
+/// rather than wait out the build.
+#[test]
+fn an_unchecked_acceptance_ends_the_relay() {
+    run_case("exit-check-refused");
+}
+
 /// Acceptance returns the relay's own pidfd. Once another waiter collects
 /// the relay, a signal through it fails rather than following the number.
 #[test]
@@ -490,6 +497,7 @@ fn fixture() {
             | "shutdown-refused"
             | "cancel-refused"
             | "kill-refused"
+            | "exit-check-refused"
             | "lost-after-acceptance" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
@@ -642,6 +650,7 @@ fn fixture() {
                     | "shutdown-refused"
                     | "cancel-refused"
                     | "kill-refused"
+                    | "exit-check-refused"
                     | "lost-after-acceptance"
                     | "fast-exec"
             ) {
@@ -827,6 +836,33 @@ fn fixture() {
             } else {
                 assert!(refused.is_err());
             }
+            return;
+        }
+        if case == "exit-check-refused" {
+            let mut child = result.unwrap();
+            let relay = child.id() as i32;
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            // Hang guard: a relay that took the acceptance runs until the
+            // payload's input closes.
+            libc::alarm(30);
+            let refused = receiver.accept_release(child, |_, _| {
+                // From here on, only the exit check after acceptance polls.
+                refuse(libc::SYS_ppoll, Vec::new());
+                #[cfg(target_arch = "x86_64")]
+                refuse(libc::SYS_poll, Vec::new());
+                Ok(())
+            });
+            let collected = libc::waitpid(relay, std::ptr::null_mut(), libc::WNOHANG) == -1;
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            libc::alarm(0);
+            assert!(
+                refused.is_err(),
+                "accepted a relay whose exit went unchecked"
+            );
+            assert!(collected, "the launcher left its relay uncollected");
             return;
         }
         if case == "lost-after-acceptance" {
