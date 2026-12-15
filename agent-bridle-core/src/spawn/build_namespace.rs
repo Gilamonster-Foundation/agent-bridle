@@ -217,8 +217,7 @@ impl BuildNamespace {
     /// teardown wait, and the kernel then ends every namespace member. The
     /// relay is outside the namespace: it exits once its members die. Request
     /// this before any blocking collection on a refusal path.
-    #[cfg(all(unix, feature = "spawn-tokio"))]
-    pub(super) fn request_shutdown(&self) {
+    pub(crate) fn request_shutdown(&self) {
         let _ = self._shutdown.shutdown(std::net::Shutdown::Write);
     }
 
@@ -233,6 +232,27 @@ impl BuildNamespace {
     /// The payload's pidfd, for identity checks and polling for exit.
     pub fn payload_handle(&self) -> BorrowedFd<'_> {
         self.payload.as_fd()
+    }
+}
+
+/// A stand-in namespace over the given descriptors, for tests that need a
+/// namespace value without a spawned init.
+#[cfg(test)]
+impl BuildNamespace {
+    pub(crate) fn stand_in(
+        relay: PrivateRelay,
+        shutdown: std::os::unix::net::UnixStream,
+        init: OwnedFd,
+        payload: OwnedFd,
+    ) -> Self {
+        Self {
+            relay,
+            _shutdown: shutdown,
+            init,
+            payload,
+            waited: AtomicBool::new(false),
+            payload_pid: 1,
+        }
     }
 }
 

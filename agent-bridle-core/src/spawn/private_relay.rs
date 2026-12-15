@@ -138,6 +138,16 @@ impl PrivateRelay {
             .ok_or_else(|| io::Error::other("missing relay exit status"))
     }
 
+    /// A stand-in relay over an arbitrary descriptor, for tests that drive
+    /// the refusal path without a spawned relay child.
+    #[cfg(test)]
+    pub(crate) fn for_fd(fd: OwnedFd) -> Self {
+        PrivateRelay(Arc::new(Relay {
+            fd,
+            observed: OnceLock::new(),
+        }))
+    }
+
     #[cfg(test)]
     pub(crate) fn for_child(child: &std::process::Child) -> Self {
         Self::acquire(child).unwrap()

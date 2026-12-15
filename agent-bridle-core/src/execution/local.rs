@@ -388,15 +388,12 @@ fn abandon_unattached(child: &mut Child, pid: u32, proxy: Option<crate::net_prox
     drop(proxy);
 }
 
-fn wait_for_leader(
-    child: &mut Child,
-    ctx: &mut Reaping,
-) -> std::io::Result<std::process::ExitStatus> {
+fn wait_for_leader(child: &mut Child, ctx: &Reaping) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(target_os = "linux")]
     if let Some(relay) = child.private_relay().cloned() {
         return ctx
             .control
-            .wait_private(&relay, &mut ctx.build_namespace, || child.wait());
+            .wait_private(&relay, ctx.build_namespace.as_ref(), || child.wait());
     }
     let status = child.wait();
     ctx.control.retire_leader(false);
@@ -408,7 +405,7 @@ fn reap(child: &mut Child, mut ctx: Reaping) {
         sink: ctx.sink.clone(),
         control: Arc::clone(&ctx.control),
     };
-    let status = wait_for_leader(child, &mut ctx);
+    let status = wait_for_leader(child, &ctx);
     // A private build's members are gone only once init exits.
     #[cfg(target_os = "linux")]
     if let Err(error) = ctx.build_namespace.as_ref().map_or(Ok(()), |namespace| {
@@ -642,7 +639,7 @@ impl LocalControl {
     fn wait_private(
         &self,
         relay: &crate::PrivateRelay,
-        namespace: &mut Option<crate::BuildNamespace>,
+        namespace: Option<&crate::BuildNamespace>,
         reap: impl FnOnce() -> std::io::Result<std::process::ExitStatus>,
     ) -> std::io::Result<std::process::ExitStatus> {
         let observed = relay.wait();
@@ -652,8 +649,11 @@ impl LocalControl {
                 let _ = relay.signal(rustix::process::Signal::KILL);
                 // A refused signal must not block on collection while the
                 // build namespace still holds init's shutdown endpoint.
-                // Dropping it ends the namespace first (#574 r9, finding 5).
-                drop(namespace.take());
+                // Close the endpoint, but keep the namespace: the reaper's
+                // bounded members-gone check still needs it.
+                if let Some(namespace) = namespace {
+                    namespace.request_shutdown();
+                }
                 let _ = reap();
             }
             return Err(error);
@@ -868,7 +868,7 @@ mod reaping_tests {
         control.arm(SignalTarget::Private(relay.clone()));
         let mut signals = Vec::new();
         control
-            .wait_private(&relay, &mut None, || {
+            .wait_private(&relay, None, || {
                 let status = child.wait()?;
                 control.kill_with(|pid, _| signals.push(pid)).unwrap();
                 Ok(status)
@@ -911,6 +911,105 @@ mod reaping_tests {
                 !private,
                 "a private build's forced cleanup must not signal a number"
             );
+        }
+    }
+
+    /// After a refused wait — the leader's pidfd rejected even the kill — the
+    /// reaper must still reach its terminal within its bound. The stand-in
+    /// init is a `sleep 600` that ignores the shutdown endpoint, like an init
+    /// with a member stuck in the kernel. The 20 s receive is only a hang
+    /// guard; the bound under test is the reaper's own grace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reap_stays_bounded_after_a_refused_wait() {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        let (shutdown, _shutdown_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut init = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let init_pid = Pid::from_child(&init);
+        // A descriptor that is not a pidfd: both the observation and the
+        // KILL fail, reaching the refusal arm.
+        let not_a_pidfd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let relay = crate::PrivateRelay::for_fd(not_a_pidfd);
+        // The member holds the pipe's writer, so the drainer never sees EOF.
+        let (reader, writer) = std::io::pipe().unwrap();
+        let mut member = std::process::Command::new("sleep")
+            .arg("600")
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+        let relay_child = std::process::Command::new("true").spawn().unwrap();
+        let mut child = crate::ConfinedProcess::private(relay_child, relay.clone());
+        let control = Arc::new(LocalControl::for_test());
+        control.arm(SignalTarget::Private(relay.clone()));
+        let limits = ExecutionLimits::default();
+        let (sink, handle) =
+            execution_stream(ExecutionId::next(), limits, Arc::clone(&control) as Arc<_>);
+        sink.accepted().unwrap();
+        let fence = FenceEvidence {
+            fence_id: crate::AdmittedFenceId(content_addressable::ContentId::from_canonical_bytes(
+                b"refused-wait-reap",
+            )),
+            sandbox_kind: crate::SandboxKind::Landlock,
+            egress_proxied: false,
+            admitted: None,
+        };
+        sink.started(1, fence.clone()).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let drainer = spawn_drainer(
+            reader,
+            OutputStream::Stdout,
+            sink.clone(),
+            limits.max_output_chunk_bytes(),
+            done_tx,
+        );
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let reaper_control = Arc::clone(&control);
+        let reaper = std::thread::spawn(move || {
+            reap(
+                &mut child,
+                Reaping {
+                    build_namespace: Some(crate::BuildNamespace::stand_in(
+                        relay,
+                        shutdown,
+                        pidfd_open(init_pid, PidfdFlags::empty()).unwrap(),
+                        pidfd_open(init_pid, PidfdFlags::empty()).unwrap(),
+                    )),
+                    sink,
+                    control: reaper_control,
+                    proxy: None,
+                    fence,
+                    limits,
+                    drainers: vec![drainer],
+                    expected_drainers: 1,
+                    done_rx,
+                    stdin_thread: None,
+                },
+            );
+            let _ = finished_tx.send(());
+        });
+        // 20 s is a hang guard for a reaper that stays within its bound.
+        let bounded = finished_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .is_ok();
+        let _ = member.kill();
+        let _ = member.wait();
+        let _ = init.kill();
+        let _ = init.wait();
+        reaper.join().unwrap();
+        let terminal = handle.wait().unwrap();
+        assert!(
+            bounded,
+            "the reaper did not finish within its 20 s hang guard; terminal: {terminal:?}"
+        );
+        match &terminal {
+            ExecutionTerminal::Failed { message } => assert!(
+                message.contains("did not finish within its bound"),
+                "unexpected terminal message: {message:?}"
+            ),
+            other => panic!("expected a bounded teardown failure, got {other:?}"),
         }
     }
 
