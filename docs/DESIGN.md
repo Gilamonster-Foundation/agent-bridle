@@ -25,10 +25,13 @@ unless `required ⊑ granted` under the meet-semilattice. The confused-deputy ga
 Two grafted ideas make the leash structural rather than conventional:
 
 1. **`ToolContext` is a mint-token.** Its fields are private and it is
-   constructible **only** inside `bridle-core`'s `Gate::authorize()`. A `Tool`
-   receives a `ToolContext` to do anything. Therefore the only path to running a
-   tool is `dispatch → gate.authorize → ToolContext`; a tool *cannot* run
-   without having passed the leash. Enforcement by construction.
+   constructible **only** inside `bridle-core`'s `Gate`: by `Gate::authorize()`,
+   or on the step-up path by `Gate::evaluate()` and
+   `Gate::authorize_with_discharge()` (ADR 0007). A `Tool` receives a
+   `ToolContext` to do anything. Therefore every path to running a tool passes
+   the gate (`dispatch → gate.authorize → ToolContext`, or step-up's
+   `evaluate → obtain → authorize_with_discharge`); a tool *cannot* run without
+   having passed the leash. Enforcement by construction.
 
 2. **Effective authority = `granted.meet(declared.required)`.** `authorize()`
    hands the tool the *meet* of what the session was granted and what the tool
