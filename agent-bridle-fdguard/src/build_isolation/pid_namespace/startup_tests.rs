@@ -303,10 +303,11 @@ fn a_refused_kill_after_acceptance_returns_rather_than_waits() {
     run_case("exit-kill-refused");
 }
 
-/// An acceptance the relay never received is cancelled, so the relay
-/// collects its members and confirms that before the launcher returns.
+/// An acceptance send refused while the relay still waits is cancelled, so
+/// the relay collects its members and confirms that before the launcher
+/// returns.
 #[test]
-fn an_undelivered_acceptance_still_cancels() {
+fn a_refused_acceptance_send_still_cancels() {
     run_case("accept-send-refused");
 }
 
@@ -957,8 +958,8 @@ fn fixture() {
             let input = child.stdin.take();
             let mut byte = [0];
             (&entered).read_exact(&mut byte).unwrap();
-            // Hang guard: a relay that took the acceptance runs until the
-            // payload's input closes.
+            // Hang guard: an undelivered cancellation leaves the launcher
+            // waiting on a relay whose payload's input stays open.
             libc::alarm(30);
             // The acceptance byte cannot be sent; a shutdown still cancels.
             let refused = receiver.accept_release(child, |_, _| {
@@ -974,7 +975,7 @@ fn fixture() {
             assert_eq!(
                 (remaining, errno),
                 (-1, Some(libc::ECHILD)),
-                "an undelivered acceptance was not cancelled"
+                "a refused acceptance send was not cancelled"
             );
             return;
         }
