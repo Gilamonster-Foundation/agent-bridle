@@ -32,6 +32,35 @@ fn run_case(case: &str) {
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
 }
 
+/// This thread's `waitid` on a pidfd fails with EACCES; `waitpid` still works.
+fn refuse_pidfd_waits() {
+    use seccompiler::{
+        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+        SeccompRule,
+    };
+    let pidfd = SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Eq,
+        libc::P_PIDFD as u64,
+    )
+    .unwrap();
+    let program: BpfProgram = SeccompFilter::new(
+        [(
+            libc::SYS_waitid,
+            vec![SeccompRule::new(vec![pidfd]).unwrap()],
+        )]
+        .into(),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EACCES as u32),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    seccompiler::apply_filter(&program).unwrap();
+}
+
 #[test]
 fn failed_startup_send_refuses_spawn_and_collects_both_children() {
     run_case("send");
@@ -197,6 +226,13 @@ fn an_exited_relay_without_a_receipt_is_refused() {
     run_case("dead-after-release");
 }
 
+/// A refused pidfd wait in the launcher still collects the relay, through
+/// its `Child`, and the relay still collects both members.
+#[test]
+fn a_refused_pidfd_wait_still_collects_the_relay() {
+    run_case("pidfd-wait-refused");
+}
+
 /// Refusal relinquishes the caller's Child even when raw waitid collected the relay.
 #[test]
 fn public_refusal_returns_no_reaped_child() {
@@ -357,7 +393,7 @@ fn fixture() {
         )
         .then(|| sender.control.try_clone().unwrap());
         let mut cmd = Command::new(match case.as_str() {
-            "validation" | "observer" | "panic" => "cat",
+            "validation" | "observer" | "panic" | "pidfd-wait-refused" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
         });
@@ -500,7 +536,10 @@ fn fixture() {
             {
                 libc::_exit(4);
             }
-            if matches!(mode, "observer" | "validation" | "panic" | "fast-exec") {
+            if matches!(
+                mode,
+                "observer" | "validation" | "panic" | "pidfd-wait-refused" | "fast-exec"
+            ) {
                 return Ok(()); // exec cat, held live by the launcher
             }
             if mode == "mask" {
@@ -602,6 +641,25 @@ fn fixture() {
             let accepted = receiver.accept_release(child, |_, _| Ok(()));
             while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
             assert!(accepted.is_err(), "accepted a relay that left no receipt");
+            return;
+        }
+        if case == "pidfd-wait-refused" {
+            let mut child = result.unwrap();
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            refuse_pidfd_waits();
+            let refused = receiver.accept_release(child, |_, _| Ok(()));
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            let errno = io::Error::last_os_error().raw_os_error();
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            assert_eq!(
+                (remaining, errno),
+                (-1, Some(libc::ECHILD)),
+                "a refused pidfd wait left the relay uncollected"
+            );
             return;
         }
         if case == "panic" {
