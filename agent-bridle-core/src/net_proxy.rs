@@ -1159,7 +1159,6 @@ fn start_internal(
                             continue;
                         }
                     };
-                    let closer = Arc::clone(&closer);
 
                     let policy = policy.clone();
                     let resolver = Arc::clone(&resolver);

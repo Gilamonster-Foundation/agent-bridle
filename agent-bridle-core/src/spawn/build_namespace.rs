@@ -214,9 +214,9 @@ impl BuildNamespace {
     }
 
     /// End init through the pre-armed parent endpoint. EOF releases init's
-    /// teardown wait, and the kernel then ends every namespace member,
-    /// including a relay whose signal was refused. Request this before any
-    /// blocking collection on a refusal path.
+    /// teardown wait, and the kernel then ends every namespace member. The
+    /// relay is outside the namespace: it exits once its members die. Request
+    /// this before any blocking collection on a refusal path.
     #[cfg(all(unix, feature = "spawn-tokio"))]
     pub(super) fn request_shutdown(&self) {
         let _ = self._shutdown.shutdown(std::net::Shutdown::Write);
