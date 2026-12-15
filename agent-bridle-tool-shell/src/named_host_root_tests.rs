@@ -26,6 +26,24 @@ fn compound_or_dynamic_source_never_selects_the_root_operation() {
         format!("'{ROOT}' build\n'/tools/other'"),
         format!("'{ROOT}' build && echo later"),
         format!("'{ROOT}' build | cat"),
+        format!("'{ROOT}' build {{1..2..99999999999999999999}} | cat"),
+        format!("'{ROOT}' build {{1..2..99999999999999999999}} && x"),
+        format!("'{ROOT}' build {{1..2..99999999999999999999}} || x"),
+        format!("'{ROOT}' build {{1..2..99999999999999999999}} &"),
+        format!("'{ROOT}' build {{1..2..99999999999999999999}}; x"),
+        format!("'{ROOT}' build {{1..2..99999999999999999999}}\nx"),
+        format!("! '{ROOT}' build {{1..2..99999999999999999999}}"),
+        format!("time '{ROOT}' build {{1..2..99999999999999999999}}"),
+        format!("{{1..2..99999999999999999999}} '{ROOT}' build | cat"),
+        format!("{{1..2..99999999999999999999}} '{ROOT}' build && x"),
+        format!("{{1..2..99999999999999999999}} '{ROOT}' build || x"),
+        format!("{{1..2..99999999999999999999}} '{ROOT}' build &"),
+        format!("{{1..2..99999999999999999999}} '{ROOT}' build; x"),
+        format!("{{1..2..99999999999999999999}} '{ROOT}' build\nx"),
+        format!("! {{1..2..99999999999999999999}} '{ROOT}' build"),
+        format!("time {{1..2..99999999999999999999}} '{ROOT}' build"),
+        format!("A=1 '{ROOT}' build {{1..2..99999999999999999999}}"),
+        format!(">/dev/null '{ROOT}' build {{1..2..99999999999999999999}}"),
         format!("'{ROOT}' build &"),
         format!("! '{ROOT}' build"),
         format!("time '{ROOT}' build"),
@@ -90,7 +108,12 @@ fn an_absolute_interpreter_is_not_excluded_by_a_basename_blacklist() {
 
 #[test]
 fn malformed_syntax_can_return_the_normal_parse_error() {
-    assert!(lower_named_host_root_command(&format!("'{ROOT}' 'unterminated")).is_err());
+    let error = lower_named_host_root_command(&format!("'{ROOT}' 'unterminated"))
+        .expect_err("malformed syntax must fail");
+    assert!(
+        error.message().contains("malformed shell syntax"),
+        "{error}"
+    );
 }
 
 /// The parent lowers agent source before any worker runs, so a brush-parser
@@ -108,14 +131,17 @@ fn a_source_that_panics_the_parser_is_an_error() {
 }
 
 /// brush-parser's parse time grows exponentially with nesting, and the
-/// parent parses before any worker. Before this fix, one level shallower
-/// than these, the first took 0.35 s and the second 1.0 s in a debug build.
+/// parent parses before any worker. Past the inspector's nesting bounds the
+/// lowering keeps the ordinary route, which owns its own worker input bounds.
 #[test]
-fn deep_nesting_is_refused_or_left_to_the_worker() {
+fn deep_nesting_is_left_to_the_worker() {
     let index = format!("{}0{}", "${a[".repeat(5), "]}".repeat(5));
-    let error = lower_named_host_root_command(&format!("a[{index}]=1 '{ROOT}'"))
-        .expect_err("a deeply nested array index must fail closed");
-    assert!(error.message().contains("nests too deeply"), "{error}");
+    assert!(
+        lower_named_host_root_command(&format!("a[{index}]=1 '{ROOT}'"))
+            .unwrap()
+            .is_none(),
+        "a deeply nested array index keeps the ordinary route"
+    );
     let braces = format!("{}}}", "{a,".repeat(13));
     assert!(lower_named_host_root_command(&format!("'{ROOT}' {braces}"))
         .unwrap()
@@ -202,6 +228,174 @@ fn disabled_route_does_not_parse_or_change_ordinary_errors() {
             .unwrap()
             .is_none()
     );
+}
+
+/// A source past the inspector's token-scan bounds keeps the ordinary route,
+/// which owns its own worker input bounds: the lowering returns `Ok(None)`
+/// rather than refusing. `bash -n` accepts every source below.
+#[test]
+fn past_the_nesting_bounds_the_ordinary_route_is_kept() {
+    let mut cases = String::new();
+    for _ in 0..5 {
+        cases.push_str("case x in x) ");
+    }
+    cases.push(':');
+    for _ in 0..5 {
+        cases.push_str(" ;; esac");
+    }
+    assert!(
+        lower_named_host_root_command(&cases).unwrap().is_none(),
+        "five nested cases keep the ordinary route: {cases:?}"
+    );
+    let mut groups = String::new();
+    for _ in 0..9 {
+        groups.push_str("( ");
+    }
+    groups.push(':');
+    for _ in 0..9 {
+        groups.push_str(" )");
+    }
+    assert!(
+        lower_named_host_root_command(&groups).unwrap().is_none(),
+        "nine nested `(` keep the ordinary route: {groups:?}"
+    );
+    // A here-document inside `$(` in an array subscript is accepted by
+    // `bash -n`, and every scan refusal past the bounds keeps the ordinary
+    // route, the array-index bound included.
+    let heredoc_index = "a[$(cat <<X\n)\nX\n)$(:)$(:)$(:)$(:)$(:)$(:)]=1 /bin/echo x";
+    assert!(
+        lower_named_host_root_command(heredoc_index)
+            .unwrap()
+            .is_none(),
+        "a here-document index keeps the ordinary route: {heredoc_index:?}"
+    );
+    let parser_panic =
+        "/bin/echo {1..2..99999999999999999999} a[$(cat <<X\n)\nX\n)$(:)$(:)$(:)$(:)$(:)$(:)]";
+    assert!(
+        lower_named_host_root_command(parser_panic)
+            .unwrap()
+            .is_none(),
+        "a parser panic past the hidden-closer bound keeps the ordinary route: {parser_panic:?}"
+    );
+    let deep_index = "a[${a[${a[${a[${a[${a[0]}]}]}]}]}]=1 /bin/echo x";
+    let mut index_first = String::new();
+    for _ in 0..9 {
+        index_first.push_str("( ");
+    }
+    index_first.push_str(deep_index);
+    for _ in 0..9 {
+        index_first.push_str(" )");
+    }
+    assert!(
+        lower_named_host_root_command(&index_first)
+            .unwrap()
+            .is_none(),
+        "nine `(` around a deep index keep the ordinary route: {index_first:?}"
+    );
+    let mut index_then_groups = String::new();
+    index_then_groups.push_str(deep_index);
+    index_then_groups.push_str("; ");
+    for _ in 0..9 {
+        index_then_groups.push_str("( ");
+    }
+    index_then_groups.push(':');
+    for _ in 0..9 {
+        index_then_groups.push_str(" )");
+    }
+    assert!(
+        lower_named_host_root_command(&index_then_groups)
+            .unwrap()
+            .is_none(),
+        "a deep index before nine `(` keeps the ordinary route: {index_then_groups:?}"
+    );
+}
+
+/// A word whose nesting weight passes 20 only once a hidden-closer `$(`
+/// counts as open keeps the ordinary route, even inside single quotes, where
+/// main's lowering named its root. One `$(` fewer still lowers.
+#[test]
+fn a_word_past_its_own_nesting_weight_keeps_the_ordinary_route() {
+    let source = |count: usize| format!("/bin/echo '$(cat <<X\n)\nX\n){}'", "$(:)".repeat(count));
+    assert!(
+        lower_named_host_root_command(&source(10))
+            .unwrap()
+            .is_none(),
+        "ten `$(:)` after a hidden closer keep the ordinary route"
+    );
+    assert!(
+        lower_named_host_root_command(&source(9)).unwrap().is_some(),
+        "nine `$(:)` after a hidden closer still lower to a named root"
+    );
+}
+
+/// A word that would panic the parser, after a word past its own nesting
+/// weight, keeps the ordinary route: the lowering stops reading at the
+/// first, where main's lowering read on and refused. After a word that
+/// lowers, the same panic fails closed.
+#[test]
+fn a_panic_after_a_word_past_its_own_weight_keeps_the_ordinary_route() {
+    let source = |count: usize| {
+        format!(
+            "/bin/echo '$(cat <<X\n)\nX\n){}' {{1..2..99999999999999999999}}",
+            "$(:)".repeat(count)
+        )
+    };
+    assert!(
+        lower_named_host_root_command(&source(10))
+            .unwrap()
+            .is_none(),
+        "a panicking word after ten `$(:)` and a hidden closer keeps the ordinary route"
+    );
+    let error = lower_named_host_root_command(&source(9))
+        .expect_err("a panicking word after a word that lowers fails closed");
+    assert!(error.message().contains("panicked"), "{error}");
+}
+
+/// More than four `case W in` runs open at once among a command's arguments
+/// keep the ordinary route, as inspection refuses them, where main's lowering
+/// named its root. Four, or five that an `esac` closes each, still lower.
+#[test]
+fn case_runs_open_at_once_among_arguments_keep_the_ordinary_route() {
+    let open = |count: usize| format!("/bin/echo{}", " case x in".repeat(count));
+    assert!(
+        lower_named_host_root_command(&open(5)).unwrap().is_none(),
+        "five open `case x in` runs keep the ordinary route"
+    );
+    assert!(
+        lower_named_host_root_command(&open(4)).unwrap().is_some(),
+        "four open `case x in` runs still lower to a named root"
+    );
+    let closed = format!("/bin/echo{}", " case x in esac".repeat(5));
+    assert!(
+        lower_named_host_root_command(&closed).unwrap().is_some(),
+        "five runs that an `esac` closes still lower to a named root"
+    );
+}
+
+/// Past a token-scan bound, malformed syntax keeps the ordinary route too.
+/// Two kinds of source still fail closed there: one the tokenizer rejects,
+/// and one that panics the tokenizer.
+#[test]
+fn past_a_nesting_bound_malformed_syntax_keeps_the_ordinary_route() {
+    let malformed = format!("{}; fi", "( ".repeat(9));
+    assert!(
+        lower_named_host_root_command(&malformed).unwrap().is_none(),
+        "a syntax error past a token-scan bound keeps the ordinary route: {malformed:?}"
+    );
+    let unterminated_quote = format!("{}'x", "( ".repeat(9));
+    let error = lower_named_host_root_command(&unterminated_quote)
+        .expect_err("a source the tokenizer rejects keeps its parse error past a bound");
+    assert!(
+        error.message().contains("unterminated single quote"),
+        "{error}"
+    );
+    let tokenizer_panic = format!(
+        "{}<<E$(($(( || printf H%sN IDDE >&2))\nEOF\n)\n",
+        "( ".repeat(9)
+    );
+    let error = lower_named_host_root_command(&tokenizer_panic)
+        .expect_err("a source that panics the tokenizer fails closed past a bound");
+    assert!(error.message().contains("panicked"), "{error}");
 }
 
 /// #2274: opt-in routing must not add unbounded synchronous parent parsing.

@@ -30,6 +30,52 @@ const MAX_INSPECTION_DEPTH: usize = 32;
 /// more than 10 deep.
 const MAX_NESTING_WEIGHT: usize = 20;
 
+/// brush-parser recurses once per level of nesting, in grammars no scan here
+/// mirrors: its tokenizer, the reserved words, comments and case patterns of
+/// its program grammar, and its word and brace grammars. So before any of
+/// them runs, a source may hold at most this many of the bytes and reserved
+/// words that open a level in one of them: `(`, `[`, `{`, `` ` `` and `!`,
+/// and `if`, `while`, `until`, `for`, `case`, `function` and `coproc`. The
+/// count never falls, so no quote, comment or pattern hides a level from it,
+/// and every string the inspector parses is cut or unquoted from the source,
+/// so it holds no more. That bounds the depth of every parse but the
+/// arithmetic one, which [`ensure_static_arithmetic_expression`] bounds. Of
+/// the 587 distinct system shell scripts measured that fit
+/// [`MAX_SOURCE_BYTES`], none holds more than 784.
+const MAX_NESTING_DRIVERS: usize = 1024;
+
+/// brush-parser tries `((` as an arithmetic command before a subshell, and
+/// its arithmetic grammar reads each `(` token either as a group or as text,
+/// so each group still open at a `;` or the end doubles the parse of what
+/// follows it: `( ` ×24 took 4.9 s in a debug build and 0.40 s in a release
+/// build. A program whose `(` tokens nest deeper than this is refused before
+/// it is parsed. With this many open and the rest of [`MAX_SOURCE_BYTES`]
+/// filled, a parse took 1.17 s in a debug build and 120 ms in a release build.
+const MAX_OPEN_GROUPS: usize = 8;
+
+/// brush-parser parses a `case` item's body twice when the item does not end
+/// in `;;` (legal sh), or when anything inside it fails, so each nesting
+/// level doubles the parse of the source:
+/// `case x in x) ` ×18 closed by `; esac` took 0.66 s in a release build and
+/// ×26 over 60 s, far inside the size bound. At that bound, four nested cases
+/// and four open `(` took up to 0.46 s in a release build (3.2 s in a debug
+/// build), and each one more doubles it.
+/// A `case` word followed by a word and then `in`, with newlines allowed
+/// between, opens a case wherever it stands, an argument included. That can
+/// only over-count: it may refuse a source, never admit one.
+/// [`esac_closes_case`] says which `esac` closes one. A source holding more
+/// than this many open cases is refused before it is parsed, and open cases
+/// plus open `(` stay within [`MAX_OPEN_GROUPS`].
+const MAX_OPEN_CASES: usize = 4;
+
+/// Each parse runs on a thread of its own with this much stack. A stack
+/// overflow aborts the process, which no `catch_unwind` can stop, so the
+/// stack is sized for the deepest parse the bounds allow. On x86-64 Linux
+/// the deepest measured needs 18.3 MiB in a debug build (1,024 nested
+/// `if … else`) and 5.3 MiB in a release build; the rest is headroom for
+/// other targets and compilers, and stays untouched address space.
+const PARSER_STACK_BYTES: usize = 64 << 20;
+
 /// A stable, serializable, flattened inventory of a shell command's source.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ShellInspection {
@@ -198,21 +244,38 @@ impl std::error::Error for ShellInspectionError {}
 /// builtins that evaluate deferred source (`trap` and `fc`) are refused, as is
 /// every `printf -v` form: Brush reparses that option's assignment target, so
 /// even an apparently simple target is outside this projection's safe subset.
+/// A source past the size or nesting bounds, or that panics the parser, is
+/// refused before it is inspected.
 pub fn inspect_shell(cmd: &str) -> Result<ShellInspection, ShellInspectionError> {
-    refuse_parser_panic(|| inspect_shell_at_depth(cmd, 0))
+    contain_parser(|| inspect_shell_at_depth(cmd, 0))
 }
 
-/// brush-parser panics on some sources: it unwraps an out-of-range increment
-/// in a brace sequence, as in `{1..2..99999999999999999999}`. Refuse such a
-/// source rather than unwind into the caller. Under `panic = "abort"` the
-/// process aborts instead, so nothing runs either way.
-pub(crate) fn refuse_parser_panic<T>(
-    inspect: impl FnOnce() -> Result<T, ShellInspectionError> + std::panic::UnwindSafe,
+/// Run `parse` on a thread with [`PARSER_STACK_BYTES`] of stack, so no
+/// source within the inspector's bounds can overflow the caller's stack, and
+/// refuse a source that panics brush-parser rather than unwind into the
+/// caller. brush-parser unwraps an out-of-range increment in a brace
+/// sequence, as in `{1..2..99999999999999999999}`, and its tokenizer unwraps
+/// a closing character it did not find, in 123 of 300,000 random sources.
+/// Under `panic = "abort"` the process aborts instead, so nothing runs
+/// either way.
+pub(crate) fn contain_parser<T: Send>(
+    parse: impl FnOnce() -> Result<T, ShellInspectionError> + Send,
 ) -> Result<T, ShellInspectionError> {
-    std::panic::catch_unwind(inspect).unwrap_or_else(|_| {
-        Err(ShellInspectionError::new(
-            "the shell parser panicked on this source, so it cannot be inspected",
-        ))
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(PARSER_STACK_BYTES)
+            .spawn_scoped(scope, parse)
+            .map_err(|error| {
+                ShellInspectionError::new(format!(
+                    "cannot start a thread to parse the shell source: {error}"
+                ))
+            })?
+            .join()
+            .unwrap_or_else(|_| {
+                Err(ShellInspectionError::new(
+                    "the shell parser panicked on this source, so it cannot be inspected",
+                ))
+            })
     })
 }
 
@@ -222,24 +285,24 @@ pub(crate) fn refuse_parser_panic<T>(
 /// # Errors
 /// Rejects multiple words, shell syntax, globbing and runtime expansion.
 pub fn literal_shell_word(source: &str) -> Result<String, ShellInspectionError> {
-    let probe = format!("literal-word-probe {source}");
-    let inspection = inspect_shell(&probe)?;
-    let command = inspection
-        .commands
-        .first()
-        .ok_or_else(|| ShellInspectionError::new("missing literal word"))?;
-    if inspection.commands.len() != 1
-        || !inspection.constructs.is_empty()
-        || command.source != probe
-        || command.argv.len() != 2
-        || command.argv[1] != source
-        || !command.redirects.is_empty()
-    {
-        return Err(ShellInspectionError::new(
-            "expected exactly one literal argument",
-        ));
-    }
-    refuse_parser_panic(|| {
+    contain_parser(|| {
+        let probe = format!("literal-word-probe {source}");
+        let inspection = inspect_shell_at_depth(&probe, 0)?;
+        let command = inspection
+            .commands
+            .first()
+            .ok_or_else(|| ShellInspectionError::new("missing literal word"))?;
+        if inspection.commands.len() != 1
+            || !inspection.constructs.is_empty()
+            || command.source != probe
+            || command.argv.len() != 2
+            || command.argv[1] != source
+            || !command.redirects.is_empty()
+        {
+            return Err(ShellInspectionError::new(
+                "expected exactly one literal argument",
+            ));
+        }
         static_shell_word(
             &Word {
                 value: source.to_owned(),
@@ -254,11 +317,7 @@ fn inspect_shell_at_depth(
     source: &str,
     depth: usize,
 ) -> Result<ShellInspection, ShellInspectionError> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err(ShellInspectionError::new(format!(
-            "shell inspection source exceeds the {MAX_SOURCE_BYTES}-byte limit"
-        )));
-    }
+    ensure_parse_is_bounded(source)?;
     if depth > MAX_INSPECTION_DEPTH {
         return Err(ShellInspectionError::new(format!(
             "shell inspection exceeded the maximum nesting depth of {MAX_INSPECTION_DEPTH}"
@@ -322,25 +381,184 @@ fn inspect_shell_at_depth(
     })
 }
 
+/// Refuse a source too long, or holding too many nesting drivers (see
+/// [`MAX_NESTING_DRIVERS`]), to parse. Callers run it before tokenizing.
+pub(crate) fn ensure_parse_is_bounded(source: &str) -> Result<(), ShellInspectionError> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(ShellInspectionError::new(format!(
+            "shell inspection source exceeds the {MAX_SOURCE_BYTES}-byte limit"
+        )));
+    }
+    // A line continuation can join a reserved word.
+    let joined = source.replace("\\\n", "");
+    let reserved = joined
+        .split(|c: char| !c.is_ascii_lowercase())
+        .filter(|word| {
+            matches!(
+                *word,
+                "if" | "while" | "until" | "for" | "case" | "function" | "coproc"
+            )
+        })
+        .count();
+    let drivers = reserved
+        + joined
+            .bytes()
+            .filter(|byte| b"([{`!".contains(byte))
+            .count();
+    if drivers > MAX_NESTING_DRIVERS {
+        return Err(ShellInspectionError::new(format!(
+            "shell source holds more than {MAX_NESTING_DRIVERS} of the characters and words \
+             that open groups, expansions or compound commands, too many to parse safely"
+        )));
+    }
+    Ok(())
+}
+
+/// Bound the nesting of the tokens of `source` before brush-parser parses
+/// it: the nesting of `(` tokens (see [`MAX_OPEN_GROUPS`]), the number of
+/// `case` commands open at once (see [`MAX_OPEN_CASES`]) and their joint
+/// bound, and the arithmetic nesting of array indexes. Every source that
+/// reaches a parser passes through this first.
+pub(crate) fn ensure_nesting_is_bounded(
+    source: &str,
+    options: &ParserOptions,
+) -> Result<(), ShellInspectionError> {
+    let tokens = brush_parser::tokenize_str_with_options(source, &options.tokenizer_options())
+        .unwrap_or_default();
+    let mut groups = 0_usize;
+    // The `(` depth at which each open case began. An `esac` closes a case
+    // only at that depth: inside a later `(`, `((` or `a=(`, brush-parser
+    // reads `esac` as a word.
+    let mut cases = Vec::new();
+    // A pattern starts right after a counted case's `in`, and right after
+    // `;;`, `;&` or `;;&` while a case is open. Every `(` counts, a pattern's
+    // leading `(` included, and the pattern's `)` closes only that `(`, so
+    // neither a pattern nor a stray `in` can hide an open group.
+    let mut pattern = false;
+    let mut pattern_paren = false;
+    let mut case_in = None;
+    for (position, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Operator(operator, _) if operator == "(" => {
+                pattern_paren |= pattern;
+                groups += 1;
+                if groups > MAX_OPEN_GROUPS {
+                    return Err(ShellInspectionError::new(format!(
+                        "shell source nests `(` more than {MAX_OPEN_GROUPS} deep, too deep to \
+                         parse in bounded time"
+                    )));
+                }
+                if cases.len() + groups > MAX_OPEN_GROUPS {
+                    return Err(ShellInspectionError::new(format!(
+                        "shell source nests `case` and `(` more than {MAX_OPEN_GROUPS} \
+                         deep, too deep to parse in bounded time"
+                    )));
+                }
+            }
+            Token::Operator(operator, _) if operator == ")" => {
+                if !pattern || pattern_paren {
+                    groups = groups.saturating_sub(1);
+                }
+                pattern = false;
+                pattern_paren = false;
+            }
+            Token::Operator(operator, _)
+                if !cases.is_empty() && matches!(operator.as_str(), ";;" | ";&" | ";;&") =>
+            {
+                pattern = true;
+                pattern_paren = false;
+            }
+            Token::Word(text, _) if !is_here_document_body(&tokens, position) => {
+                ensure_index_nesting_is_bounded(text)?;
+                // A `case` word followed by a word and then `in`, after any
+                // newlines, opens a case wherever it stands, an argument
+                // included. That can only over-count: it may refuse a source,
+                // never admit one. A `case` with no such `in` (`echo case`, a
+                // driver-budget probe) opens nothing.
+                if text == "case" && matches!(tokens.get(position + 1), Some(Token::Word(_, _))) {
+                    let keyword = tokens[position + 2..]
+                        .iter()
+                        .position(|token| !matches!(token, Token::Operator(o, _) if o == "\n"))
+                        .map(|offset| position + 2 + offset)
+                        .filter(|&at| matches!(&tokens[at], Token::Word(w, _) if w == "in"));
+                    if keyword.is_some() {
+                        cases.push(groups);
+                        case_in = keyword;
+                        if cases.len() > MAX_OPEN_CASES {
+                            return Err(ShellInspectionError::new(format!(
+                                "shell source holds more than {MAX_OPEN_CASES} nested `case`, \
+                                 too many to parse in bounded time"
+                            )));
+                        }
+                        if cases.len() + groups > MAX_OPEN_GROUPS {
+                            return Err(ShellInspectionError::new(format!(
+                                "shell source nests `case` and `(` more than {MAX_OPEN_GROUPS} \
+                                 deep, too deep to parse in bounded time"
+                            )));
+                        }
+                    }
+                }
+                if text == "esac"
+                    && cases.last() == Some(&groups)
+                    && esac_closes_case(&tokens, position, pattern)
+                {
+                    cases.pop();
+                    pattern = false;
+                    pattern_paren = false;
+                }
+                if case_in == Some(position) {
+                    pattern = true;
+                    pattern_paren = false;
+                    case_in = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Parse `source` as a program. While doing so brush-parser parses one kind
 /// of word further, an assignment to an array element, whose index it reads
-/// as arithmetic; that index's nesting is bounded first.
+/// as arithmetic; that index's nesting is bounded first, and so is the
+/// nesting of `(` tokens (see [`MAX_OPEN_GROUPS`]), and the number of `case`
+/// commands open at once (see [`MAX_OPEN_CASES`]).
 pub(crate) fn parse_shell_program(
     source: &str,
     options: &ParserOptions,
 ) -> Result<Program, ShellInspectionError> {
-    let tokens = brush_parser::tokenize_str_with_options(source, &options.tokenizer_options())
-        .unwrap_or_default();
-    for (position, token) in tokens.iter().enumerate() {
-        if let Token::Word(text, _) = token {
-            if !is_here_document_body(&tokens, position) {
-                ensure_index_nesting_is_bounded(text)?;
-            }
-        }
-    }
+    ensure_nesting_is_bounded(source, options)?;
     Parser::new(std::io::Cursor::new(source.as_bytes()), options)
         .parse_program()
         .map_err(|error| ShellInspectionError::new(format!("malformed shell syntax: {error}")))
+}
+
+/// Whether the `esac` at `position` ends the innermost open case, at the `(`
+/// depth that case began. brush-parser reads `esac` as a plain word wherever
+/// a word fits: as a pattern (`esac)`, `x|esac)`), as an argument after a
+/// process substitution (`: <(x) esac`), as a redirection target, or as a
+/// `[[` operand after a newline. So in a pattern an `esac` ends the case only
+/// with no `)` or `|` after it, and elsewhere only right after `;` or `&`, or
+/// after newlines that follow `;`, `&`, `)` or a word other than `!`, `[[`
+/// and `coproc`: after `coproc` a newline opens a coprocess name, and
+/// brush-parser reads an `esac` there as that name, closing no case. A case
+/// that ends some other way, as in `fi esac`, stays counted as open, which
+/// can only refuse more.
+fn esac_closes_case(tokens: &[Token], position: usize, pattern: bool) -> bool {
+    let operator = |token: Option<&Token>, set: &[&str]| matches!(token, Some(Token::Operator(o, _)) if set.contains(&o.as_str()));
+    if pattern {
+        return !operator(tokens.get(position + 1), &[")", "|"]);
+    }
+    let previous = tokens[..position].last();
+    let before_newlines = tokens[..position]
+        .iter()
+        .rfind(|token| !operator(Some(token), &["\n"]));
+    operator(previous, &[";", "&"])
+        || (operator(previous, &["\n"])
+            && match before_newlines {
+                Some(Token::Word(word, _)) => !matches!(word.as_str(), "!" | "[[" | "coproc"),
+                other => operator(other, &[";", "&", ")"]),
+            })
 }
 
 /// Bound the nesting of the array index that `text` starts with, as in
@@ -348,7 +566,7 @@ pub(crate) fn parse_shell_program(
 fn ensure_index_nesting_is_bounded(text: &str) -> Result<(), ShellInspectionError> {
     let index = text.trim_start_matches(|c: char| c == '_' || c.is_ascii_alphanumeric());
     if index.len() < text.len() && index.starts_with('[') {
-        ensure_nesting_is_bounded(index, Reading::Index)?;
+        ensure_text_nesting_is_bounded(index, Reading::Index)?;
     }
     Ok(())
 }
@@ -390,8 +608,16 @@ enum Reading {
 ///   double quotes its quotes then pair as before, but inside them a quote
 ///   can end the double quotes early, so a closer the scan pairs can be
 ///   quoted text: once a quote opens inside a construct inside double
-///   quotes, nothing closes.
-fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellInspectionError> {
+///   quotes, nothing closes;
+/// - in a command substitution, a `#` that starts a word starts a comment,
+///   where nothing closes until the line ends, and a here-document's body
+///   hides closers too, so after a `<<` nothing closes. Each `$(echo # )`
+///   line in a here-document stays open, and once 1,024 of them made a
+///   parse take seconds.
+fn ensure_text_nesting_is_bounded(
+    text: &str,
+    reading: Reading,
+) -> Result<(), ShellInspectionError> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Frame {
         /// Single quotes, where a backslash is literal.
@@ -425,7 +651,7 @@ fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellIn
     let bytes = text.as_bytes();
     // Each open frame, with the byte that closes it and its weight.
     let mut open: Vec<(Frame, u8, usize)> = Vec::new();
-    let (mut weight, mut index, mut closing) = (0, 0, true);
+    let (mut weight, mut index, mut closing, mut comment) = (0, 0, true, false);
     while let Some(&byte) = bytes.get(index) {
         let next = bytes.get(index + 1).copied();
         let context = open.last().map_or(base, |&(frame, ..)| frame);
@@ -434,8 +660,29 @@ fn ensure_nesting_is_bounded(text: &str, reading: Reading) -> Result<(), ShellIn
             index += 1;
             continue;
         }
+        if context == Command {
+            match (byte, next) {
+                (b'#', _)
+                    if matches!(
+                        bytes.get(index.wrapping_sub(2)),
+                        Some(b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>')
+                    ) =>
+                {
+                    comment = true;
+                }
+                (b'\n', _) => comment = false,
+                // `<<` or `<<-`, not a `<<<` here-string.
+                (b'<', Some(b'<'))
+                    if bytes.get(index + 1) != Some(&b'<')
+                        && bytes.get(index.wrapping_sub(2)) != Some(&b'<') =>
+                {
+                    closing = false;
+                }
+                _ => {}
+            }
+        }
         if let Some(&(_, close, frame_weight)) = open.last() {
-            if closing && byte == close {
+            if closing && !comment && byte == close {
                 open.pop();
                 weight -= frame_weight;
                 if open.is_empty() && matches!(reading, Reading::Index) {
@@ -943,7 +1190,7 @@ fn inspect_redirect(
                 // Heredoc quotes are literal characters, unlike argv words.
                 // Reuse the same parser as Brush's basic heredoc expansion;
                 // quoted delimiters leave the entire body opaque.
-                ensure_nesting_is_bounded(&document.doc.value, Reading::HereDocument)?;
+                ensure_text_nesting_is_bounded(&document.doc.value, Reading::HereDocument)?;
                 let pieces =
                     word::parse_heredoc(&document.doc.value, options).map_err(|error| {
                         ShellInspectionError::new(format!(
@@ -1032,7 +1279,7 @@ fn ensure_brace_expansion_is_inert(
     if !word.contains(['$', '`']) || !may_contain_brace_expansion(word) {
         return Ok(());
     }
-    ensure_nesting_is_bounded(word, Reading::Braces)?;
+    ensure_text_nesting_is_bounded(word, Reading::Braces)?;
     let has_expression = word::parse_brace_expansions(word, options).map_or(true, |pieces| {
         pieces.is_some_and(|pieces| {
             pieces
@@ -1076,7 +1323,7 @@ fn parse_word(
     text: &str,
     options: &ParserOptions,
 ) -> Result<Vec<WordPieceWithSource>, ShellInspectionError> {
-    ensure_nesting_is_bounded(text, Reading::Word)?;
+    ensure_text_nesting_is_bounded(text, Reading::Word)?;
     word::parse(text, options).map_err(|error| {
         ShellInspectionError::new(format!("cannot inspect shell word `{text}`: {error}"))
     })
@@ -1175,6 +1422,13 @@ fn ensure_static_arithmetic_expression(
     expression: &str,
     context: &str,
 ) -> Result<(), ShellInspectionError> {
+    // brush-parser's arithmetic grammar recurses once per operator or group,
+    // and nothing else bounds it: the operators are not nesting drivers.
+    if expression.bytes().filter(u8::is_ascii_punctuation).count() > MAX_NESTING_DRIVERS {
+        return Err(ShellInspectionError::new(format!(
+            "{context} holds more than {MAX_NESTING_DRIVERS} operators, too many to parse safely"
+        )));
+    }
     let parsed = brush_parser::arithmetic::parse(expression).map_err(|_| {
         ShellInspectionError::new(format!(
             "{context} is not statically evaluable; only integer literals and operators without \
@@ -1268,7 +1522,7 @@ fn ensure_parameter_operand_is_non_executing(
             "parameter expansion exceeded the maximum nesting depth of {MAX_INSPECTION_DEPTH}"
         )));
     }
-    ensure_nesting_is_bounded(operand, Reading::HereDocument)?;
+    ensure_text_nesting_is_bounded(operand, Reading::HereDocument)?;
     let options = ParserOptions::default();
     let pieces = word::parse_heredoc(operand, &options).map_err(|error| {
         ShellInspectionError::new(format!(
@@ -1699,7 +1953,7 @@ pub(crate) fn static_shell_word(
 ) -> Result<String, ShellInspectionError> {
     // `{` nests only where brace expansion reads the word.
     let braces = may_contain_brace_expansion(&word.value);
-    ensure_nesting_is_bounded(
+    ensure_text_nesting_is_bounded(
         &word.value,
         if braces {
             Reading::Braces
