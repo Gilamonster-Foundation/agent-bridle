@@ -119,7 +119,7 @@ fn needs_fallback<'a, 'b>(
 /// Private mode's banner, returned to the launcher. Each bind the child
 /// attached adds a line after it:
 /// `Build isolation: <source> bound read-only over <target>.`
-pub const PRIVATE: &str = "Build isolation: private loopback only; private tmpfs /tmp (2 GiB) and /dev/shm (256 MiB); private devpts (64 PTYs); private account files; private process IDs and /proc (this build's processes only); external networking unavailable.\n";
+pub const PRIVATE: &str = "Build isolation: private loopback only; private tmpfs /tmp (2 GiB) and /dev/shm (256 MiB); private devpts (64 PTYs); private account files; private process IDs (this build's processes only), and the command starts only once a private /proc is mounted; external networking unavailable.\n";
 pub const FALLBACK: &str = "Build isolation: deny-all fallback; loopback, private scratch and private PTYs unavailable; host process IDs remain visible and signalable. Local tests may fail because of this fence.\n";
 
 /// One mode's fences: the Landlock ruleset the child restricts itself to
@@ -811,6 +811,15 @@ fn reopen(path: &CStr, held: &OwnedFd) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_banner_states_proc_as_a_condition_of_running() {
+        assert!(!PRIVATE.contains("and /proc"), "{PRIVATE}");
+        assert!(
+            PRIVATE.contains("the command starts only once a private /proc is mounted"),
+            "{PRIVATE}"
+        );
+    }
 
     #[test]
     fn covered_build_inputs_select_fallback_before_fork() {

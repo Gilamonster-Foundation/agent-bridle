@@ -75,9 +75,10 @@ use crate::Scope;
 
 /// The build-only isolation actually in force around a `PrivateBuild` child.
 ///
-/// Harness memory, read from the spawn funnel's shared fallback flag. A child's
-/// diagnostic line says the same thing but is child output, which a build can
-/// imitate; a caller that decides anything on the mode reads this instead.
+/// Harness memory, set by how the spawn funnel's startup ended. Its
+/// diagnostic, `build_banner`, comes from the launcher, but callers present it
+/// beside the child's own output, which can imitate it; a caller that decides
+/// anything on the mode reads this instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildIsolation {
     /// The relay released the payload and the launcher validated its member handles.
