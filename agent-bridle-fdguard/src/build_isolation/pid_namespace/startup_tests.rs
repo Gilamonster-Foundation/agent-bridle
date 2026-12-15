@@ -252,6 +252,13 @@ fn a_refused_cancellation_ends_the_relay() {
     run_case("cancel-refused");
 }
 
+/// Acceptance returns the relay's own pidfd. Once another waiter collects
+/// the relay, a signal through it fails rather than following the number.
+#[test]
+fn the_returned_relay_handle_outlives_its_number() {
+    run_case("lost-after-acceptance");
+}
+
 /// Refusal relinquishes the caller's Child even when raw waitid collected the relay.
 #[test]
 fn public_refusal_returns_no_reaped_child() {
@@ -412,8 +419,13 @@ fn fixture() {
         )
         .then(|| sender.control.try_clone().unwrap());
         let mut cmd = Command::new(match case.as_str() {
-            "validation" | "observer" | "panic" | "pidfd-wait-refused" | "shutdown-refused"
-            | "cancel-refused" => "cat",
+            "validation"
+            | "observer"
+            | "panic"
+            | "pidfd-wait-refused"
+            | "shutdown-refused"
+            | "cancel-refused"
+            | "lost-after-acceptance" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
         });
@@ -564,6 +576,7 @@ fn fixture() {
                     | "pidfd-wait-refused"
                     | "shutdown-refused"
                     | "cancel-refused"
+                    | "lost-after-acceptance"
                     | "fast-exec"
             ) {
                 return Ok(()); // exec cat, held live by the launcher
@@ -718,6 +731,39 @@ fn fixture() {
             }
             return;
         }
+        if case == "lost-after-acceptance" {
+            let mut child = result.unwrap();
+            let pid = child.id() as i32;
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            let (_child, relay, ()) = receiver.accept_release(child, |_, _| Ok(())).unwrap();
+            let signal = |signal: libc::c_int| {
+                let sent = libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    relay.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                );
+                (sent, io::Error::last_os_error().raw_os_error())
+            };
+            assert_eq!(
+                signal(0).0,
+                0,
+                "the returned handle does not name the relay"
+            );
+            // Another waiter collects the relay by number after acceptance.
+            drop(input);
+            assert_eq!(libc::waitpid(pid, std::ptr::null_mut(), 0), pid);
+            assert_eq!(
+                signal(libc::SIGKILL),
+                (-1, Some(libc::ESRCH)),
+                "the returned handle reached a process after its relay was collected"
+            );
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            return;
+        }
         if case == "panic" {
             let mut child = result.unwrap();
             let input = child.stdin.take();
@@ -772,7 +818,7 @@ fn fixture() {
             case.as_str(),
             "ignore" | "no-cldwait" | "mask" | "wait-payload"
         ) {
-            let (mut child, ()) = receiver
+            let (mut child, _, ()) = receiver
                 .accept_release(result.unwrap(), |_, _| Ok(()))
                 .unwrap();
             let status = child.wait().unwrap();
@@ -787,7 +833,7 @@ fn fixture() {
             Err(error) => Some(error),
             Ok(child) => match receiver.accept_release(child, |_, _| Ok(())) {
                 Err(error) => Some(error),
-                Ok((mut child, ())) => {
+                Ok((mut child, _, ())) => {
                     child.wait().unwrap();
                     None
                 }

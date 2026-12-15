@@ -49,12 +49,10 @@ pub(super) fn spawning_thread_only() -> WaitIdOptions {
 
 impl PrivateRelay {
     /// The funnel calls this on its one-spawn thread, before that thread
-    /// returns. Check the opened descriptor against *this thread's* child.
-    /// Auto-reaping or an embedder's competing wait can lose that child, and
-    /// even a new child of a sibling thread at the same number must be refused.
-    pub(super) fn acquire(child: &std::process::Child) -> io::Result<Self> {
-        use rustix::process::{pidfd_open, Pid, PidfdFlags};
-        let fd = pidfd_open(Pid::from_child(child), PidfdFlags::empty())?;
+    /// returns, with the relay's own pidfd from the startup handoff. Check it
+    /// against *this thread's* child: auto-reaping or an embedder's competing
+    /// wait can lose that child.
+    pub(super) fn adopt(fd: OwnedFd) -> io::Result<Self> {
         rustix::io::retry_on_intr(|| {
             waitid(
                 WaitId::PidFd(fd.as_fd()),
@@ -68,6 +66,14 @@ impl PrivateRelay {
             fd,
             observed: OnceLock::new(),
         })))
+    }
+
+    /// Open `child` by number and adopt it. Even a new child of a sibling
+    /// thread at the same number is refused.
+    #[cfg(test)]
+    pub(super) fn acquire(child: &std::process::Child) -> io::Result<Self> {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        Self::adopt(pidfd_open(Pid::from_child(child), PidfdFlags::empty())?)
     }
 
     /// Send a signal to the original relay, even if its PID has been reused.

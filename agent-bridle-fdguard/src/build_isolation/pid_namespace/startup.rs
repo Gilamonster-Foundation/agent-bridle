@@ -90,12 +90,14 @@ impl StartupReport {
     /// Validate the member report on the spawning thread before acknowledging
     /// permission for the payload to proceed. A release can precede death in
     /// pre-exec, or a successful fast exec. Proving entry into the intended
-    /// image requires a witness from that image. Only success returns the relay.
+    /// image requires a witness from that image. Only success returns the relay,
+    /// with its own pidfd: once this returns, another waiter can collect the
+    /// relay and free its number, so wait and signal through the pidfd.
     pub fn accept_release<T>(
         self,
         relay: Child,
         validate: impl FnOnce(OwnedFd, u32) -> io::Result<T>,
-    ) -> io::Result<(Child, T)> {
+    ) -> io::Result<(Child, OwnedFd, T)> {
         self.released_with(relay, validate, |report, pid| {
             let mut byte = [0];
             let packet = crate::receive_message(report.identity.as_fd(), &mut byte)?;
@@ -116,7 +118,7 @@ impl StartupReport {
         mut relay: Child,
         validate: impl FnOnce(OwnedFd, u32) -> io::Result<T>,
         open: impl FnOnce(&Self, u32) -> io::Result<[OwnedFd; 2]>,
-    ) -> io::Result<(Child, T)> {
+    ) -> io::Result<(Child, OwnedFd, T)> {
         let pid = relay.id();
         let [fd, receipt] = match open(&self, pid) {
             Ok(pair) => pair,
@@ -172,7 +174,7 @@ impl StartupReport {
             Err(error) => Err(error),
         };
         match validated {
-            Ok(members) => Ok((relay, members)),
+            Ok(members) => Ok((relay, fd, members)),
             Err(error) => {
                 Self::cancel_and_collect(&self.control, &mut relay, libc::P_PIDFD, relay_fd, error)
             }

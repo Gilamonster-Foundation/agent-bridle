@@ -63,13 +63,11 @@ impl BuildNamespace {
                 Ok(child) => {
                     drop(cmd); // Close the launcher's relay endpoints before validation.
                     let banner = report.private_banner().to_vec();
-                    let (child, members) = report.accept_release(child, validate)?;
-                    let namespace = Self::finish_startup(
-                        &child,
-                        members,
-                        prepared.shutdown,
-                        PrivateRelay::acquire,
-                    )?;
+                    let (child, relay, members) = report.accept_release(child, validate)?;
+                    let namespace =
+                        Self::finish_startup(&child, members, prepared.shutdown, |_| {
+                            PrivateRelay::adopt(relay)
+                        })?;
                     return Ok((child, Some(namespace), banner));
                 }
                 Err(e) if e.raw_os_error() == Some(RETRY_DENY_ALL) => {
