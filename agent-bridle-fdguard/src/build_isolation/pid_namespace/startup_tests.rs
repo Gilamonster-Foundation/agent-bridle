@@ -245,11 +245,18 @@ fn a_refused_shutdown_still_cancels_the_relay() {
     run_case("shutdown-refused");
 }
 
-/// A launcher that may neither shut down nor send ends the relay rather than
-/// wait on it.
+/// A launcher that may neither shut down nor send ends the relay through its
+/// pidfd, never by number, rather than wait on it.
 #[test]
 fn a_refused_cancellation_ends_the_relay() {
     run_case("cancel-refused");
+}
+
+/// A launcher that may not end the relay either returns the refusal at once
+/// rather than wait on a relay that never heard it.
+#[test]
+fn a_refused_kill_returns_rather_than_waits() {
+    run_case("kill-refused");
 }
 
 /// Acceptance returns the relay's own pidfd. Once another waiter collects
@@ -462,6 +469,7 @@ fn fixture() {
             | "pidfd-wait-refused"
             | "shutdown-refused"
             | "cancel-refused"
+            | "kill-refused"
             | "lost-after-acceptance" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
@@ -613,6 +621,7 @@ fn fixture() {
                     | "pidfd-wait-refused"
                     | "shutdown-refused"
                     | "cancel-refused"
+                    | "kill-refused"
                     | "lost-after-acceptance"
                     | "fast-exec"
             ) {
@@ -738,7 +747,10 @@ fn fixture() {
             );
             return;
         }
-        if matches!(case.as_str(), "shutdown-refused" | "cancel-refused") {
+        if matches!(
+            case.as_str(),
+            "shutdown-refused" | "cancel-refused" | "kill-refused"
+        ) {
             let mut child = result.unwrap();
             let relay = child.id() as i32;
             let input = child.stdin.take();
@@ -748,8 +760,13 @@ fn fixture() {
             // waiting on a relay whose payload's input stays open.
             libc::alarm(30);
             refuse(libc::SYS_shutdown, Vec::new());
-            if case == "cancel-refused" {
+            if case != "shutdown-refused" {
                 refuse(libc::SYS_sendto, Vec::new());
+                // The relay must be ended through its pidfd, never by number.
+                refuse(libc::SYS_kill, Vec::new());
+            }
+            if case == "kill-refused" {
+                refuse(libc::SYS_pidfd_send_signal, Vec::new());
             }
             let refused = receiver.accept_release(child, |_, _| {
                 Err::<(), _>(io::Error::from_raw_os_error(libc::EMFILE))
@@ -759,6 +776,12 @@ fn fixture() {
             drop(input);
             while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
             libc::alarm(0);
+            if case == "kill-refused" {
+                // Nothing can end the relay, so the launcher returns at once.
+                // The relay cancels itself once its control socket closes.
+                assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+                return;
+            }
             assert!(collected, "the launcher left its relay uncollected");
             if case == "shutdown-refused" {
                 assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EMFILE));
