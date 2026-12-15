@@ -914,6 +914,59 @@ mod reaping_tests {
         }
     }
 
+    /// A refused wait must end the namespace before it collects: the refusal
+    /// arm closes init's shutdown endpoint while keeping the namespace, so the
+    /// stand-in init — a `cat` reading its stdin — sees end-of-file and exits
+    /// before the collection closure runs. The 30 s poll is only a hang guard.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_wait_ends_the_namespace_before_collecting() {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        use std::os::unix::process::ExitStatusExt;
+        let (shutdown, cat_stdin) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut cat = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                cat_stdin,
+            )))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let cat_pid = Pid::from_child(&cat);
+        let pidfd = || pidfd_open(cat_pid, PidfdFlags::empty()).unwrap();
+        // A descriptor that is not a pidfd: both the observation and the
+        // KILL fail, reaching the refusal arm.
+        let not_a_pidfd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let relay = crate::PrivateRelay::for_fd(not_a_pidfd);
+        let namespace = Some(crate::BuildNamespace::stand_in(
+            relay.clone(),
+            shutdown,
+            pidfd(),
+            pidfd(),
+        ));
+        let control = LocalControl::for_test();
+        control.arm(SignalTarget::Private(relay.clone()));
+        let watch = pidfd();
+        let mut ended_first = None;
+        let result = control.wait_private(&relay, namespace.as_ref(), || {
+            let mut fds = [PollFd::new(&watch, PollFlags::IN)];
+            let guard = Timespec::try_from(std::time::Duration::from_secs(30)).unwrap();
+            ended_first = Some(matches!(poll(&mut fds, Some(&guard)), Ok(n) if n > 0));
+            Ok(std::process::ExitStatus::from_raw(0))
+        });
+        let _ = cat.kill();
+        let _ = cat.wait();
+        assert!(
+            matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EBADF)),
+            "the stand-in did not reach the refusal arm: {result:?}"
+        );
+        assert_eq!(
+            ended_first,
+            Some(true),
+            "the refusal collected while the namespace was live"
+        );
+    }
+
     /// After a refused wait — the leader's pidfd rejected even the kill — the
     /// reaper must still reach its terminal within its bound. The stand-in
     /// init is a `sleep 600` that ignores the shutdown endpoint, like an init
