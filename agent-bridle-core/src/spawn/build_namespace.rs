@@ -187,8 +187,7 @@ impl BuildNamespace {
                 // An expired bound reports no revents bits. Any other
                 // revents bit means the observation itself broke, not that
                 // init is live: report it as a permanent failure instead of
-                // folding it into a timeout a collector would retry forever
-                // (finding 3).
+                // folding it into a timeout a collector would retry forever.
                 Ok(_) if init[0].revents().is_empty() => {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -722,7 +721,7 @@ mod tests {
         );
     }
 
-    /// #574 round seven, finding 1: a refused handoff with a pending relay
+    /// A refused handoff with a pending relay
     /// must request shutdown through the pre-armed parent endpoint before the
     /// blocking collection. The observer sees the endpoint's EOF while the
     /// collector is still blocked; releasing the fixture's writer then lets

@@ -238,7 +238,7 @@ impl LocalExecutionBackend {
                     let _ = relay.signal(rustix::process::Signal::KILL);
                     // A refused signal must not block on collection while the
                     // build namespace still holds init's shutdown endpoint.
-                    // Dropping the namespace ends it first (#574 r9, finding 5).
+                    // Dropping the namespace ends it first.
                     drop(build_namespace);
                     let _ = child.wait();
                 }

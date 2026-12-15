@@ -159,7 +159,7 @@ mod tests {
     use super::PrivateRelay;
     use std::process::Command;
 
-    /// PR #574 review finding 5: an embedder's wait can reap the relay between
+    /// An embedder's wait can reap the relay between
     /// the verified observation and the collector's consuming wait. The
     /// collector must settle with the observed status, not fail with ECHILD.
     #[test]

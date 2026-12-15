@@ -669,7 +669,7 @@ impl ConnCloser {
     }
 
     fn set_origin(&self, origin: Box<dyn Conn>) {
-        // Finding 4: if shutdown already aborted this connection, the origin
+        // If shutdown already aborted this connection, the origin
         // must be force-closed the moment it is registered — a late dialer
         // would otherwise keep an idle tunnel's origin alive past the sweep.
         // Store first, then check: `close_all` marks the outcome Aborted
@@ -694,7 +694,7 @@ impl ConnCloser {
 }
 
 /// Test-only synchronization seam (#372 acceptance tests): production always
-/// runs with [`ConnHooks::default`] (both hooks `None`, zero overhead beyond an
+/// runs with [`ConnHooks::default`] (every hook `None`, zero overhead beyond an
 /// `Option` check). A test can pause a connection worker at a chosen point —
 /// right on entry, or right after its allow-list decision is recorded — to
 /// drive the proxy's shutdown path against a worker that is deterministically
@@ -707,10 +707,12 @@ struct ConnHooks {
     /// audit record / refused-host bookkeeping) is finalized, before the
     /// response is written.
     decided: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Fired twice per admission, at the accept loop's two registration
-    /// boundaries: right after the loop-top lifecycle check and before
-    /// registration, and after registration and before the admission
-    /// re-check. No lock is held at either call. Production passes none.
+    /// Fired twice for a connection that reaches registration, at the accept
+    /// loop's two registration boundaries: right after the loop-top lifecycle
+    /// check and before registration, and after registration and before the
+    /// admission re-check. No lock is held at either call. Production passes
+    /// none. A capacity reject, an injected 503, a dup failure or an accept
+    /// error fires it once.
     admitting: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -1167,7 +1169,7 @@ fn start_internal(
                     let shared_for_worker = Arc::clone(&shared);
                     let hooks_for_worker = hooks.clone();
                     let closer_for_worker = Arc::clone(&closer);
-                    // Finding 4: register the closer BEFORE spawning, so a
+                    // Register the closer BEFORE spawning, so a
                     // concurrent `begin_shutdown` sweep can never miss this
                     // connection (a worker spawned before its closer was
                     // registered would be waited on but never force-closed).
@@ -1877,7 +1879,7 @@ mod tests {
             )
         }
 
-        /// Finding 4 recorder: a live proxy whose lifecycle is already shut
+        /// A live proxy whose lifecycle is already shut
         /// down, plus a receiver that fires when the sweep force-closes a
         /// client end.
         pub(crate) fn admission_recorder() -> (Self, std::sync::mpsc::Receiver<()>) {
@@ -3455,7 +3457,7 @@ mod tests {
         drop(proxy);
     }
 
-    /// Finding 4 registration boundary A: an origin registered on a
+    /// Registration boundary A: an origin registered on a
     /// connection whose outcome was already forced to Aborted (the sweep ran
     /// between worker start and origin registration) must be force-closed
     /// immediately instead of surviving the sweep idle.
@@ -3480,7 +3482,7 @@ mod tests {
             .expect("an origin registered after the sweep must be closed at once");
     }
 
-    /// Finding 4 registration boundary B: a connection whose closer is
+    /// Registration boundary B: a connection whose closer is
     /// registered while shutdown is already in flight is force-closed by the
     /// sweep's close_all (the admission race the serialized registration
     /// closes).
