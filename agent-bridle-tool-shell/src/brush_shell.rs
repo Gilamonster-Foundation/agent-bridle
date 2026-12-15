@@ -668,16 +668,14 @@ fn supervise_readers(
 struct OwnedWorker {
     confined: SandboxedWorkerChild,
     state: RelayState,
-    /// Whether the owner may still signal the worker by number. Disarmed on
-    /// the first wait error (finding 2) and on successful termination, so a
-    /// later cleanup never signals a PID whose ownership is uncertain or that
-    /// has already been reaped.
+    /// Whether the owner may still signal the worker by number. Disarmed by
+    /// the first wait error, whichever kind it was: `ECHILD` settles the
+    /// obligation for good, and any other error moves the owner to
+    /// `Uncertain`, where the ordinary path stops polling by number and the
+    /// private path recovers only through the relay's descriptor. A later
+    /// cleanup therefore never signals a PID whose ownership is uncertain or
+    /// that has already been reaped.
     signaling: bool,
-    /// Finding 3: a confirmation failure that persisted past the bounded
-    /// retries, recorded so it can be reported instead of looping forever on
-    /// the blocking-pool thread. `None` while collection is confirmed or
-    /// still retryable.
-    confirmation_failure: Option<String>,
     #[cfg(test)]
     /// Test-only (finding 2): one wait failure injected at the next relay
     /// poll; `try_wait_child` consumes it once.
@@ -698,6 +696,9 @@ enum RelayState {
     /// A wait error left collection uncertain: the descriptor collector is
     /// retained for recovery, but numeric signaling stays disarmed.
     Uncertain,
+    /// The obligation ended: the child is no longer ours to wait for, signal
+    /// or collect. A later poll returns at once.
+    Settled,
 }
 
 impl OwnedWorker {
@@ -706,7 +707,6 @@ impl OwnedWorker {
             confined,
             state: RelayState::Running,
             signaling: true,
-            confirmation_failure: None,
             #[cfg(test)]
             injected_wait_error: None,
             stdout: None,
@@ -723,6 +723,19 @@ impl OwnedWorker {
             return;
         }
         crate::kill_child_tree(&mut self.confined.child);
+    }
+
+    /// True when the worker has no private relay descriptor to recover
+    /// through, so an uncertain wait ends every numeric obligation (finding 3).
+    fn ordinary_path(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.confined.child.private_relay().is_none()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
     }
 
     fn terminate(&mut self, deadline: Option<Instant>) -> ToolResult<()> {
@@ -750,6 +763,12 @@ impl OwnedWorker {
         let limit = Instant::now() + cap;
         let end = deadline.map_or(limit, |end| end.min(limit));
         if self.poll_relay()?.is_none() {
+            if !self.signaling && self.ordinary_path() {
+                // The ordinary path abandoned its numeric obligation after a
+                // wait error: there is no descriptor to recover through, so
+                // do not signal, wait or collect by number again (finding 3).
+                return Ok(());
+            }
             signal(self);
             while self.poll_relay()?.is_none() {
                 let remaining = end.saturating_duration_since(Instant::now());
@@ -772,18 +791,33 @@ impl OwnedWorker {
     fn poll_relay(&mut self) -> ToolResult<Option<std::process::ExitStatus>> {
         match self.state {
             RelayState::Reaped(status) => return Ok(Some(status)),
+            // The obligation ended: the child is no longer ours to wait for,
+            // signal or collect, and a later poll returns at once.
+            RelayState::Settled => return Ok(None),
             RelayState::Running | RelayState::Uncertain => {}
+        }
+        // On the ordinary path a wait error is ownership uncertainty with no
+        // descriptor to recover through: never wait, signal or collect by
+        // number again (finding 3). The private path keeps recovering through
+        // the relay's descriptor in `try_wait_child`.
+        let uncertain = matches!(self.state, RelayState::Uncertain);
+        if uncertain && self.ordinary_path() {
+            return Ok(None);
         }
         let status = match self.try_wait_child() {
             Ok(status) => status,
             Err(error) => {
                 // A wait error establishes nothing about whether the private
                 // child was collected. ECHILD means the child is no longer
-                // waitable here — a competing waiter already collected it — so
-                // the obligation is settled. Any other error is ownership
-                // uncertainty: disarm numeric signaling and move to Uncertain,
-                // but keep the private descriptor collector so a later poll can
-                // still recover the status (finding 2).
+                // waitable here — a competing waiter already collected it, or
+                // the number can already name another child of this process —
+                // so the obligation ends for good (finding 3). Any other
+                // error is ownership uncertainty: disarm numeric signaling and
+                // move to Uncertain. On the private path the descriptor
+                // collector stays, so a later poll can still recover the
+                // status; the ordinary path has no descriptor, so an
+                // Uncertain worker is never polled, signalled or collected by
+                // number again.
                 self.signaling = false;
                 #[cfg(unix)]
                 let settled = matches!(
@@ -793,9 +827,11 @@ impl OwnedWorker {
                 );
                 #[cfg(not(unix))]
                 let settled = false;
-                if !settled {
-                    self.state = RelayState::Uncertain;
-                }
+                self.state = if settled {
+                    RelayState::Settled
+                } else {
+                    RelayState::Uncertain
+                };
                 return Err(error);
             }
         };
@@ -860,16 +896,22 @@ fn wait_worker_namespace(worker: &SandboxedWorkerChild, remaining: Duration) -> 
 }
 
 impl OwnedWorker {
-    fn finish_collection(&mut self, mut confirm: impl FnMut(&Self) -> std::io::Result<()>) {
+    /// Confirm collection, retrying transient confirmation errors a bounded
+    /// number of times. Returns the last failure when the retries run out, so
+    /// the caller can report it; the readers and the lease are released either
+    /// way (finding 4).
+    fn finish_collection(
+        &mut self,
+        mut confirm: impl FnMut(&Self) -> std::io::Result<()>,
+    ) -> Option<String> {
         let pending = matches!(self.poll_relay(), Ok(None));
         if pending {
             self.signal();
         }
         // A confirmation error leaves init's state unknown. Retry a bounded
         // number of times (transient errors: a namespace member still
-        // exiting), then record a permanent observation failure in the
-        // tracked state instead of holding this blocking-pool thread, the
-        // readers and the lease forever (finding 3).
+        // exiting), then return the permanent failure instead of holding this
+        // blocking-pool thread, the readers and the lease forever (finding 3).
         let mut attempts = 0;
         let mut failure = None;
         while let Err(error) = confirm(self) {
@@ -880,30 +922,33 @@ impl OwnedWorker {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        if let Some(failure) = failure {
-            self.confirmation_failure = Some(failure);
-        }
         if pending {
             let _ = self.confined.child.wait();
         }
         self.join_readers();
+        failure
     }
 }
 
 impl Drop for OwnedWorker {
     fn drop(&mut self) {
-        // Finding 3: a confirmation failure that persists is reported on the
-        // emitter instead of looping forever on this blocking-pool thread.
-        // The tracked state keeps the failure reportable; the bounded retry
-        // below covers transient errors (a namespace member still exiting).
-        self.finish_collection(|worker| {
+        // Finding 4: after the bounded retries, a persistent confirmation
+        // failure is reported here and the readers and the lease are released
+        // with init unconfirmed, instead of looping forever on this
+        // blocking-pool thread. The bounded retry covers transient errors (a
+        // namespace member still exiting).
+        if let Some(failure) = self.finish_collection(|worker| {
             #[cfg(target_os = "linux")]
             if let Some(ns) = &worker.confined.build_namespace {
                 return ns.terminate_and_wait();
             }
             let _ = worker;
             Ok(())
-        });
+        }) {
+            eprintln!(
+                "brush worker teardown: init confirmation failed after {CONFIRMATION_RETRY_LIMIT} attempts; releasing the owner with init unconfirmed: {failure}"
+            );
+        }
     }
 }
 

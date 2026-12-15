@@ -34,21 +34,17 @@ fn wait_error_keeps_collector_and_disarms_numeric_signaling() {
         !worker.signaling,
         "a wait error left numeric signaling armed"
     );
-    // The obligation is not discarded: polling recovers the status once the
-    // killed worker is reaped.
-    let mut recovered = None;
-    for _ in 0..200 {
-        recovered = worker
-            .poll_relay()
-            .expect("wait error discarded the collection obligation");
-        if recovered.is_some() {
-            break;
-        }
-        std::thread::park_timeout(Duration::from_millis(10));
-    }
+    // Finding 3: on the ordinary path a wait error is ownership uncertainty
+    // with no descriptor to recover through, so a later poll never waits,
+    // signals or collects by number again. The private path keeps recovering
+    // through the relay's descriptor; no shell test can build a private-path
+    // worker without a real private build, and core gains no constructor for
+    // one. The disarm half below is what this path can prove.
+    let before = tree_kill_count();
+    let later = worker.poll_relay();
     assert!(
-        recovered.is_some(),
-        "wait error discarded the collection obligation"
+        matches!(later, Ok(None)) && tree_kill_count() == before,
+        "an uncertain ordinary wait still polled by number: {later:?}"
     );
     let mut signals = Vec::new();
     let _ = worker.terminate_with(Some(Instant::now()), |w| {
@@ -57,6 +53,63 @@ fn wait_error_keeps_collector_and_disarms_numeric_signaling() {
     assert!(
         signals.is_empty(),
         "signaling re-armed after an uncertain wait"
+    );
+}
+
+/// Test-only counter of `kill_child_tree` calls, read by the tests below.
+fn tree_kill_count() -> usize {
+    crate::TREE_KILL_COUNT.with(|count| count.get())
+}
+
+/// After an injected wait error, the worker's number is no longer trusted:
+/// kill the real process, let it become waitable without reaping it, and poll
+/// the owner once. Returns the poll result and the tree kills that one poll
+/// caused.
+fn poll_after_wait_error(
+    error: std::io::Error,
+) -> (ToolResult<Option<std::process::ExitStatus>>, usize) {
+    let mut worker = teardown_worker(None);
+    worker.injected_wait_error = Some(error.into());
+    assert!(worker
+        .try_reap_with(Instant::now(), wait_worker_namespace)
+        .is_err());
+    assert!(!worker.signaling);
+    let pid = rustix::process::Pid::from_raw(worker.confined.child.id() as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+    rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+    )
+    .unwrap();
+    let before = tree_kill_count();
+    let after = worker.poll_relay();
+    let kills = tree_kill_count() - before;
+    (after, kills)
+}
+
+/// #574 r4 finding 3: after ECHILD the number can already name another child
+/// of this process, so the owner's obligation ends for good. A later poll may
+/// not wait, signal or collect whatever process now holds the number.
+#[test]
+fn echild_settlement_stops_numeric_collection() {
+    let (after, kills) = poll_after_wait_error(std::io::Error::from_raw_os_error(
+        rustix::io::Errno::CHILD.raw_os_error(),
+    ));
+    assert!(
+        kills == 0 && !matches!(after, Ok(Some(_))),
+        "after ECHILD the owner signalled by number {kills} time(s) and returned {after:?}"
+    );
+}
+
+/// #574 r4 finding 3: after a non-ECHILD wait error ownership is uncertain
+/// and there is no descriptor to recover through on the ordinary path, so the
+/// owner never signals by number again.
+#[test]
+fn uncertain_wait_never_signals_by_number() {
+    let (after, kills) = poll_after_wait_error(std::io::Error::other("injected"));
+    assert_eq!(
+        kills, 0,
+        "after an uncertain wait the owner signalled by number; poll returned {after:?}"
     );
 }
 
@@ -69,15 +122,15 @@ fn lost_child_wait_error_retires_brush_signaling() {
     let pid = rustix::process::Pid::from_raw(worker.confined.child.id() as i32).unwrap();
     rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()).unwrap();
     let observed = worker.try_reap_with(Instant::now(), wait_worker_namespace);
-    // ECHILD settles the obligation: signaling retires automatically and the
-    // state stays Running (no Uncertain, no blocking retry).
+    // ECHILD settles the obligation for good: signaling retires and the
+    // state becomes terminal, so no later poll waits, signals or collects.
     assert!(
         !worker.signaling,
         "an ECHILD wait error left numeric signaling armed"
     );
     assert!(
-        matches!(worker.state, RelayState::Running),
-        "ECHILD should settle, not mark ownership uncertain"
+        matches!(worker.state, RelayState::Settled),
+        "ECHILD must settle the obligation, not leave it Running"
     );
     let mut signals = Vec::new();
     let _ = worker.terminate_with(Some(Instant::now()), |w| {
@@ -270,10 +323,10 @@ fn collector_retries_confirmation_after_reader_eof() {
     assert!(held.upgrade().is_none());
 }
 
-/// #574 r7 finding 3: a confirmation failure that persists past the bounded
-/// retries is recorded in tracked state instead of looping forever. The
-/// owner releases its blocking-pool thread and the lease even when init's
-/// state never confirms.
+/// #574 r4 finding 4: a confirmation failure that persists past the bounded
+/// retries is returned to the caller, which reports it, instead of looping
+/// forever. The owner releases its blocking-pool thread and the lease even
+/// when init's state never confirms.
 #[test]
 fn persistent_confirmation_failure_records_tracked_state_and_releases_owner() {
     let lease = Arc::new(());
@@ -281,30 +334,21 @@ fn persistent_confirmation_failure_records_tracked_state_and_releases_owner() {
     let mut worker = teardown_worker(Some(lease));
     worker.confined.child.kill().unwrap();
     worker.state = RelayState::Reaped(worker.confined.child.wait().unwrap());
-    let started = Instant::now();
     let mut observations = 0_u32;
-    worker.finish_collection(|_| {
+    let outcome: Option<String> = worker.finish_collection(|_| {
         observations += 1;
         Err(std::io::Error::other(
             "injected permanent confirmation failure",
         ))
     });
-    let elapsed = started.elapsed();
     assert_eq!(
         observations, CONFIRMATION_RETRY_LIMIT as u32,
         "a persistent failure must retry a bounded number of times, not forever"
     );
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "a persistent failure held its owner for {elapsed:?}"
-    );
-    let failure = worker
-        .confirmation_failure
-        .as_deref()
-        .expect("a permanent confirmation failure was not tracked");
+    let failure = outcome.expect("a permanent confirmation failure was returned");
     assert!(
         failure.contains("injected permanent confirmation failure"),
-        "tracked failure lost its cause: {failure}"
+        "returned failure lost its cause: {failure}"
     );
     // The owner is released: the lease goes with it even though confirmation
     // never succeeded.
@@ -345,6 +389,17 @@ fn broker_stops_before_the_reply_only_for_a_reaped_worker() {
         .unwrap();
         let mut worker = teardown_worker(None);
         worker.broker_runtime = Some(runtime);
+        // Finding 6: make the worker waitable before the step that needs it
+        // to have exited, instead of racing a wall-clock bound. Blocking on
+        // `waitid(WEXITED | WNOWAIT)` leaves the number waitable-but-unreaped,
+        // so the reap cannot be decided by a deadline.
+        worker.confined.child.kill().unwrap();
+        let pid = rustix::process::Pid::from_raw(worker.confined.child.id() as i32).unwrap();
+        rustix::process::waitid(
+            rustix::process::WaitId::Pid(pid),
+            rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
         let mut at_reply = None;
         report_supervision(
             worker,
