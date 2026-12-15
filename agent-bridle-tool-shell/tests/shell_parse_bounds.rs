@@ -193,9 +193,9 @@ fn verdict_in_child(name: &str, count: usize) -> String {
 /// Before this fix most of these sources overflowed the stack and aborted
 /// the process, at the size bound and well short of it: 200 commented `$(`
 /// in a here-document, 200 `( ` before a 200-pattern `case`, or 300 `!` in
-/// an index on a 2 MiB stack. Each shape runs twice: filling the size bound,
-/// and holding as many nesting drivers as the budget admits, the deepest
-/// parse the inspector still runs.
+/// an index, on a 2 MiB stack in a debug build. Each shape runs twice:
+/// filling the size bound, and holding as many nesting drivers as the budget
+/// admits, the deepest parse the inspector still runs.
 #[test]
 fn every_source_within_the_bounds_parses_without_aborting() {
     for name in SHAPES {
@@ -264,7 +264,7 @@ fn open_groups_are_refused_before_parsing() {
 /// brush-parser parses a `case` item's body twice when the item ends in
 /// nothing (no `;;`, legal sh) or anything inside it fails, so each nesting
 /// level doubles the work: the shape below at depth 24 took about 53 s in a
-/// release build, inside every other bound.
+/// release build, inside every bound but the two case bounds.
 #[test]
 fn nested_cases_are_refused_before_parsing() {
     let open = |count: usize| format!("{}x", "case x in x) ".repeat(count));
@@ -288,6 +288,11 @@ fn nested_cases_are_refused_before_parsing() {
     // The `(x)` pattern spelling counts.
     refused(
         &format!("{}x", "case x in (x) ".repeat(5)),
+        "more than 4 nested `case`",
+    );
+    // A `case W in` among a command's arguments counts as an open case too.
+    refused(
+        &format!("echo {}", "case x in ".repeat(5)),
         "more than 4 nested `case`",
     );
     // `: esac` is not command position and closes nothing, so a counter that

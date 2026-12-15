@@ -60,11 +60,12 @@ const MAX_OPEN_GROUPS: usize = 8;
 /// ×26 over 60 s, far inside the size bound. At that bound, four nested cases
 /// and four open `(` took up to 0.46 s in a release build (3.2 s in a debug
 /// build), and each one more doubles it.
-/// A `case` word opens a case where a case command can start — a word, then
-/// `in`, with newlines allowed between — and [`esac_closes_case`] says which
-/// `esac` closes one. A source holding more than this many open cases is
-/// refused before it is parsed, and open cases plus open `(` stay within
-/// [`MAX_OPEN_GROUPS`].
+/// A `case` word followed by a word and then `in`, with newlines allowed
+/// between, opens a case wherever it stands, an argument included. That can
+/// only over-count: it may refuse a source, never admit one.
+/// [`esac_closes_case`] says which `esac` closes one. A source holding more
+/// than this many open cases is refused before it is parsed, and open cases
+/// plus open `(` stay within [`MAX_OPEN_GROUPS`].
 const MAX_OPEN_CASES: usize = 4;
 
 /// Each parse runs on a thread of its own with this much stack. A stack
@@ -469,10 +470,11 @@ pub(crate) fn ensure_nesting_is_bounded(
             }
             Token::Word(text, _) if !is_here_document_body(&tokens, position) => {
                 ensure_index_nesting_is_bounded(text)?;
-                // A `case` word opens a case command only where one can start:
-                // a word follows it, then `in`, after any newlines. Argument-
-                // position `case` words (as `echo case` or a driver-budget
-                // probe) open nothing.
+                // A `case` word followed by a word and then `in`, after any
+                // newlines, opens a case wherever it stands, an argument
+                // included. That can only over-count: it may refuse a source,
+                // never admit one. A `case` with no such `in` (`echo case`, a
+                // driver-budget probe) opens nothing.
                 if text == "case" && matches!(tokens.get(position + 1), Some(Token::Word(_, _))) {
                     let keyword = tokens[position + 2..]
                         .iter()
