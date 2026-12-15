@@ -303,6 +303,13 @@ fn a_refused_kill_after_acceptance_returns_rather_than_waits() {
     run_case("exit-kill-refused");
 }
 
+/// An acceptance the relay never received is cancelled, so the relay
+/// collects its members and confirms that before the launcher returns.
+#[test]
+fn an_undelivered_acceptance_still_cancels() {
+    run_case("accept-send-refused");
+}
+
 /// Acceptance returns the relay's own pidfd. Once another waiter collects
 /// the relay, a signal through it fails rather than following the number.
 #[test]
@@ -515,6 +522,7 @@ fn fixture() {
             | "exit-check-refused"
             | "kill-pidfd-only-refused"
             | "exit-kill-refused"
+            | "accept-send-refused"
             | "lost-after-acceptance" => "cat",
             "fast-exec" | "before-exec" | "lost-during-validation" => "echo",
             _ => "true",
@@ -670,6 +678,7 @@ fn fixture() {
                     | "exit-check-refused"
                     | "kill-pidfd-only-refused"
                     | "exit-kill-refused"
+                    | "accept-send-refused"
                     | "lost-after-acceptance"
                     | "fast-exec"
             ) {
@@ -927,6 +936,32 @@ fn fixture() {
             while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
             libc::alarm(0);
             assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            return;
+        }
+        if case == "accept-send-refused" {
+            let mut child = result.unwrap();
+            let input = child.stdin.take();
+            let mut byte = [0];
+            (&entered).read_exact(&mut byte).unwrap();
+            // Hang guard: a relay that took the acceptance runs until the
+            // payload's input closes.
+            libc::alarm(30);
+            // The acceptance byte cannot be sent; a shutdown still cancels.
+            let refused = receiver.accept_release(child, |_, _| {
+                refuse(libc::SYS_sendto, Vec::new());
+                Ok(())
+            });
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            let errno = io::Error::last_os_error().raw_os_error();
+            drop(input);
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            libc::alarm(0);
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            assert_eq!(
+                (remaining, errno),
+                (-1, Some(libc::ECHILD)),
+                "an undelivered acceptance was not cancelled"
+            );
             return;
         }
         if case == "lost-after-acceptance" {
