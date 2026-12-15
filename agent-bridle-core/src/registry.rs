@@ -219,7 +219,7 @@ struct StepUp {
 /// A catalog of tools that dispatches through the leash.
 ///
 /// Each [`Registry::dispatch`] looks up the named tool, has a fresh [`Gate`]
-/// authorize it against the supplied grant (the single mint site), then runs
+/// (the single mint site) authorize it against the supplied grant, then runs
 /// it. A registry has no ambient authority of its own — all authority flows in
 /// per-dispatch as the `granted` caveats.
 pub struct Registry {

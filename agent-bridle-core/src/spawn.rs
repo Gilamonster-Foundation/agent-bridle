@@ -789,11 +789,11 @@ pub enum ConfinedStdio {
     /// required. It cannot be an ongoing XPC-style network deputy because the
     /// protocol riding it has no worker→host request at all, let alone one
     /// that performs I/O. A worker configured for endpoint delegation uses
-    /// [`Self::Other`] instead (ADR 0015 E9). Constructible only by the private
-    /// spawn-supported path and handle constructor
-    /// (private to this module, round-2 review item 3 — narrower than merely
-    /// crate-private), so no other caller, in this crate or outside it, can
-    /// claim this credit for an arbitrary fd.
+    /// [`Self::Other`] instead (ADR 0015 E9). Constructible only by
+    /// [`SandboxedWorker`]'s private spawn path and handle constructor
+    /// (private to this module — narrower than merely crate-private), so no
+    /// other caller, in this crate or outside it, can claim this credit for an
+    /// arbitrary fd.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     WorkerControl(WorkerControlHandle),
     /// A fresh worker output endpoint (ADR 0015 amendment E8): on Linux one

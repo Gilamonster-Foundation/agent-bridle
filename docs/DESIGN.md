@@ -25,12 +25,15 @@ unless `required ⊑ granted` under the meet-semilattice. The confused-deputy ga
 Two grafted ideas make the leash structural rather than conventional:
 
 1. **`ToolContext` is a mint-token.** Its fields are private and it is
-   constructible **only** inside `bridle-core`'s `Gate::authorize()`. A `Tool`
-   receives a `ToolContext` to do anything. Therefore the only path to running a
-   tool is `dispatch → gate.authorize → ToolContext`; a tool *cannot* run
-   without having passed the leash. Enforcement by construction.
+   constructible **only** inside `bridle-core`'s `Gate`: by `Gate::authorize()`,
+   or on the step-up path by `Gate::evaluate()` and
+   `Gate::authorize_with_discharge()` (ADR 0007). A `Tool` receives a
+   `ToolContext` to do anything. Therefore every path to running a tool passes
+   the gate (for example `dispatch → gate.authorize → ToolContext`, or step-up's
+   `evaluate → obtain → authorize_with_discharge`); a tool *cannot* run without
+   having passed the leash. Enforcement by construction.
 
-2. **Effective authority = `granted.meet(declared.required)`.** `authorize()`
+2. **Effective authority = `granted.meet(declared.required)`.** The gate
    hands the tool the *meet* of what the session was granted and what the tool
    declared it needs — least-authority by construction. `meet` is a
    property-tested law (`meet_never_amplifies`), so this is provably safe.
@@ -53,9 +56,10 @@ impl Gate {
         -> Result<ToolContext, ToolError> {
         if !tool.required().leq(granted) { return Err(ToolError::Denied(/*…*/)); }
         let effective = granted.meet(&tool.required());      // least authority
-        self.budget.charge_one()?;                           // max_calls
         self.check_generation(granted)?;                     // valid_for_generation
-        Ok(ToolContext::mint(effective, self.sandbox_kind))  // ONLY mint site
+        self.budget.charge_one()?;                           // max_calls
+        // Mint, as step-up's `evaluate` and `authorize_with_discharge` also do.
+        Ok(ToolContext::mint(effective, self.sandbox_kind))
     }
 }
 ```

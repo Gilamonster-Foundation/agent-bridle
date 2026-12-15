@@ -168,7 +168,8 @@ mod tests {
     /// The mint-token is un-constructible outside this crate.
     ///
     /// `ToolContext` exposes no public constructor and no public fields. The
-    /// `compile_fail` doctest below proves a downstream crate cannot forge one;
+    /// `compile_fail` doctests on `ToolContext` prove a downstream crate cannot
+    /// forge one;
     /// here we assert the *only* way to get one is through the gate, and that
     /// what it carries is the meet (≤ granted).
     #[test]
@@ -185,29 +186,6 @@ mod tests {
         // The default `required()` is top, so effective == granted here.
         assert_eq!(*cx.caveats(), granted);
     }
-
-    /// `ToolContext` cannot be constructed outside `agent-bridle-core`: it has
-    /// no public constructor and no public fields, so a downstream caller has
-    /// no syntax to make one. (Doctest crates are treated as external, so this
-    /// proves the cross-crate boundary.)
-    ///
-    /// ```compile_fail
-    /// use agent_bridle_core::{AxisEnforcement, ToolContext};
-    /// // No public constructor:
-    /// let _ = ToolContext::mint(agent_bridle_core::Caveats::top(),
-    ///     agent_bridle_core::SandboxKind::None, AxisEnforcement::Advisory);
-    /// ```
-    ///
-    /// ```compile_fail
-    /// use agent_bridle_core::{AxisEnforcement, Caveats, SandboxKind, ToolContext};
-    /// // No public fields, no struct literal possible:
-    /// let _ = ToolContext {
-    ///     effective: Caveats::top(),
-    ///     sandbox_kind: SandboxKind::None,
-    ///     strength_floor: AxisEnforcement::Advisory,
-    /// };
-    /// ```
-    fn _mint_token_is_unconstructible_doctests() {}
 }
 
 // Model: gpt-6-astra | Harness: Codex 0.153.4 | Operator: Shawn Hartsock | Time: 22:29 UTC | Date: 2026-09-12

@@ -36,9 +36,9 @@ requests after bootstrap. On Seatbelt this removes audited
 stdio credit for the network witness (ADR 0015 E9).
 
 The non-bypassable invariant: a `Tool` can only act through a `ToolContext`,
-and a `ToolContext` can only be minted inside `Gate::authorize`. The tool
-receives the *meet* of granted-and-required authority — least authority by
-construction.
+and a `ToolContext` can only be minted inside the `Gate`: by `Gate::authorize`,
+`Gate::evaluate` or `Gate::authorize_with_discharge`. The tool receives the
+*meet* of granted-and-required authority — least authority by construction.
 
 - `Tool` / `Registry` — declare required `Caveats`, dispatch through the gate;
   `Registry::dispatch_with_strength_floor` binds a host-approved confinement

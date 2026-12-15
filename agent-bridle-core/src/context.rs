@@ -26,6 +26,29 @@ use crate::{Caveats, EnforcementFloor, SandboxKind, Scope, ToolError, ToolResult
 /// called only by [`crate::Gate::authorize`], [`crate::Gate::evaluate`] and
 /// [`crate::Gate::authorize_with_discharge`]. There is intentionally no public
 /// constructor and no `pub` field — that un-forgeability is the enforcement.
+///
+/// A crate that depends on this one has no syntax to make one. Doctests compile
+/// as such a crate, so neither of these compiles:
+///
+/// ```compile_fail
+/// use agent_bridle_core::{Caveats, EnforcementFloor, SandboxKind, ToolContext};
+/// // No public constructor:
+/// let _ = ToolContext::mint(
+///     Caveats::top(),
+///     SandboxKind::None,
+///     EnforcementFloor::DEFAULT,
+/// );
+/// ```
+///
+/// ```compile_fail
+/// use agent_bridle_core::{Caveats, EnforcementFloor, SandboxKind, ToolContext};
+/// // No public fields, so no struct literal:
+/// let _ = ToolContext {
+///     effective: Caveats::top(),
+///     sandbox_kind: SandboxKind::None,
+///     strength_floor: EnforcementFloor::DEFAULT,
+/// };
+/// ```
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     // PRIVATE. Do not add `pub`. Do not add a public constructor.
