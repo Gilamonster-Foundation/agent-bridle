@@ -1,9 +1,10 @@
 # Security Policy
 
 `agent-bridle` is the capability-enforcement **leash** for agent tools: a tool can
-act only through a `ToolContext` minted inside `Gate::authorize`, and receives the
-*meet* of granted-and-required authority (least authority by construction). Because
-it is a security boundary, correctness and privacy are enforced in CI.
+act only through a `ToolContext` minted inside the `Gate` (by `authorize`,
+`evaluate` or `authorize_with_discharge`), and receives the *meet* of
+granted-and-required authority (least authority by construction). Because it is a
+security boundary, correctness and privacy are enforced in CI.
 
 ## Reporting a vulnerability
 

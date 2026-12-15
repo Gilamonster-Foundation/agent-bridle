@@ -23,8 +23,9 @@ confused-deputy gap (an LLM picking tool arguments while holding full ambient
 authority) is closed **structurally**, not by prompt hygiene:
 
 - A `ToolContext` is a **mint-token**: its fields are private and it is
-  constructible *only* inside `Gate::authorize`. A `Tool` cannot run without one,
-  so the only path to running a tool runs through the leash.
+  constructible *only* inside the `Gate`: by `Gate::authorize`, `Gate::evaluate`
+  or `Gate::authorize_with_discharge`. A `Tool` cannot run without one, so the
+  only path to running a tool runs through the leash.
 - Effective authority is `granted.meet(tool.required())` — provably
   non-amplifying (the lattice law is property-tested upstream).
 
