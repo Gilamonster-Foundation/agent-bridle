@@ -33,9 +33,9 @@ use crate::shell_inspect::{
 /// parsing. Otherwise malformed Brush syntax returns the normal parse error,
 /// and a source that panics the parser returns an error. After the parse,
 /// a source that is not one simple command in the foreground (two commands
-/// or lines, a pipeline, `&&`, `||`, `&`, `!`, `time`, a compound command,
-/// a function definition or `coproc`) returns `Ok(None)` before any word
-/// is read. Otherwise the command is read from its start, and the first
+/// on one line or two, a pipeline, `&&`, `||`, `&`, `!`, `time`, a compound
+/// command, a function definition or `coproc`) returns `Ok(None)` before any
+/// word is read. Otherwise the command is read from its start, and the first
 /// word or form that keeps the ordinary route or panics the parser decides:
 /// an assignment, a redirect, a process substitution, a dynamic word, a
 /// root that is relative or has a `..` component, or a word past its own
