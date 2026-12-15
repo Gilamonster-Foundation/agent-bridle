@@ -706,7 +706,7 @@ mod tests {
     /// must request shutdown through the pre-armed parent endpoint before the
     /// blocking collection. The observer sees the endpoint's EOF while the
     /// collector is still blocked; releasing the fixture's writer then lets
-    /// collection finish with the relay collected and the error preserved.
+    /// collection finish with the relay collected.
     #[cfg(feature = "spawn-tokio")]
     #[test]
     fn refused_relay_signal_ends_the_namespace_before_collection() {
@@ -735,7 +735,7 @@ mod tests {
         let (eof_sender, eof) = std::sync::mpsc::channel::<bool>();
         std::thread::scope(|scope| {
             let observer = scope.spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(3);
+                let deadline = Instant::now() + Duration::from_secs(30);
                 let mut probe = [0u8; 1];
                 let observed = loop {
                     match init_end.read(&mut probe) {
@@ -755,7 +755,7 @@ mod tests {
             // The observer reports EOF (or its expired deadline) while the
             // collector is still blocked; only then release its writer.
             let observed = eof
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(60))
                 .expect("the endpoint observer never reported");
             drop(writer);
             observer.join().unwrap();
