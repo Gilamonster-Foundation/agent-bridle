@@ -66,6 +66,19 @@ fn refuse_pidfd_waits() {
     );
 }
 
+/// This thread's blocking `waitid` on a pidfd fails with EACCES; a `WNOHANG`
+/// check and `waitpid` still work.
+fn refuse_blocking_pidfd_waits() {
+    let condition =
+        |arg, op, value| SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value).unwrap();
+    let pidfd = condition(0, SeccompCmpOp::Eq, libc::P_PIDFD as u64);
+    let blocking = condition(3, SeccompCmpOp::MaskedEq(libc::WNOHANG as u64), 0);
+    refuse(
+        libc::SYS_waitid,
+        vec![SeccompRule::new(vec![pidfd, blocking]).unwrap()],
+    );
+}
+
 #[test]
 fn failed_startup_send_refuses_spawn_and_collects_both_children() {
     run_case("send");
@@ -236,6 +249,14 @@ fn an_exited_relay_without_a_receipt_is_refused() {
 #[test]
 fn a_refused_pidfd_wait_still_collects_the_relay() {
     run_case("pidfd-wait-refused");
+}
+
+/// A relay that stops the build is still collected when the launcher's
+/// blocking pidfd wait is refused, and the caller gets the hardening
+/// diagnostic.
+#[test]
+fn a_refused_pidfd_wait_still_collects_a_relay_that_stopped_the_build() {
+    run_case("harden-wait-refused");
 }
 
 /// A launcher that may not shut down its endpoint still cancels the relay,
@@ -541,7 +562,7 @@ fn fixture() {
                             flags,
                         ))?;
                     }
-                    if mode == "harden" {
+                    if matches!(mode, "harden" | "harden-wait-refused") {
                         return Err(io::Error::from_raw_os_error(libc::EACCES));
                     }
                     check(disposition(libc::SIGCHLD, libc::SIG_DFL))?;
@@ -744,6 +765,24 @@ fn fixture() {
                 (remaining, errno),
                 (-1, Some(libc::ECHILD)),
                 "a refused pidfd wait left the relay uncollected"
+            );
+            return;
+        }
+        if case == "harden-wait-refused" {
+            let child = result.unwrap();
+            refuse_blocking_pidfd_waits();
+            let refused = receiver.accept_release(child, |_, _| Ok(()));
+            let remaining = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+            let errno = io::Error::last_os_error().raw_os_error();
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            assert_eq!(
+                refused.err().map(|e| e.to_string()).as_deref(),
+                Some("Build supervisor could not be confined; build stopped.")
+            );
+            assert_eq!(
+                (remaining, errno),
+                (-1, Some(libc::ECHILD)),
+                "a refused pidfd wait left a relay that stopped the build uncollected"
             );
             return;
         }
