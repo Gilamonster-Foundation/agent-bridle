@@ -146,7 +146,10 @@ impl StartupReport {
                 with_waitable_relay(&fd, || {
                     // The relay may already have collected a fast payload.
                     match unsafe { send_byte(self.control.as_raw_fd(), ACCEPTED) } {
-                        Ok(()) => Ok(members),
+                        Ok(()) if !exited(&fd)? => Ok(members),
+                        // A fork alias can take the byte after the relay is
+                        // gone, so an exited relay must show its receipt.
+                        Ok(()) => Self::confirm_collection(&self.control, pid).map(|()| members),
                         Err(e)
                             if matches!(e.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) =>
                         {
@@ -262,6 +265,25 @@ pub(super) fn with_waitable_relay<T>(
         libc::WNOWAIT | libc::WNOHANG,
     )?;
     use_handle()
+}
+
+/// Whether the relay has exited, collected or not: its pidfd polls readable.
+fn exited(pidfd: &OwnedFd) -> io::Result<bool> {
+    let mut fds = [libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    loop {
+        // SAFETY: the descriptor and its poll slot live across poll.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) } >= 0 {
+            return Ok(fds[0].revents & libc::POLLIN != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 enum Decision {

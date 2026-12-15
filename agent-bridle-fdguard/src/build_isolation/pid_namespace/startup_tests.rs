@@ -190,6 +190,13 @@ fn panicking_validator_still_collects_the_relay() {
     run_case("panic");
 }
 
+/// A relay that released and then exited without its receipt is refused,
+/// even when a fork alias of its endpoint takes the acceptance byte.
+#[test]
+fn an_exited_relay_without_a_receipt_is_refused() {
+    run_case("dead-after-release");
+}
+
 /// Refusal relinquishes the caller's Child even when raw waitid collected the relay.
 #[test]
 fn public_refusal_returns_no_reaped_child() {
@@ -346,7 +353,7 @@ fn fixture() {
         }
         let control_probe = matches!(
             case.as_str(),
-            "before-exec" | "fast-exec" | "lost-during-validation"
+            "before-exec" | "fast-exec" | "lost-during-validation" | "dead-after-release"
         )
         .then(|| sender.control.try_clone().unwrap());
         let mut cmd = Command::new(match case.as_str() {
@@ -440,7 +447,11 @@ fn fixture() {
                     if mode == "relay-loss" {
                         libc::_exit(23);
                     }
-                    send_byte(status, startup::RELEASED)
+                    send_byte(status, startup::RELEASED)?;
+                    if mode == "dead-after-release" {
+                        libc::_exit(24);
+                    }
+                    Ok(())
                 },
                 |fd, sig| {
                     if sig == libc::SIGKILL && fd == payload_handle.get() {
@@ -576,6 +587,21 @@ fn fixture() {
             } else {
                 accepted.unwrap().0.wait().unwrap();
             }
+            return;
+        }
+        if case == "dead-after-release" {
+            let child = result.unwrap();
+            let mut info = std::mem::zeroed();
+            check(libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            ))
+            .unwrap();
+            let accepted = receiver.accept_release(child, |_, _| Ok(()));
+            while libc::waitpid(-1, std::ptr::null_mut(), 0) > 0 {}
+            assert!(accepted.is_err(), "accepted a relay that left no receipt");
             return;
         }
         if case == "panic" {
