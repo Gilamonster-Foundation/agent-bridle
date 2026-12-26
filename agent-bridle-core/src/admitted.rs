@@ -10,7 +10,8 @@
 //!
 //! * [`RuntimeClosure`] — the **explicit, minimal, harness-disjoint** ledger of
 //!   authority the harness legitimately adds beyond the delegated grant (the
-//!   trusted-worker executable, and read-only directories of its aliases).
+//!   trusted-worker executable, read-only directories of its aliases and the
+//!   macOS broker's per-worker Mach receipt service).
 //!   Anything the mechanism will be asked to permit that is not in the
 //!   delegated caveats MUST be declared here; there is no other door.
 //! * [`AdmittedFence`] — the one admission object. [`AdmittedFence::admit`]
@@ -102,6 +103,9 @@ pub(crate) fn closure_is_harness_disjoint(closure: &ResolvedAuthority, markers: 
 pub struct RuntimeClosure {
     exec: BTreeSet<String>,
     fs_read: BTreeSet<String>,
+    /// Only the fixed worker can declare a fresh receipt service.
+    #[cfg(target_os = "macos")]
+    broker: Option<String>,
     /// The harness-private markers entries are checked against (#500).
     harness_private: Vec<String>,
 }
@@ -127,6 +131,8 @@ impl RuntimeClosure {
         Self {
             exec: BTreeSet::new(),
             fs_read: BTreeSet::new(),
+            #[cfg(target_os = "macos")]
+            broker: None,
             harness_private: policy.harness_private_markers.resolve(),
         }
     }
@@ -160,9 +166,22 @@ impl RuntimeClosure {
         Ok(self)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_broker(mut self, locator: [u8; 16]) -> Self {
+        self.broker = Some(format!(
+            "org.gilamonster.bridle.{:032x}",
+            u128::from_be_bytes(locator)
+        ));
+        self
+    }
+
     /// Whether this closure declares nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.broker.is_some() {
+            return false;
+        }
         self.exec.is_empty() && self.fs_read.is_empty()
     }
 }
@@ -318,6 +337,12 @@ impl AdmittedFence {
         if let Scope::Only(paths) = &mut mechanism_caveats.fs_read {
             paths.extend(closure.fs_read.iter().cloned());
         }
+        // The worker gets exactly one lookup for its invocation. Keep it in
+        // both the applied profile and the addressed fence, never in its grant.
+        #[cfg(target_os = "macos")]
+        if let (Some(service), Scope::Only(names)) = (&closure.broker, &mut mechanism_caveats.net) {
+            names.insert(format!("{}{service}", crate::MACH_GRANT_PREFIX));
+        }
 
         // The backend's conservative projection of what it will ACTUALLY install
         // for these mechanism caveats (ruleset grain), plus the harness-added
@@ -327,6 +352,12 @@ impl AdmittedFence {
         // masks, path/symlink interpretation, aliases and deputies still need the
         // CompiledFence + AppliedFenceEvidence / native-hostile-test layer.)
         let mut projection = project(&mechanism_caveats);
+        #[cfg(target_os = "macos")]
+        if let Some(service) = &closure.broker {
+            projection.runtime_closure.net = projection.runtime_closure.net.union(
+                &ResolvedScope::class(crate::seatbelt_mach_service_class(service)),
+            );
+        }
         // These explicitly validated read operands are part of the authorized
         // closure even when the backend itself adds no filesystem substrate.
         projection.runtime_closure.fs_read = projection
@@ -503,6 +534,46 @@ mod tests {
 
     fn empty_closure_ledger() -> RuntimeClosure {
         RuntimeClosure::empty()
+    }
+
+    /// The real Seatbelt round trip in brush_real grounds this projection.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn broker_lookup_is_exact_and_bound_to_the_fence() {
+        let delegated = Caveats {
+            net: Scope::none(),
+            ..Caveats::top()
+        };
+        let admit = |locator, extra| {
+            let closure = RuntimeClosure::empty().with_broker(locator);
+            assert!(!closure.is_empty());
+            AdmittedFence::admit(
+                &delegated,
+                closure,
+                mechanism_none(),
+                advisory_floor(),
+                |applied| {
+                    let names = crate::mach_service_grants(applied).unwrap();
+                    assert_eq!(names.len(), 1);
+                    assert_eq!(applied.net, Scope::only([format!("mach:{}", names[0])]));
+                    let mut projection = identity_projection(&delegated);
+                    projection.resolved.net =
+                        ResolvedScope::class(crate::seatbelt_mach_service_class(&names[0]));
+                    if extra {
+                        projection.resolved.net = projection.resolved.net.union(
+                            &ResolvedScope::class(crate::seatbelt_mach_service_class("unrelated")),
+                        );
+                    }
+                    projection
+                },
+            )
+        };
+        let first = admit([1; 16], false).unwrap();
+        let second = admit([2; 16], false).unwrap();
+        assert_ne!(first.fence_id(), second.fence_id());
+        assert!(first.verify_applied(second.mechanism_caveats()).is_err());
+        assert!(admit([1; 16], true).is_err());
+        assert_eq!(delegated.net, Scope::none());
     }
 
     #[test]

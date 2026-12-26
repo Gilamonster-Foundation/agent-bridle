@@ -219,6 +219,8 @@ mod beneath;
 pub use beneath::{is_resolution_refusal, GrantedRoot, RootIdentity};
 
 #[cfg(target_os = "macos")]
+pub mod mach_receipt;
+#[cfg(target_os = "macos")]
 mod socket_info;
 #[cfg(target_os = "macos")]
 pub use socket_info::{socket_send_capacity, SocketSendCapacity};

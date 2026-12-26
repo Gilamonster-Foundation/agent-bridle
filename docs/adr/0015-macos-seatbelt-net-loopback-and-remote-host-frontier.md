@@ -1,6 +1,6 @@
 # ADR 0015 — macOS Seatbelt net axis: loopback kernel-confinement + the remote-host allow-list frontier
 
-- Status: **Partially superseded (2026-08-11); amended E5 (2026-09-28), E6 (2026-09-29), E7 (2026-10-02), E8 (2026-12-12), E9 (2026-12-13)** — the
+- Status: **Partially superseded (2026-08-11), amended E5 (2026-09-28), E6 (2026-09-29), E7 (2026-10-02), E8 (2026-12-12), E9 (2026-12-13), E10 (2026-12-26)** — the
   SBPL direct-socket findings remain valid, but every claim below that a
   restricted Seatbelt net scope is a complete `Kernel` witness or is admissible
   is superseded by the E4 ruling in this document. The E4 ambient Mach
@@ -434,6 +434,40 @@ attach on a payload-only spawn before writing any authority bytes.
 On an opted-in worker, `send_payload_with_control_channel` can send one
 connected stream before the ACK. The caller owns the peer and must disable
 it after an unsuccessful exchange. E8 still governs the output channels.
+
+## Amendment E10 — scoped Brush command broker (2026-12-26, #591)
+
+A socket can be shared after its owner starts a handshake. macOS socket peer
+credentials alone cannot attribute the subsequent request to that owner.
+Brush therefore requires a Mach receipt for every worker and helper request.
+
+1. Before spawning the fixed worker, core chooses a fresh 128-bit locator.
+   Under a restricted network grant the applied profile and the admitted fence
+   include one exact Mach service lookup in the runtime closure. The delegated
+   caveats stay unchanged. The locator grants no authority.
+2. After the worker hello, core creates a fresh socket pair and shuts down
+   writes on the supervisor end. Only this worker mode can receive the other
+   end. The host cannot substitute a connected descriptor. This carrier lets
+   the worker offer fresh RPC sockets to the broker. Generic caller-supplied
+   endpoints still require E9 and lose audited stdin credit.
+3. The host verifies the canonical frame and challenge before registering a
+   waiter for its CID. The client sends its own computed CID in a single Mach
+   message. The kernel appends the audit trailer. The host checks the sender
+   PID, effective UID and live process incarnation, then resamples the peer's
+   image, parent and birth before dispatch. Each waiter belongs to one bounded
+   request. Unmatched receipts are discarded. A different sender, cancellation
+   or timeout prevents dispatch.
+4. The kernel network witness covers the worker's own network access. The
+   broker is a trusted host service. Its policy must separately authorize any
+   host action on the supplied data. It cannot infer permission from a valid
+   receipt. If dynamic bootstrap registration is unavailable the invocation
+   fails closed. The receiver uses macOS 11's `proc_pidpath_audittoken`.
+
+`brush_real` checks an offline worker, registered command and replying helper,
+including a denied TCP bind. `broker_transport_real` hands a second live
+process the same socket after the initial identity exchange. That process
+writes the request and supplies its correct CID. Both worker and helper paths
+refuse the receipt before invoking the callback.
 
 ## Question
 

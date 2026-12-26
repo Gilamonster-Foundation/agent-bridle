@@ -6,8 +6,23 @@ use agent_bridle_tool_shell::{
 use std::sync::{Arc, Mutex};
 
 const ENDPOINT: i32 = 7;
+// On macOS /bin/sh execs another image. Keep the registered parent stable.
+const SHELL: &str = if cfg!(target_os = "macos") {
+    "/bin/bash"
+} else {
+    "/bin/sh"
+};
 
 pub(super) fn helper() {
+    // Ground the net:none envelope in the very helper that uses the receipt
+    // service. It must still be unable to open a local TCP listener.
+    #[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+    assert_eq!(
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
     let mut client = BrokerClient::from_delegated_fd(ENDPOINT).unwrap();
     let reply = client.request(b"question").unwrap();
     print!("{}", std::str::from_utf8(&reply).unwrap());
@@ -30,7 +45,7 @@ impl Drop for Policy {
 impl BrokerSession for Policy {
     fn on_spawn(&self, process: &BrokerProcess, control: &BrokerControl) -> ToolResult<()> {
         control.check()?;
-        assert_eq!(process.executable, std::fs::canonicalize("/bin/sh")?);
+        assert_eq!(process.executable, std::fs::canonicalize(SHELL)?);
         self.0.lock().unwrap().child = Some(process.process_id);
         Ok(())
     }
@@ -56,12 +71,16 @@ impl CommandBroker for Prepare {
     fn prepare(
         &self,
         command: &BrokerCommand,
-        _: &ToolContext,
+        context: &ToolContext,
         control: &BrokerControl,
     ) -> ToolResult<Option<PreparedBrokerCommand>> {
+        #[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+        assert_eq!(context.caveats().net, Scope::none());
+        #[cfg(not(all(target_os = "macos", feature = "macos-seatbelt")))]
+        let _ = context;
         assert_eq!(
             std::fs::canonicalize(&command.program)?,
-            std::fs::canonicalize("/bin/sh")?
+            std::fs::canonicalize(SHELL)?
         );
         assert_eq!(command.args.last().unwrap(), "exit 7");
         self.0.lock().unwrap().prepared = true;
@@ -121,7 +140,10 @@ pub(super) async fn fast_exiting_command_reports_its_exit_code() {
         let tool = BrushShellTool::new().with_command_broker(Arc::new(FastPrepare));
         let context = Gate::new(0).authorize(&tool, &Caveats::top()).unwrap();
         let result = tool
-            .invoke(serde_json::json!({"cmd": "/bin/sh -c 'exit 7'"}), &context)
+            .invoke(
+                serde_json::json!({"cmd": format!("{SHELL} -c 'exit 7'")}),
+                &context,
+            )
             .await
             .unwrap_or_else(|error| panic!("fast-exit run {attempt}/20 failed: {error}"));
         assert_eq!(
@@ -131,22 +153,30 @@ pub(super) async fn fast_exiting_command_reports_its_exit_code() {
     }
 }
 
-/// Exercise the public builder through both outcomes of final authorization.
+/// Ground the mocked broker lifecycle in a real worker, command and helper.
+/// The macOS commit path needs an offline Seatbelt worker, even for "allow".
 pub(super) async fn exercise() {
     for allowed in [true, false] {
         let observed = Arc::new(Mutex::new(Observed::default()));
         let tool = BrushShellTool::new().with_command_broker(Arc::new(Prepare(observed.clone())));
         let grant = Caveats {
             exec: if allowed { Scope::All } else { Scope::none() },
+            #[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+            net: Scope::none(),
             ..Caveats::top()
         };
         let context = Gate::new(0).authorize(&tool, &grant).unwrap();
         let result = tool
-            .invoke(serde_json::json!({"cmd": "/bin/sh -c 'exit 7'"}), &context)
+            .invoke(
+                serde_json::json!({"cmd": format!("{SHELL} -c 'exit 7'")}),
+                &context,
+            )
             .await
             .unwrap();
         let observed = observed.lock().unwrap();
         assert!(observed.prepared, "{result}");
+        #[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+        assert_eq!(result["enforcement"]["net"], "kernel", "{result}");
         if allowed {
             assert_eq!(result["exit_code"], 0, "{result}");
             assert_eq!(result["stdout"], "broker reply", "{result}");
@@ -163,9 +193,9 @@ pub(super) async fn exercise() {
 }
 
 /// A broker that declares a read-only resource directory.
-#[cfg(feature = "linux-landlock")]
+#[cfg(all(target_os = "linux", feature = "linux-landlock"))]
 struct ResourcePrepare(std::path::PathBuf);
-#[cfg(feature = "linux-landlock")]
+#[cfg(all(target_os = "linux", feature = "linux-landlock"))]
 impl CommandBroker for ResourcePrepare {
     fn read_only_resources(&self, _: &ToolContext) -> ToolResult<Vec<std::path::PathBuf>> {
         Ok(vec![self.0.clone()])
@@ -185,7 +215,7 @@ impl CommandBroker for ResourcePrepare {
 /// the worker image) and only under bounded write authority. With `fs_read`
 /// leaving out `/var`, the worker lists a declared directory in `/var/tmp` but
 /// not its undeclared sibling. A restricted `fs_read` needs Landlock.
-#[cfg(feature = "linux-landlock")]
+#[cfg(all(target_os = "linux", feature = "linux-landlock"))]
 pub(super) async fn read_only_resources_declared() {
     if !agent_bridle_core::landlock_is_supported() {
         assert!(

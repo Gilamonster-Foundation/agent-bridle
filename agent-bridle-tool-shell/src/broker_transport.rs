@@ -23,6 +23,11 @@ use crate::broker_codec::{
 };
 use crate::command_broker::{BrokerControl, BrokerPeer, BrokerProcess};
 
+#[cfg(target_os = "macos")]
+mod receipts;
+#[cfg(target_os = "macos")]
+pub(crate) use receipts::Receipts;
+
 const HELLO: &[u8; 8] = b"ABBR-H1\0";
 
 pub(crate) struct RpcReply {
@@ -115,6 +120,8 @@ impl BrokerClient {
             process.is_some(),
         )?;
         write_frame(&mut rpc, &request)?;
+        #[cfg(target_os = "macos")]
+        receipts::send(&mut rpc, &request.id, deadline)?;
         if let Some(process) = process {
             rpc.send_descriptor(process)?;
         }
@@ -218,13 +225,24 @@ pub(crate) fn process_innermost_pid(pid: u32) -> ToolResult<u32> {
 pub(crate) fn serve_request(
     stream: UnixStream,
     control: &BrokerControl,
+    #[cfg(target_os = "macos")] receipts: &Receipts,
     expected_peer: Option<u32>,
     callback: impl FnOnce(&RequestPeer, &[u8], Option<OwnedFd>, Instant) -> ToolResult<RpcReply>,
 ) -> ToolResult<()> {
     let now = Instant::now();
     with_request_timeout(
         control.deadline().saturating_duration_since(now),
-        |timeout| serve_request_inner(stream, control, expected_peer, callback, now + timeout),
+        |timeout| {
+            serve_request_inner(
+                stream,
+                control,
+                #[cfg(target_os = "macos")]
+                receipts,
+                expected_peer,
+                callback,
+                now + timeout,
+            )
+        },
     )
 }
 
@@ -253,16 +271,12 @@ fn with_request_timeout(
 fn serve_request_inner(
     stream: UnixStream,
     control: &BrokerControl,
+    #[cfg(target_os = "macos")] receipts: &Receipts,
     expected_peer: Option<u32>,
     callback: impl FnOnce(&RequestPeer, &[u8], Option<OwnedFd>, Instant) -> ToolResult<RpcReply>,
     deadline: Instant,
 ) -> ToolResult<()> {
     control.check()?;
-    if cfg!(target_os = "macos") {
-        return Err(ToolError::denied(
-            "broker request attribution requires per-message credentials",
-        ));
-    }
     let mut rpc = ControlSocket::until(&stream, deadline);
     crate::private_control::prepare_broker_receiver(&stream)?;
     let mut challenge = [0; 32];
@@ -305,6 +319,8 @@ fn serve_request_inner(
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    receipts.verify(&mut rpc, &request.id, peer_pid, control, deadline)?;
     if request_identity(peer_pid, expected_peer.is_some())? != peer {
         return Err(ToolError::denied("broker peer changed during request"));
     }

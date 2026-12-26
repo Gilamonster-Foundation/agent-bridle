@@ -44,6 +44,14 @@ let child = cmd.spawn()?;
   the descriptor universe cannot be proven sweepable — the pre-exec hook returns
   an error, so `spawn` fails and the child never runs.
 
+## macOS broker receipts
+
+`mach_receipt` keeps the Mach port and audit-token calls behind a safe Rust API.
+Each receiver accepts one fixed message shape carrying the broker's existing
+request CID. The kernel supplies the sender's audit token. The receiver drops
+its port at teardown. The host checks the live sender and applies its own
+policy before acting on any request. These calls run outside the pre-exec hook.
+
 ## Linux private build startup
 
 The relay uses raw `clone3` to create namespace init and the payload with a

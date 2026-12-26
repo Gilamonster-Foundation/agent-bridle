@@ -205,7 +205,8 @@ impl BrushShellTool {
     ///
     /// The command still executes under the original worker fence and stdio.
     /// The Linux transport verifies the writer of each request fragment.
-    /// Other platforms refuse brokered invocations before running shell code.
+    /// On macOS the kernel identifies the sender of a Mach message covering
+    /// the exact request ID. Other targets refuse before running shell code.
     #[must_use]
     pub fn with_command_broker(mut self, broker: Arc<dyn crate::CommandBroker>) -> Self {
         self.command_broker = Some(broker);
@@ -363,7 +364,7 @@ impl Tool for BrushShellTool {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         if self.command_broker.is_some() {
             return Err(ToolError::denied(
                 "authenticated native command broker is unavailable on this platform",
@@ -379,9 +380,15 @@ impl Tool for BrushShellTool {
             .private_build_scratch(self.private_build_scratch.clone())
             .read_only_resources(resources)
             .held_read_roots(self.held_read_roots.clone());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         let worker = if self.command_broker.is_some() {
             worker.allow_control_endpoint()
+        } else {
+            worker
+        };
+        #[cfg(target_os = "macos")]
+        let worker = if self.command_broker.is_some() {
+            worker.with_command_broker()
         } else {
             worker
         };
@@ -516,33 +523,47 @@ fn supervise_worker(
     // No broker endpoint exists before the worker hello is verified. The
     // runtime then moves into the worker's owner, which reaps the worker
     // before the runtime joins its callbacks.
-    let delegate = |worker_pid| {
+    let delegate = |confined: &mut SandboxedWorkerChild| {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        match &command_broker {
-            Some((broker, context)) => {
+        if let Some((broker, context)) = command_broker {
+            #[cfg(target_os = "macos")]
+            return confined.send_payload_with_broker(
+                payload,
+                timeout,
+                |worker_pid, locator, host| {
+                    broker_runtime = Some(crate::broker_runtime::BrokerRuntime::bind(
+                        broker,
+                        context,
+                        worker_pid,
+                        cancelled.clone(),
+                        deadline,
+                        host,
+                        agent_bridle_fdguard::mach_receipt::Inbox::bind(locator)?,
+                    )?);
+                    Ok(())
+                },
+            );
+            #[cfg(target_os = "linux")]
+            {
                 let (runtime, endpoint) = crate::broker_runtime::BrokerRuntime::start(
-                    broker.clone(),
-                    context.clone(),
-                    worker_pid,
+                    broker,
+                    context,
+                    confined.authenticate(timeout)?,
                     cancelled.clone(),
                     deadline,
                 )?;
                 broker_runtime = Some(runtime);
-                Ok(Some(endpoint))
+                return confined.send_payload_with_control_channel(payload, endpoint, timeout);
             }
-            None => Ok(None),
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = (worker_pid, &command_broker, deadline);
-            Ok(None)
-        }
+        let _ = (&command_broker, deadline);
+        confined.send_payload(payload, timeout)
     };
     if cancelled.load(Ordering::Acquire) {
         return Err(ToolError::denied("brush invocation cancelled"));
     }
-    let authenticated =
-        authenticate_worker(&mut worker.confined, payload, timeout, cancelled, delegate);
+    let authenticated = authenticate_worker(&mut worker.confined, cancelled, delegate);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         worker.broker_runtime = broker_runtime;
@@ -970,10 +991,8 @@ impl Drop for OwnedWorker {
 
 fn authenticate_worker(
     confined: &mut SandboxedWorkerChild,
-    payload: &WorkerPayload,
-    timeout: Duration,
     cancelled: &AtomicBool,
-    delegate: impl FnOnce(u32) -> ToolResult<Option<crate::brush_worker::WorkerEndpoint>>,
+    delegate: impl FnOnce(&mut SandboxedWorkerChild) -> ToolResult<()>,
 ) -> ToolResult<()> {
     #[cfg(unix)]
     {
@@ -993,25 +1012,15 @@ fn authenticate_worker(
                 }
                 stop_authenticating_group(pid);
             },
-            || {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let endpoint = delegate(confined.authenticate(timeout)?)?;
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                let _ = delegate;
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if let Some(endpoint) = endpoint {
-                    return confined.send_payload_with_control_channel(payload, endpoint, timeout);
-                }
-                confined.send_payload(payload, timeout)
-            },
+            || delegate(confined),
         )
     }
     // Private worker authentication is currently supported only on macOS and
     // Linux. Preserve the existing refusal on other platforms.
     #[cfg(not(unix))]
     {
-        let _ = (cancelled, delegate);
-        confined.send_payload(payload, timeout)
+        let _ = cancelled;
+        delegate(confined)
     }
 }
 

@@ -274,6 +274,35 @@ impl SandboxedWorkerChild {
         .map_err(ToolError::denied)?;
         control.send_with_channel(payload, self.child.id(), timeout, Some(&channel))
     }
+
+    /// Start the offline Brush broker after the worker hello. Unlike general
+    /// endpoint delegation, the caller cannot supply a socket. The worker can
+    /// only offer fresh RPC endpoints over this one-way socket. The trusted
+    /// host must bind each request to its Mach receipt before dispatch.
+    #[cfg(target_os = "macos")]
+    pub fn send_payload_with_broker<T: Serialize>(
+        &mut self,
+        payload: &T,
+        timeout: Duration,
+        start: impl FnOnce(u32, [u8; 16], std::os::unix::net::UnixStream) -> ToolResult<()>,
+    ) -> ToolResult<()> {
+        let locator = self
+            .control
+            .as_ref()
+            .map_err(|gone| ToolError::denied(*gone))?
+            .broker
+            .ok_or_else(|| ToolError::denied("command broker was not declared at spawn"))?;
+        let pid = self.authenticate(timeout)?;
+        let mut control = std::mem::replace(
+            &mut self.control,
+            Err("trusted worker request was already sent"),
+        )
+        .map_err(ToolError::denied)?;
+        let (host, worker) = std::os::unix::net::UnixStream::pair()?;
+        host.shutdown(std::net::Shutdown::Write)?;
+        start(pid, locator, host)?;
+        control.send_with_channel(payload, self.child.id(), timeout, Some(&worker))
+    }
 }
 
 /// The supervisor-owned end of a trusted worker's private control channel.
@@ -284,6 +313,8 @@ impl SandboxedWorkerChild {
 struct TrustedWorkerControl {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mode: WorkerControlMode,
+    #[cfg(target_os = "macos")]
+    broker: Option<[u8; 16]>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     hello: Option<(u32, [u8; 32])>,
     #[cfg(target_os = "linux")]
@@ -823,6 +854,8 @@ pub enum ConfinedStdio {
 enum WorkerControlMode {
     PayloadOnly,
     DelegateEndpoint,
+    #[cfg(target_os = "macos")]
+    Broker,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -830,6 +863,8 @@ impl WorkerControlMode {
     fn stdin(self, fd: std::os::fd::OwnedFd) -> ConfinedStdio {
         match self {
             Self::PayloadOnly => ConfinedStdio::WorkerControl(WorkerControlHandle::new(fd)),
+            #[cfg(target_os = "macos")]
+            Self::Broker => ConfinedStdio::WorkerControl(WorkerControlHandle::new(fd)),
             Self::DelegateEndpoint => ConfinedStdio::Other(Stdio::from(fd)),
         }
     }
@@ -964,6 +999,8 @@ pub struct ConfinedCommand {
     new_process_group: bool,
     /// Validated fixed-worker alias roots; only SandboxedWorker can set these.
     worker_read_resources: BTreeSet<String>,
+    #[cfg(target_os = "macos")]
+    broker: Option<[u8; 16]>,
     /// Additional path spellings PrivateBuild must preserve. Never read grants.
     worker_resource_lookups: Vec<PathBuf>,
     /// Read roots the caller holds as descriptors; the Landlock ruleset
@@ -996,6 +1033,8 @@ impl ConfinedCommand {
             stderr: None,
             new_process_group: false,
             worker_read_resources: BTreeSet::new(),
+            #[cfg(target_os = "macos")]
+            broker: None,
             worker_resource_lookups: Vec::new(),
             held_read_roots: Vec::new(),
             private_build_scratch: Vec::new(),
@@ -1234,6 +1273,10 @@ impl ConfinedCommand {
         for root in &self.worker_read_resources {
             closure = closure.with_fs_read(root.clone())?;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(locator) = self.broker {
+            closure = closure.with_broker(locator);
+        }
 
         // (3) THE admission (L2+L3+L4, one object). `AdmittedFence::admit`
         // derives the mechanism caveats (delegated ∪ declared closure) exactly
@@ -1369,6 +1412,8 @@ impl ConfinedCommand {
             // Already consumed above into `sandbox` via `best_available_sandbox`.
             sandbox_policy: _,
             worker_read_resources,
+            #[cfg(target_os = "macos")]
+                broker: _,
             worker_resource_lookups,
             // Consulted only on the `spawn_tokio` path, not this sync `spawn`.
             #[cfg(all(unix, feature = "spawn-tokio"))]
@@ -1675,6 +1720,15 @@ impl SandboxedWorker {
         self
     }
 
+    /// Declare a fresh one-way request carrier and Mach receipt service for
+    /// the fixed Brush worker. This never permits arbitrary endpoint attachment.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn with_command_broker(mut self) -> Self {
+        self.control_mode = WorkerControlMode::Broker;
+        self
+    }
+
     /// Carry build directory controls (including PATH and tool homes) into pre-exec
     /// setup. The full environment remains in the authenticated worker payload;
     /// loader controls and the worker nonce cannot enter through this seam.
@@ -1853,6 +1907,20 @@ impl SandboxedWorker {
             }
         }
         command.worker_read_resources = worker_read_resources;
+        #[cfg(target_os = "macos")]
+        let broker = if self.control_mode == WorkerControlMode::Broker {
+            // Each spawn gets an exact, fresh lookup. The caller cannot select
+            // a pre-existing service, even when it clones the worker builder.
+            let mut locator = [0; 16];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut locator)?;
+            Some(locator)
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        {
+            command.broker = broker;
+        }
 
         let mut confined = if unbridled {
             command.spawn_authorized(cx, Caveats::top(), SpawnAuthority::TrustedWorker)
@@ -1881,6 +1949,8 @@ impl SandboxedWorker {
             build_namespace: confined.build_namespace,
             control: Ok(TrustedWorkerControl {
                 mode: self.control_mode,
+                #[cfg(target_os = "macos")]
+                broker,
                 hello: None,
                 #[cfg(target_os = "linux")]
                 image,
@@ -3621,6 +3691,8 @@ mod tests {
         };
         TrustedWorkerControl {
             mode: WorkerControlMode::PayloadOnly,
+            #[cfg(target_os = "macos")]
+            broker: None,
             hello: None,
             #[cfg(target_os = "linux")]
             image,
@@ -3937,6 +4009,19 @@ mod tests {
             refusal.to_string().contains("not declared at spawn"),
             "{refusal}"
         );
+        #[cfg(target_os = "macos")]
+        {
+            // Neither the payload-only nor the broker path may attach a
+            // caller-selected endpoint. Refusals must leave the ACK intact.
+            let refused = spawned.send_payload_with_broker(&(), timeout, |_, _, _| {
+                panic!("broker attached without admission")
+            });
+            assert!(refused.unwrap_err().to_string().contains("not declared"));
+            spawned.control.as_mut().unwrap().mode = WorkerControlMode::Broker;
+            let (other, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let refused = spawned.send_payload_with_control_channel(&(), other, timeout);
+            assert!(refused.unwrap_err().to_string().contains("not declared"));
+        }
         spawned.control.as_mut().unwrap().mode = WorkerControlMode::DelegateEndpoint;
         spawned
             .send_payload_with_control_channel(&"endpoint wanted", endpoint, timeout)
@@ -4193,6 +4278,8 @@ mod tests {
         let captured = test_fence(SandboxKind::Landlock);
         let control = TrustedWorkerControl {
             mode: WorkerControlMode::PayloadOnly,
+            #[cfg(target_os = "macos")]
+            broker: None,
             // Inject the verified hello: this test is about authority freezing
             // and consumption. The `worker_hello_*` tests cover kernel identity,
             // with injected facts and on the real kernel (Linux).

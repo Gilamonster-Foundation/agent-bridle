@@ -89,6 +89,14 @@ fn client_refuses_rights_at_hello_and_linked_reply() {
                     let mut pid = [0; 4];
                     rpc.read_exact(&mut pid).unwrap();
                     let request = read_request(&mut rpc, &[7; 32]).unwrap();
+                    #[cfg(target_os = "macos")]
+                    {
+                        let inbox = agent_bridle_fdguard::mach_receipt::Inbox::new().unwrap();
+                        rpc.write_all(&inbox.locator()).unwrap();
+                        let (id, sender) = inbox.receive(5000).unwrap().unwrap();
+                        assert_eq!(id.as_slice(), request.id.to_bytes());
+                        assert!(sender.matches(std::process::id()));
+                    }
                     let reply =
                         make_frame(vec![], vec![7; 32], [request.id].into(), None, false).unwrap();
                     let mut wire = vec![];
@@ -324,17 +332,50 @@ fn server_refuses_rights_on_endpoint_receipt() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn server_refuses_process_attribution_without_message_credentials() {
+fn a_different_request_id_cannot_authorize_a_waiting_callback() {
+    use agent_bridle_fdguard::mach_receipt;
+    let receipts = Receipts::new(mach_receipt::Inbox::new().unwrap()).unwrap();
     for expected in [None, Some(std::process::id())] {
-        let (_client, server) = UnixStream::pair().unwrap();
-        let error = serve_request(server, &control(), expected, |_, _, _, _| {
-            panic!("unattributed callback")
-        })
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("per-message credentials"),
-            "{error}"
-        );
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut control = control();
+        if expected.is_some() {
+            control.deadline = Instant::now() + Duration::from_secs(1);
+        }
+        std::thread::scope(|scope| {
+            let served = scope.spawn(|| {
+                serve_request(server, &control, &receipts, expected, |_, _, _, _| {
+                    panic!("unattributed callback")
+                })
+            });
+            let mut hello = [0; 44];
+            client.read_exact(&mut hello).unwrap();
+            client.write_all(&std::process::id().to_le_bytes()).unwrap();
+            let frame = |body| {
+                make_frame(
+                    vec![body],
+                    hello[12..].to_vec(),
+                    BTreeSet::new(),
+                    None,
+                    false,
+                )
+                .unwrap()
+            };
+            write_frame(&mut client, &frame(1)).unwrap();
+            let mut locator = [0; 16];
+            client.read_exact(&mut locator).unwrap();
+            let other = frame(2).id.to_bytes().try_into().unwrap();
+            mach_receipt::send(&locator, other, Duration::from_secs(1)).unwrap();
+            if expected.is_none() {
+                control
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            let error = served.join().unwrap().unwrap_err().to_string();
+            assert!(
+                error.contains("budget exhausted") || error.contains("TimedOut"),
+                "{error}"
+            );
+        });
     }
 }
 
