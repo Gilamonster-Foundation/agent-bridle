@@ -525,15 +525,17 @@ fn supervise_worker(
     // before the runtime joins its callbacks.
     let delegate = |confined: &mut SandboxedWorkerChild| {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some((broker, context)) = command_broker {
+        // Borrow the owner's reference. Authentication can discard this
+        // closure before terminate() collects the worker on a failed hello.
+        if let Some((broker, context)) = &command_broker {
             #[cfg(target_os = "macos")]
             return confined.send_payload_with_broker(
                 payload,
                 timeout,
                 |worker_pid, locator, host| {
                     broker_runtime = Some(crate::broker_runtime::BrokerRuntime::bind(
-                        broker,
-                        context,
+                        broker.clone(),
+                        context.clone(),
                         worker_pid,
                         cancelled.clone(),
                         deadline,
@@ -546,8 +548,8 @@ fn supervise_worker(
             #[cfg(target_os = "linux")]
             {
                 let (runtime, endpoint) = crate::broker_runtime::BrokerRuntime::start(
-                    broker,
-                    context,
+                    broker.clone(),
+                    context.clone(),
                     confined.authenticate(timeout)?,
                     cancelled.clone(),
                     deadline,
@@ -1540,17 +1542,36 @@ mod cancel_tests {
     }
 
     /// An early hello failure discards the delegate before the supervisor reaps.
-    /// Sample the child's pidfd at the actual last broker drop.
-    #[cfg(target_os = "linux")]
+    /// Sample the child's pidfd on Linux, or check wait ownership without
+    /// consuming an exit on macOS, at the actual last broker drop.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn failed_worker_hello_retains_broker_until_reap() {
-        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        use rustix::process::Pid;
+        #[cfg(target_os = "linux")]
+        use rustix::process::{pidfd_open, PidfdFlags};
+        #[cfg(target_os = "macos")]
+        use rustix::process::{waitid, WaitId, WaitIdOptions};
+        #[cfg(target_os = "linux")]
         use std::os::fd::{AsFd, OwnedFd};
 
-        struct ObserveReap(OwnedFd, std::sync::mpsc::Sender<bool>);
+        struct ObserveReap(
+            #[cfg(target_os = "linux")] OwnedFd,
+            #[cfg(target_os = "macos")] Pid,
+            std::sync::mpsc::Sender<bool>,
+        );
         impl Drop for ObserveReap {
             fn drop(&mut self) {
+                #[cfg(target_os = "linux")]
                 let reaped = agent_bridle_core::process_handle_pid(self.0.as_fd()).is_err();
+                #[cfg(target_os = "macos")]
+                let reaped = matches!(
+                    rustix::io::retry_on_intr(|| waitid(
+                        WaitId::Pid(self.0),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                    )),
+                    Err(rustix::io::Errno::CHILD)
+                );
                 self.1.send(reaped).unwrap();
             }
         }
@@ -1568,15 +1589,19 @@ mod cancel_tests {
         let context = ctx(Caveats::top());
         // The libtest binary has no private worker dispatch. Its hello fails
         // even with a valid spawn, exercising the ordinary authentication exit.
-        let confined = SandboxedWorker::brush()
-            .allow_control_endpoint()
+        #[cfg(target_os = "linux")]
+        let builder = SandboxedWorker::brush().allow_control_endpoint();
+        #[cfg(target_os = "macos")]
+        let builder = SandboxedWorker::brush().with_command_broker();
+        let confined = builder
             .spawn(&context, "early-hello", std::path::Path::new("/"))
             .unwrap();
-        let handle = pidfd_open(
-            Pid::from_raw(confined.child.id() as i32).unwrap(),
-            PidfdFlags::empty(),
-        )
-        .unwrap();
+        let pid = Pid::from_raw(confined.child.id() as i32).unwrap();
+        #[cfg(target_os = "macos")]
+        let handle = pid;
+        #[cfg(target_os = "linux")]
+        let handle = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+        #[cfg(target_os = "linux")]
         assert_eq!(
             agent_bridle_core::process_handle_pid(handle.as_fd()).unwrap(),
             confined.child.id()
