@@ -462,6 +462,11 @@ Brush therefore requires a Mach receipt for every worker and helper request.
    host action on the supplied data. It cannot infer permission from a valid
    receipt. If dynamic bootstrap registration is unavailable the invocation
    fails closed. The receiver uses macOS 11's `proc_pidpath_audittoken`.
+5. A brokered command starts suspended (brush-ocap-core 0.6.0-rc.3) and is
+   continued only after the host has registered it, so it cannot exit or become
+   another image first. This closes a race, not a trust boundary: a process that
+   may signal the command can continue it early. The receipt checks in step 3
+   and the refusal of unregistered callers stay in force.
 
 `brush_real` checks an offline worker, registered command and replying helper,
 including a denied TCP bind. `broker_transport_real` hands a second live

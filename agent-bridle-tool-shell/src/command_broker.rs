@@ -109,7 +109,8 @@ pub trait BrokerSession: Send + Sync {
     /// Receive the verified native process and invocation control at registration.
     /// An error must abort the launch and prevent successful helper replies.
     /// A command that exits before registration is acknowledged without this
-    /// call, and its helpers are refused.
+    /// call, and its helpers are refused. On macOS the command is suspended
+    /// until this returns, unless another process continues it.
     fn on_spawn(&self, process: &BrokerProcess, control: &BrokerControl) -> ToolResult<()>;
 
     /// Receive the verified peer, opaque helper bytes and invocation control.

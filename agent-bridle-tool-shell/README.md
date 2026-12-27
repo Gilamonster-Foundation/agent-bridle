@@ -34,8 +34,14 @@ An unavailable service or missing proof fails closed. See
 [ADR 0015 E10](../docs/adr/0015-macos-seatbelt-net-loopback-and-remote-host-frontier.md)
 for the sandbox boundary. Other platforms refuse brokered invocations.
 
-A command can exit before its registration is handled. Both platforms then
-acknowledge it without calling `on_spawn` and still report its exit code.
+On macOS a brokered command starts suspended. Its program is loaded but runs
+nothing until `on_spawn` has succeeded. The command is only stopped, as by
+`SIGSTOP`: another process that may signal it can continue it early, so the
+broker still answers no request from a command it has not registered.
+
+On Linux a command can exit before its registration is handled. The broker then
+acknowledges it without calling `on_spawn` and still reports its exit code. The
+same applies on macOS to a command that is killed or continued early.
 
 On macOS an embedder also needs to know that:
 
