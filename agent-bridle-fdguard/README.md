@@ -24,6 +24,15 @@ agent_bridle_fdguard::deny_inherited_fds(&mut cmd);
 let child = cmd.spawn()?;
 ```
 
+## Single-process Linux profile
+
+For a native broker client, core first requests `deny_inherited_fds` and then
+`confine_single_process`. The second hook disables core dumps and installs a
+precompiled syscall allowlist before exec. It admits native startup, memory
+management and pipe I/O. It denies subprocesses and sockets. This profile
+depends on core's Landlock file grants and private stdio. A hook failure
+prevents launch.
+
 ## Scope
 
 - **Linux**: `close_range(2)` with `CLOSE_RANGE_CLOEXEC` (kernel ≥ 5.11) — one
