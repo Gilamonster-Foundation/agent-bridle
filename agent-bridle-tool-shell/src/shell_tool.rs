@@ -314,6 +314,7 @@ static SHELL_SCHEMA: LazyLock<serde_json::Value> = LazyLock::new(|| {
 /// denied envelope** (`denied: true`), not a hard error.
 #[derive(Clone)]
 pub struct ShellTool {
+    git_commit_guard: bool,
     spawner: Arc<dyn Spawner>,
     env: Arc<dyn EnvProvider>,
     lister: Arc<dyn DirLister>,
@@ -351,11 +352,20 @@ impl ShellTool {
             lister: Arc::new(RealDirLister),
             limits,
             sandbox: Arc::new(SandboxPolicy::default()),
+            git_commit_guard: false,
             private_hosts: HashSet::new(),
             output_observer: None,
             execution_lease: None,
             held_read_roots: Vec::new(),
         }
+    }
+
+    /// Refuse Git commit creation before the first stage. Safe-subset
+    /// has no native commit broker. Standalone recovery remains available.
+    #[must_use]
+    pub fn with_git_commit_guard(mut self) -> Self {
+        self.git_commit_guard = true;
+        self
     }
 
     /// Attach a presentation-only observer for bounded stdout/stderr chunks.
@@ -422,6 +432,7 @@ impl ShellTool {
             lister: Arc::new(RealDirLister),
             limits: LimitsPolicy::default(),
             sandbox: Arc::new(SandboxPolicy::default()),
+            git_commit_guard: false,
             private_hosts: HashSet::new(),
             output_observer: None,
             execution_lease: None,
@@ -440,6 +451,7 @@ impl ShellTool {
             lister: Arc::new(RealDirLister),
             limits: LimitsPolicy::default(),
             sandbox: Arc::new(SandboxPolicy::default()),
+            git_commit_guard: false,
             private_hosts: HashSet::new(),
             output_observer: None,
             execution_lease: None,
@@ -462,6 +474,7 @@ impl ShellTool {
             lister,
             limits: LimitsPolicy::default(),
             sandbox: Arc::new(SandboxPolicy::default()),
+            git_commit_guard: false,
             private_hosts: HashSet::new(),
             output_observer: None,
             execution_lease: None,
@@ -741,6 +754,28 @@ impl Tool for ShellTool {
         if let Some(cwd) = &parsed.cwd {
             if let Err(e) = cx.check_path_read(Path::new(cwd)) {
                 return Ok(deny(cx, mechanism, DenialKind::Open, cwd, &e));
+            }
+        }
+
+        if self.git_commit_guard {
+            // All variable names and glob roots passed the checks above.
+            // Keep exactly these expanded arguments through to the spawn.
+            for item in &mut script {
+                for stage in &mut item.pipeline {
+                    let argv = expand_stage_argv(stage, None);
+                    if let Err(reason) =
+                        crate::git_commit::check(Path::new(&argv[0]), &argv[1..], false)
+                    {
+                        return Ok(deny(
+                            cx,
+                            mechanism,
+                            DenialKind::Exec,
+                            &argv[0],
+                            &ToolError::denied(reason),
+                        ));
+                    }
+                    stage.argv = argv.into_iter().map(Arg::Lit).collect();
+                }
             }
         }
 
@@ -3119,6 +3154,28 @@ mod tests {
             .expect("invoke");
         let c = calls(&mock);
         assert_eq!(c[0][0].stderr_disposition(), StderrTo::Stdout);
+    }
+
+    #[tokio::test]
+    async fn git_recovery_only_allows_a_standalone_flag_before_redirection() {
+        let mock = Arc::new(MockSpawner::default());
+        let tool = ShellTool::with_spawner(mock.clone()).with_git_commit_guard();
+        let run = |cmd: &str| serde_json::json!({"cmd":cmd});
+        let denied = tool
+            .invoke(
+                run("echo ok && git merge -m '--abort' topic"),
+                &ctx(Caveats::top()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied["denied"], true);
+        assert!(ran_programs(&mock).is_empty());
+        let allowed = tool
+            .invoke(run("git merge --abort 2>&1"), &ctx(Caveats::top()))
+            .await
+            .unwrap();
+        assert_ne!(allowed["denied"], true, "{allowed}");
+        assert_eq!(ran_programs(&mock), ["git"]);
     }
 
     #[tokio::test]
