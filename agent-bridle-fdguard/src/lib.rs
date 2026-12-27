@@ -827,3 +827,14 @@ mod receive_message_tests {
 // fork child. Keep its raw syscalls in the existing unsafe boundary.
 #[cfg(target_os = "linux")]
 pub mod build_isolation;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod isolated;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use isolated::confine_single_process;
