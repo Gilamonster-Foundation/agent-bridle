@@ -416,6 +416,36 @@ fn persistent_confirmation_failure_is_returned_and_releases_owner() {
     );
 }
 
+/// A completed build can be followed immediately by a scratch check.
+/// The supervisor used to wake the caller before dropping its own lease.
+/// Keep the bounded error path independent of final collection.
+#[test]
+fn successful_worker_releases_its_lease_before_replying() {
+    for completed in [true, false] {
+        let lease = Arc::new(());
+        let held = Arc::downgrade(&lease);
+        let mut worker = teardown_worker(Some(lease));
+        worker.confined.child.kill().unwrap();
+        let mut held_at_reply = None;
+        report_supervision(
+            worker,
+            |worker| {
+                if completed {
+                    worker.terminate(None)
+                } else {
+                    Err(ToolError::denied("fixture teardown pending"))
+                }
+            },
+            |outcome| {
+                assert_eq!(outcome.is_ok(), completed);
+                held_at_reply = Some(held.upgrade().is_some());
+            },
+        );
+        assert_eq!(held_at_reply, Some(!completed), "completed: {completed}");
+        assert!(held.upgrade().is_none());
+    }
+}
+
 /// Merging #581: once the worker is reaped, its broker stops and joins its
 /// service threads before the outcome is reported. A worker still running
 /// keeps its broker until Drop has reaped it.
@@ -679,3 +709,5 @@ fn a_poll_error_at_collection_still_releases_the_readers() {
         "the relay must be collected through its descriptor: {returned:?}"
     );
 }
+
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 11:02 EST | Date: 2026-12-27

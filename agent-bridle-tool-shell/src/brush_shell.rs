@@ -538,6 +538,13 @@ fn report_supervision<T>(
     if matches!(worker.state, RelayState::Reaped(_)) {
         worker.broker_runtime = None;
     }
+    // A successful supervision joined both readers and confirmed collection.
+    // Release our copy of the execution lease before waking the caller, which
+    // can immediately inspect its scratch directory. A teardown error still
+    // reports first so the caller never waits on outstanding collection.
+    if outcome.is_ok() && matches!(worker.state, RelayState::Reaped(_)) {
+        drop(worker);
+    }
     reply(outcome);
 }
 
@@ -2086,4 +2093,4 @@ mod handshake_error_tests {
     }
 }
 
-// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:19 EST | Date: 2026-12-27
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 11:03 EST | Date: 2026-12-27
