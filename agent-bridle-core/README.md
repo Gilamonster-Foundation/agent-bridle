@@ -69,7 +69,11 @@ and a `ToolContext` can only be minted inside the `Gate`: by `Gate::authorize`,
   identity/provenance binding of RFC 5b first, so there is no
   execution-location axis on `ConfinedCommand` to route on.
 - `step_up` — human-presence step-up (the `attest` outcome): `Gate::evaluate` / `authorize_with_discharge` / `authorize_step_up`, the `DischargeProvider` ceremony seam and `DischargeVerifier` proof check. The production `Ed25519Verifier` is behind the off-by-default `verifier-ed25519` feature; WebAuthn EdDSA and ES256 assertion verifiers are behind `verifier-webauthn` and `verifier-webauthn-es256` (ADR 0007)
-- Deliberately tiny dependency budget (`anyhow`, `serde`, `serde_json`, `async-trait`, `agent-mesh-protocol`); no tokio by default — heavy runtimes live in leaf tool crates. Optional, off-by-default deps include `landlock` (`linux-landlock`) and `ed25519-dalek` (`verifier-ed25519`)
+- `PolicyFile::parse` and `PolicyFile::to_toml` read and write policy files
+  with the same TOML parser as the configuration loader and MCP.
+  The core library builds without Tokio by default. Enable `spawn-tokio`
+  for asynchronous children. Landlock and signature verification have
+  their own feature flags.
 
 ## Linux broker sessions
 
@@ -267,3 +271,5 @@ registry for the Gilamonster agent line.
 ## License
 
 Apache-2.0
+
+Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 11:53 EST | Date: 2026-12-27
