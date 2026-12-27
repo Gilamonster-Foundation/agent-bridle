@@ -47,6 +47,8 @@ use crate::{
 mod build_namespace;
 mod confined_process;
 pub use confined_process::ConfinedProcess;
+mod isolated;
+pub use isolated::{IsolatedSession, IsolationEvidence};
 mod launch;
 #[cfg(target_os = "linux")]
 mod private_relay;
@@ -1219,6 +1221,14 @@ impl ConfinedCommand {
         // unconfined). Also the honest kind reported on the child (I9 / ADR 0006 D3).
         let reported_kind =
             effective_sandbox_kind_with_policy(kind, &effective, &self.sandbox_policy);
+        // Use the caller's actual denied-network grant for this guard.
+        // A worker's unbridled launch would otherwise replace it with top.
+        let denied = if crate::sandbox::net_fully_denied(&effective) {
+            &effective
+        } else {
+            cx.caveats()
+        };
+        require_local_socket_floor(&self.sandbox_policy, reported_kind, denied)?;
         // The witness the fail-closed check consumes is built from the SAME
         // mechanism that will govern this child: the reported backend kind AND the
         // child-network policy carried by `self.sandbox_policy` — the exact policy
@@ -1251,7 +1261,8 @@ impl ConfinedCommand {
         }
         .with_appcontainer_nul_device_ace(self.sandbox_policy.appcontainer_nul_device_ace)
         .with_appcontainer_mount_manager_ace(self.sandbox_policy.appcontainer_mount_manager_ace)
-        .with_stdio_posture(stdio_posture);
+        .with_stdio_posture(stdio_posture)
+        .with_single_process(authority == SpawnAuthority::IsolatedSession);
 
         // (2) The declared runtime closure — the ONLY door for authority beyond
         // the delegated grant. A fixed worker executable is an internal
@@ -1264,20 +1275,19 @@ impl ConfinedCommand {
         // #418/#419 addresses Landlock's separate image read/exec rules.
         // Other backends keep their own launch protocol; this is backend
         // dispatch, never a pathname fallback after a failed Landlock bind.
-        let worker_image =
-            if authority == SpawnAuthority::TrustedWorker && kind == SandboxKind::Landlock {
-                #[cfg(target_os = "linux")]
-                let image = if self.worker_from_running_image {
-                    WorkerImage::running(&self.program)?
-                } else {
-                    WorkerImage::bind(kind, &self.program)?
-                };
-                #[cfg(not(target_os = "linux"))]
-                let image = WorkerImage::bind(kind, &self.program)?;
-                Some(image)
-            } else {
-                None
-            };
+        let worker_image = match (kind, authority) {
+            #[cfg(target_os = "linux")]
+            (SandboxKind::Landlock, SpawnAuthority::TrustedWorker)
+                if self.worker_from_running_image =>
+            {
+                Some(WorkerImage::running(&self.program)?)
+            }
+            (
+                SandboxKind::Landlock,
+                SpawnAuthority::TrustedWorker | SpawnAuthority::IsolatedSession,
+            ) => Some(WorkerImage::bind(kind, &self.program)?),
+            _ => None,
+        };
         let closure_program = worker_image
             .as_ref()
             .map_or(self.program.as_str(), |image| image.program.as_str());
@@ -1505,6 +1515,9 @@ impl ConfinedCommand {
             // the spawn, #352); no-op elsewhere.
             #[cfg(unix)]
             agent_bridle_fdguard::deny_inherited_fds(&mut cmd);
+            if authority == SpawnAuthority::IsolatedSession {
+                isolated::single_process(&mut cmd, mechanism)?;
+            }
 
             if authority == SpawnAuthority::NamedRoot {
                 if !prefix.is_empty() || sandbox.exec_boundary() != crate::ExecBoundary::NamedRoot {
@@ -1565,6 +1578,7 @@ impl ConfinedCommand {
             #[cfg(target_os = "linux")]
             let child = match &build_namespace {
                 Some(ns) => ConfinedProcess::private(child, ns.relay().clone()),
+                None if authority == SpawnAuthority::IsolatedSession => isolated::pin(child)?,
                 None => child.into(),
             };
             #[cfg(not(target_os = "linux"))]
@@ -1668,6 +1682,7 @@ impl ConfinedCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpawnAuthority {
     ModelSelected,
+    IsolatedSession,
     TrustedWorker,
     NamedRoot,
 }
@@ -1915,8 +1930,7 @@ impl SandboxedWorker {
         let (stderr, child_stderr) = WorkerOutputHandle::pair()
             .map_err(|error| ToolError::denied(format!("create worker stderr channel: {error}")))?;
 
-        let private_build = self.sandbox_policy.child_network
-            == crate::ChildNetworkPolicy::PrivateBuild
+        let private_build = self.sandbox_policy.child_network.is_private_build()
             && crate::sandbox::net_fully_denied(cx.caveats());
         let mut command = ConfinedCommand::new(executable)
             .held_read_roots(self.held_read_roots)
@@ -2647,6 +2661,30 @@ fn require_declared_backends(policy: &SandboxPolicy, available: SandboxKind) -> 
         }
     }
     Ok(())
+}
+
+/// A caller who explicitly selected host-local socket denial must get it
+/// on the actual child, or a refusal. Existing backend selections are intact.
+fn require_local_socket_floor(
+    policy: &SandboxPolicy,
+    kind: SandboxKind,
+    effective: &Caveats,
+) -> ToolResult<()> {
+    if !policy.child_network.denies_local_sockets() || !crate::sandbox::net_fully_denied(effective)
+    {
+        return Ok(());
+    }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "linux-landlock",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if kind == SandboxKind::Landlock && crate::landlock_net_is_supported() {
+        return Ok(());
+    }
+    Err(ToolError::denied(format!(
+        "the requested local socket denial needs Linux Landlock and seccomp, unavailable under {kind:?}"
+    )))
 }
 
 fn require_appcontainer_for_device_aces(
