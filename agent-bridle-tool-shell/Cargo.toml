@@ -116,12 +116,12 @@ serde_bytes = { version = "0.11", optional = true }
 # against. (A loose "0.5" once let a downstream resolver pick a release without
 # the API this crate used, and broke newt-agent's mesh contract job,
 # newt-agent#1327.)
-brush-ocap-core = { version = "=0.6.0-rc.1", optional = true }
-brush-ocap-builtins = { version = "=0.3.0-rc.1", optional = true }
-brush-parser = { package = "brush-ocap-parser", version = "=0.5.0-rc.1", optional = true }
+brush-ocap-core = { version = "=0.6.0-rc.2", optional = true }
+brush-ocap-builtins = { version = "=0.3.0-rc.2", optional = true }
+brush-parser = { package = "brush-ocap-parser", version = "=0.5.0-rc.2", optional = true }
 # A focused carried coreutils set — enough for common inspection pipelines
 # without the ~100-crate `coreutils.all` build.
-brush-ocap-coreutils-builtins = { version = "=0.2.0-rc.1", features = [
+brush-ocap-coreutils-builtins = { version = "=0.2.0-rc.2", features = [
     "coreutils.ls",
     "coreutils.cat",
     "coreutils.echo",
@@ -144,3 +144,5 @@ libproc = { version = "0.14.11", optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync"] }
 serde_json = { workspace = true }
+
+# Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 23:52 EST | Date: 2026-12-26
