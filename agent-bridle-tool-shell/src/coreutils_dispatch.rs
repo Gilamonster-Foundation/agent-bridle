@@ -57,7 +57,9 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 #[cfg(feature = "carried-coreutils")]
-use brush_core::builtins::{BoxFuture, ContentOptions, ContentType, Registration};
+use brush_core::builtins::{
+    Builtin, ContentOptions, ContentType, Invocation, ParseArgs, Registration, UsageError,
+};
 #[cfg(all(
     feature = "carried-coreutils",
     any(target_os = "linux", target_os = "macos")
@@ -237,37 +239,44 @@ fn self_exe() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
-/// Help/usage content provider for the shim builtin.
+/// Brush passes only the operands after the command name to its parser.
 #[cfg(feature = "carried-coreutils")]
-#[allow(
-    clippy::needless_pass_by_value,
-    clippy::unnecessary_wraps,
-    reason = "signature dictated by brush_core::builtins::CommandContentFunc"
-)]
-fn shim_content(
-    name: &str,
-    content_type: ContentType,
-    _options: &ContentOptions,
-) -> Result<String, brush_core::Error> {
-    match content_type {
-        ContentType::ShortDescription => Ok(format!("{name} - carried bundled command")),
-        ContentType::DetailedHelp => Ok(format!(
-            "{name} - carried bundled command (runs via `<self> {DISPATCH_FLAG} {name}`)\n"
-        )),
-        ContentType::ShortUsage | ContentType::ManPage => Ok(String::new()),
+struct CarriedCommand(Vec<CommandArg>);
+
+#[cfg(feature = "carried-coreutils")]
+impl ParseArgs for CarriedCommand {
+    fn parse(invocation: Invocation<'_>) -> Result<Self, UsageError> {
+        Ok(Self(invocation.into_args()))
+    }
+
+    fn content(
+        name: &str,
+        content_type: ContentType,
+        _options: &ContentOptions,
+    ) -> Result<String, brush_core::Error> {
+        match content_type {
+            ContentType::ShortDescription => Ok(format!("{name} - carried bundled command")),
+            ContentType::DetailedHelp => Ok(format!(
+                "{name} - carried bundled command (runs via `<self> {DISPATCH_FLAG} {name}`)\n"
+            )),
+            ContentType::ShortUsage | ContentType::ManPage => Ok(String::new()),
+        }
     }
 }
 
-/// Builtin execute function shared by all shims: re-exec the running executable
-/// as `<self> --invoke-bundled <name> <args>`. This private spawn uses the same
-/// transform and final authorization filters as normal external commands, then
-/// attaches the authenticated channel and inherits the shell's redirections.
 #[cfg(feature = "carried-coreutils")]
-fn shim_execute<SE: ShellExtensions>(
-    context: ExecutionContext<'_, SE>,
-    args: Vec<CommandArg>,
-) -> BoxFuture<'_, Result<brush_core::ExecutionResult, brush_core::Error>> {
-    Box::pin(async move {
+impl<SE: ShellExtensions> Builtin<SE> for CarriedCommand {
+    type Error = brush_core::Error;
+
+    /// Builtin execute function shared by all shims: re-exec the running executable
+    /// as `<self> --invoke-bundled <name> <args>`. This private spawn uses the same
+    /// transform and final authorization filters as normal external commands, then
+    /// attaches the authenticated channel and inherits the shell's redirections.
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<brush_core::ExecutionResult, Self::Error> {
+        let args = self.0;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (context, args);
@@ -286,11 +295,7 @@ fn shim_execute<SE: ShellExtensions>(
             };
 
             let bundled_name = context.command_name.clone();
-            let user_args: Vec<String> = args
-                .into_iter()
-                .skip(1)
-                .map(|arg| arg.to_string())
-                .collect();
+            let user_args: Vec<String> = args.into_iter().map(|arg| arg.to_string()).collect();
             let mut child_args = Vec::with_capacity(user_args.len() + 3);
             child_args.push(DISPATCH_FLAG.to_string());
             child_args.push(bundled_name.clone());
@@ -302,7 +307,7 @@ fn shim_execute<SE: ShellExtensions>(
                 &exe_path,
                 &bundled_name,
                 &child_args,
-                false,
+                commands::ProgramEnvironment::Command,
             );
             let filter = context.shell.cmd_exec_filter().clone();
             let params =
@@ -354,6 +359,7 @@ fn shim_execute<SE: ShellExtensions>(
                 }
                 // Preserve the exact authorized env, cwd, argv0 and argv. Only
                 // descriptors are attached after final authorization.
+                let setup = filter.spawn_setup(&params.command);
                 let mut cmd = commands::compose_filtered_std_command(&context, params.command)?;
                 let (parent_control, child_control) =
                     UnixStream::pair().map_err(brush_core::Error::from)?;
@@ -368,9 +374,10 @@ fn shim_execute<SE: ShellExtensions>(
                 // spawn when the descriptor universe cannot be bounded, #352).
                 #[cfg(unix)]
                 agent_bridle_fdguard::deny_inherited_fds(&mut cmd);
-                let mut child = cmd.spawn().map_err(|error| {
-                    brush_core::ErrorKind::FailedToExecuteCommand(bundled_name.clone(), error)
-                })?;
+                let mut child = brush_core::filter::with_spawn_setup(setup, || cmd.spawn())?
+                    .map_err(|error| {
+                        brush_core::ErrorKind::FailedToExecuteCommand(bundled_name.clone(), error)
+                    })?;
                 // `Command` retains the configured child endpoint after `spawn` on
                 // some standard-library implementations. Drop it before authentication
                 // so model-visible code cannot inherit or duplicate that endpoint.
@@ -426,7 +433,7 @@ fn shim_execute<SE: ShellExtensions>(
                 _ => brush_core::error::unimp("unrecognized carried-command post-filter result"),
             }
         }
-    })
+    }
 }
 
 #[cfg(all(
@@ -444,20 +451,8 @@ async fn wait_filtered_output(
     }
 }
 
-/// A [`Registration`] for the shim builtin (reused for every bundled name).
-#[cfg(feature = "carried-coreutils")]
-fn shim_registration<SE: ShellExtensions>() -> Registration<SE> {
-    Registration {
-        execute_func: shim_execute::<SE>,
-        content_func: shim_content,
-        disabled: false,
-        special_builtin: false,
-        declaration_builtin: false,
-    }
-}
-
 /// Register a shim builtin for every name in the installed registry, using
-/// `register_builtin_if_unset` so brush's own builtins win on conflict. Call
+/// `register_if_absent` so brush's own builtins win on conflict. Call
 /// [`install_default_providers`] first.
 #[cfg(feature = "carried-coreutils")]
 pub fn register_shims<SE: ShellExtensions>(shell: &mut brush_core::Shell<SE>) {
@@ -465,13 +460,29 @@ pub fn register_shims<SE: ShellExtensions>(shell: &mut brush_core::Shell<SE>) {
         return;
     };
     for name in registry.keys() {
-        shell.register_builtin_if_unset(name.clone(), shim_registration::<SE>());
+        shell
+            .builtins_mut()
+            .register_if_absent(name.clone(), Registration::of::<CarriedCommand>());
     }
 }
 
 #[cfg(all(test, feature = "carried-coreutils"))]
 mod tests {
     use super::*;
+
+    /// The new builtin invocation omits the name, so the first operand must survive.
+    #[test]
+    fn carried_invocation_retains_its_first_operand() {
+        let command = CarriedCommand::parse(Invocation::new("cat", ["one", "two"])).expect("parse");
+        assert_eq!(
+            command
+                .0
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+    }
 
     #[test]
     fn carried_reexec_is_authorized_by_logical_name() {
@@ -542,3 +553,5 @@ mod tests {
         assert_ne!(cat_ab, head_ab);
     }
 }
+
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:19 EST | Date: 2026-12-27
