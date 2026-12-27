@@ -74,7 +74,11 @@ impl WorkerAuthority {
 }
 
 impl WorkerAuthority {
-    /// Narrow one disposable launch thread inside an authenticated worker.
+    /// Enforce the ordinary grant on a disposable launch thread.
+    ///
+    /// Seatbelt covers the whole worker and its descendants. An identical
+    /// grant can keep that fence. A narrower child still needs its own
+    /// restriction, which this backend cannot install.
     ///
     /// The worker has already checked the final command against its ordinary
     /// context. This extra layer bounds the program's own opens and descendants.
@@ -82,6 +86,14 @@ impl WorkerAuthority {
     /// The restriction is permanent on this thread. Never call on a runtime
     /// thread or reuse the launch thread for another command.
     pub fn restrict_stage(&self, cx: &ToolContext, carried: bool) -> ToolResult<()> {
+        #[cfg(any(target_os = "macos", test))]
+        if self.fence.sandbox_kind == crate::SandboxKind::Seatbelt
+            && cx.sandbox_kind() == self.fence.sandbox_kind
+            && cx.strength_floor() == self.strength_floor
+            && cx.caveats() == &self.caveats
+        {
+            return Ok(());
+        }
         if self.fence.sandbox_kind != crate::SandboxKind::Landlock
             || cx.sandbox_kind() != self.fence.sandbox_kind
             || self.stage_ceiling(cx.caveats()).meet(cx.caveats()) != *cx.caveats()
@@ -193,6 +205,92 @@ fn include_covered_paths(grant: &mut Scope<String>, request: &Scope<String>) {
 mod tests {
     use super::*;
 
+    fn test_worker(sandbox_kind: crate::SandboxKind, caveats: Caveats) -> WorkerAuthority {
+        WorkerAuthority {
+            caveats,
+            strength_floor: EnforcementFloor::CONFINED,
+            fence: FenceEvidence {
+                fence_id: crate::AdmittedFenceId(
+                    content_addressable::ContentId::from_canonical_bytes(b"stage-test"),
+                ),
+                sandbox_kind,
+                egress_proxied: false,
+                admitted: None,
+            },
+        }
+    }
+
+    /// Newt #3778. A linked checkout runs ordinary Git next to a build.
+    /// Seatbelt already confines the child when the two grants coincide.
+    /// A reduced grant still requires its own kernel restriction.
+    #[test]
+    fn seatbelt_stage_requires_the_same_worker_grant() {
+        use crate::SandboxKind;
+        struct Stage(Caveats);
+        #[async_trait::async_trait]
+        impl Tool for Stage {
+            fn name(&self) -> &str {
+                "stage"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn required(&self) -> Caveats {
+                self.0.clone()
+            }
+            async fn invoke(
+                &self,
+                _: serde_json::Value,
+                _: &ToolContext,
+            ) -> ToolResult<serde_json::Value> {
+                unreachable!()
+            }
+        }
+
+        let grant = Caveats {
+            fs_write: Scope::only(["out".to_owned()]),
+            net: Scope::none(),
+            ..Caveats::top()
+        };
+        let worker = test_worker(SandboxKind::Seatbelt, grant.clone());
+        let same = worker.authorize_stage(&Stage(Caveats::top())).unwrap();
+        assert_eq!(same.caveats(), &grant);
+        worker.restrict_stage(&same, false).unwrap();
+        worker.restrict_stage(&same, true).unwrap();
+
+        for reduced in [
+            Caveats {
+                fs_write: Scope::none(),
+                ..grant.clone()
+            },
+            Caveats {
+                fs_read: Scope::none(),
+                ..grant.clone()
+            },
+            Caveats {
+                exec: Scope::none(),
+                ..grant.clone()
+            },
+        ] {
+            let inner = worker.authorize_stage(&Stage(reduced)).unwrap();
+            assert_ne!(inner.caveats(), &grant);
+            assert!(worker.restrict_stage(&inner, false).is_err());
+            assert!(worker.restrict_stage(&inner, true).is_err());
+        }
+        let other = test_worker(SandboxKind::AppContainer, grant);
+        let context = other.authorize_stage(&Stage(Caveats::top())).unwrap();
+        assert!(worker.restrict_stage(&context, false).is_err());
+        assert!(other.restrict_stage(&context, false).is_err());
+        assert!(other.restrict_stage(&same, false).is_err());
+
+        let different_floor = Gate::new(0)
+            .with_sandbox_kind(SandboxKind::Seatbelt)
+            .authorize(&Stage(Caveats::top()), worker.caveats())
+            .unwrap();
+        assert_ne!(different_floor.strength_floor(), worker.strength_floor());
+        assert!(worker.restrict_stage(&different_floor, false).is_err());
+    }
+
     /// The carried utility uses one private, already held image. The
     /// ordinary program list stays empty, including after admission.
     #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
@@ -201,24 +299,16 @@ mod tests {
         if !crate::landlock_net_is_supported() {
             return;
         }
-        let authority = WorkerAuthority {
-            caveats: Caveats {
+        let authority = test_worker(
+            crate::SandboxKind::Landlock,
+            Caveats {
                 fs_read: Scope::none(),
                 fs_write: Scope::none(),
                 exec: Scope::none(),
                 net: Scope::none(),
                 ..Caveats::top()
             },
-            strength_floor: EnforcementFloor::CONFINED,
-            fence: FenceEvidence {
-                fence_id: crate::AdmittedFenceId(
-                    content_addressable::ContentId::from_canonical_bytes(b"carried-stage"),
-                ),
-                sandbox_kind: crate::SandboxKind::Landlock,
-                egress_proxied: false,
-                admitted: None,
-            },
-        };
+        );
         // The extra domain must never be installed on the test runner.
         std::thread::scope(|threads| {
             threads
@@ -255,3 +345,5 @@ mod tests {
         assert_eq!(parent.meet(&request), Scope::only([text(&inner)]));
     }
 }
+
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 15:10 EST | Date: 2026-12-27
