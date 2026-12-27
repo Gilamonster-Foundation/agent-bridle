@@ -470,6 +470,65 @@ pub fn register_shims<SE: ShellExtensions>(shell: &mut brush_core::Shell<SE>) {
 mod tests {
     use super::*;
 
+    /// Records the re-exec put up for final authorization, then refuses it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[derive(Clone, Default)]
+    struct RecordReexec(std::sync::Arc<std::sync::Mutex<Vec<brush_core::filter::ExternalCommand>>>);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl brush_core::filter::CmdExecFilter for RecordReexec {
+        async fn authorize_external_cmd<SE: ShellExtensions>(
+            &self,
+            params: &ExternalCmdParams<'_, SE>,
+        ) -> Result<(), brush_core::Error> {
+            self.0.lock().unwrap().push(params.command.clone());
+            Err(std::io::Error::other("recorded").into())
+        }
+    }
+
+    /// A carried utility gets the environment of a command the shell runs.
+    /// Of the environments Brush can prepare, only that one sets `_`.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn carried_reexec_gets_the_environment_of_a_shell_command() {
+        type Extensions = brush_core::extensions::ShellExtensionsImpl<
+            brush_core::extensions::DefaultErrorFormatter,
+            brush_core::extensions::DefaultProcessLauncher,
+            brush_core::extensions::DefaultTaskSpawner,
+            RecordReexec,
+        >;
+        install_default_providers();
+        let recorded = RecordReexec::default();
+        let mut shell = brush_core::Shell::builder_with_extensions::<Extensions>()
+            .cmd_exec_filter(recorded.clone())
+            .build()
+            .await
+            .expect("build a shell");
+        register_shims(&mut shell);
+        let params = shell.default_exec_params();
+        let source = brush_core::SourceInfo::default();
+        // The filter's refusal is the only outcome; nothing is started.
+        let _ = shell
+            .run_string("HIDDEN=1; SEEN=1 cat 'é x' 2>/dev/null", &source, &params)
+            .await;
+
+        let commands = recorded.0.lock().unwrap();
+        let [command] = commands.as_slice() else {
+            panic!("expected one re-exec, got {}", commands.len());
+        };
+        assert_eq!(
+            command.args(),
+            [DISPATCH_FLAG, "cat", LIVE_PARENT_FLAG, "é x"]
+        );
+        let value = |key: &str| {
+            let found = command.envs().iter().find(|(name, _)| name == key);
+            found.map(|(_, value)| value.as_os_str())
+        };
+        assert_eq!(value("SEEN"), Some("1".as_ref()));
+        assert_eq!(value("HIDDEN"), None);
+        assert_eq!(value("_"), Some(command.program()));
+    }
+
     /// The new builtin invocation omits the name, so the first operand must survive.
     #[test]
     fn carried_invocation_retains_its_first_operand() {

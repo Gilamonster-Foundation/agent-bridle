@@ -3826,6 +3826,65 @@ mod tests {
         assert_eq!(inspected.commands[1].source, "printf '%s' café");
     }
 
+    /// The programs of every command in `inspection`, substitutions included.
+    fn programs(inspection: &ShellInspection) -> Vec<&str> {
+        let nested = (inspection.constructs.iter()).filter_map(|c| c.inspection.as_deref());
+        (inspection.commands.iter())
+            .filter_map(|command| command.program.as_deref())
+            .chain(nested.flat_map(programs))
+            .collect()
+    }
+
+    /// brush-parser counts source positions in bytes. Text of 2, 3 and 4 bytes
+    /// a character, before a word and inside it, must not shift what is cut
+    /// from the source: a shift reports a command other than the one that runs.
+    #[test]
+    fn multibyte_text_does_not_shift_reported_sources() {
+        for wide in ["é", "漢", "😀", "e\u{301}"] {
+            let source = format!(
+                "echo {wide}; cat a{wide}b >{wide}.txt | grep \"$(printf {wide})\" # {wide}"
+            );
+            let inspected = inspect_shell(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            let sources: Vec<_> = (inspected.commands.iter())
+                .map(|command| command.source.as_str())
+                .collect();
+            assert_eq!(
+                sources,
+                [
+                    format!("echo {wide}"),
+                    format!("cat a{wide}b >{wide}.txt"),
+                    format!("grep \"$(printf {wide})\""),
+                ]
+            );
+            assert_eq!(inspected.constructs[0].source, format!("$(printf {wide})"));
+            assert_eq!(programs(&inspected), ["echo", "cat", "grep", "printf"]);
+
+            // A delegated command, and a here-document tag after wide text.
+            let source = format!("find {wide} -exec rm {wide} {{}} +");
+            let inspected = inspect_shell(&source).expect("find");
+            assert_eq!(
+                inspected.commands[0].descendant_execs[0].source,
+                format!("-exec rm {wide} {{}} +"),
+            );
+            let tagged = format!("echo {wide}; cat <<'EOF'\n{wide}\nEOF\nprintf {wide}\n");
+            let inspected = inspect_shell(&tagged).expect("a plain tag after wide text");
+            assert_eq!(programs(&inspected), ["echo", "cat", "printf"]);
+            let error = inspect_shell(&format!("echo {wide}; cat <<'E'{wide}\nE{wide}\n"))
+                .expect_err("a tag that is not a plain word")
+                .to_string();
+            assert!(error.contains("is not a plain word"), "{error}");
+        }
+    }
+
+    /// An offset inside a character, or past the end, is refused, never rounded.
+    #[test]
+    fn spans_that_split_a_character_are_refused() {
+        assert_eq!(slice_byte_range("aé b", 1, 3).expect("whole"), "é");
+        for (start, end) in [(2, 3), (1, 2), (0, 6), (6, 6), (3, 1)] {
+            slice_byte_range("aé b", start, end).expect_err("a split or inverted span");
+        }
+    }
+
     #[test]
     fn unicode_before_and_inside_substitution_keeps_exact_sources() {
         let source = r#"printf -- λπ"$(echo café)""#;
