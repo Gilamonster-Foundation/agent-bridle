@@ -43,7 +43,7 @@ agent-mesh-protocol = "0.7.1"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1.0"
 async-trait = "0.1.92"
 
 # PyO3 — only the `agent-bridle-py` wheel turns this on (default-feature
@@ -80,3 +80,5 @@ htmd = "0.5"
 # `Registry::builder()` registration (anchored by facade `pub use`), it is safe.
 strip = true
 lto = "thin"
+
+# Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:38 EST | Date: 2026-12-27
