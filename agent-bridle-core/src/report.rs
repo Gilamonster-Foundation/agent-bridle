@@ -100,6 +100,10 @@ impl StdioPosture {
 pub struct ConfinementMechanism {
     kind: SandboxKind,
     child_network: ChildNetworkPolicy,
+    // Separate a one-process broker profile from an ordinary denied-network
+    // launch in the admitted fence identity. Preserve all older fence CIDs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    single_process: bool,
     /// An explicitly enabled per-AppContainer-SID ACE on the host `NUL` device.
     /// This is a host mechanism widening rather than a Caveat axis, and remains
     /// off unless the operator chose it in [`crate::SandboxPolicy`].
@@ -126,6 +130,7 @@ impl ConfinementMechanism {
         Self {
             kind,
             child_network,
+            single_process: false,
             appcontainer_nul_device_ace: false,
             appcontainer_mount_manager_ace: false,
             exec_boundary: ExecBoundary::ProcessTree,
@@ -139,6 +144,7 @@ impl ConfinementMechanism {
         Self {
             kind,
             child_network,
+            single_process: false,
             appcontainer_nul_device_ace: false,
             appcontainer_mount_manager_ace: false,
             exec_boundary: ExecBoundary::NamedRoot,
@@ -160,6 +166,11 @@ impl ConfinementMechanism {
     #[must_use]
     pub fn with_appcontainer_mount_manager_ace(mut self, enabled: bool) -> Self {
         self.appcontainer_mount_manager_ace = enabled;
+        self
+    }
+
+    pub(crate) fn with_single_process(mut self, selected: bool) -> Self {
+        self.single_process = selected;
         self
     }
 
@@ -367,6 +378,7 @@ pub fn enforcement_report(
     let ConfinementMechanism {
         kind: active,
         child_network,
+        single_process: _,
         appcontainer_nul_device_ace,
         appcontainer_mount_manager_ace,
         exec_boundary,
@@ -478,8 +490,8 @@ pub fn enforcement_report(
             // AF_INET, AF_INET6 and AF_PACKET (EACCES) and io_uring, and is
             // inherited across fork/exec. PrivateBuild's private mode instead
             // gives the child a network namespace with only its own loopback, and
-            // its program denies AF_PACKET and io_uring. Both socket rules are
-            // denylists: other families are not filtered. The caveat-driven
+            // its program denies AF_PACKET and io_uring. The two stricter
+            // variants also prohibit host-local sockets. The caveat-driven
             // Landlock rule alone (`LandlockOnly`) denies only TCP connect/bind on
             // ABI v4 and leaves UDP/DNS/raw/packet ambient — an INCOMPLETE fence,
             // so it is NOT a Kernel network witness (it falls through to Advisory
@@ -488,10 +500,7 @@ pub fn enforcement_report(
             // (agent-bridle#1631).
             SandboxKind::Landlock
                 if crate::sandbox::net_fully_denied(effective)
-                    && matches!(
-                        child_network,
-                        ChildNetworkPolicy::DenyDirect | ChildNetworkPolicy::PrivateBuild
-                    ) =>
+                    && child_network.denies_direct_sockets() =>
             {
                 AxisEnforcement::Kernel
             }

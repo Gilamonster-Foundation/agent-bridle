@@ -71,6 +71,34 @@ and a `ToolContext` can only be minted inside the `Gate`: by `Gate::authorize`,
 - `step_up` — human-presence step-up (the `attest` outcome): `Gate::evaluate` / `authorize_with_discharge` / `authorize_step_up`, the `DischargeProvider` ceremony seam and `DischargeVerifier` proof check. The production `Ed25519Verifier` is behind the off-by-default `verifier-ed25519` feature; WebAuthn EdDSA and ES256 assertion verifiers are behind `verifier-webauthn` and `verifier-webauthn-es256` (ADR 0007)
 - Deliberately tiny dependency budget (`anyhow`, `serde`, `serde_json`, `async-trait`, `agent-mesh-protocol`); no tokio by default — heavy runtimes live in leaf tool crates. Optional, off-by-default deps include `landlock` (`linux-landlock`) and `ed25519-dalek` (`verifier-ed25519`)
 
+## Linux broker sessions
+
+Use `IsolatedSession::spawn` for a single native program with one request.
+Grant read and execute access to its canonical file. The session limits the
+program to that image and its native loader and library files. It receives
+an empty environment, no arguments, a private pipe in each direction and
+a null stderr. It cannot create a socket, thread or subprocess. A supervisor
+owns the child through a verified process handle and enforces the host's
+deadline, up to 60 seconds. This mode requires `linux-landlock`, Landlock
+ABI 4 or newer, seccomp and pidfds on x86-64 or AArch64 Linux. Unsupported
+hosts refuse the launch.
+
+The child writes one line containing a 1–64 byte ASCII label made of
+letters, digits, dots, hyphens or underscores. The host borrows the live
+request with `session.evidence()`. Match the label against an approved
+operation, journal `fence_id()` and `request_id()`, then `recheck()`
+immediately before dispatch. The label conveys no authority. Keep
+credentials in the host. Filter the result before `reply()`, which accepts
+one UTF-8 line of up to 4095 bytes without control characters and appends
+LF. `finish()` waits for exit. Dropping the session stops the child.
+
+For ordinary commands with `net: none`, `DenyDirectAndLocal` blocks socket
+creation while preserving anonymous Unix stream and sequenced pairs.
+`PrivateBuildNoLocal` also permits loopback inside a private build namespace.
+Its fallback applies the complete socket denial. These options depend on the
+same Linux network backend. An explicit network grant leaves them inactive.
+They do not confer broker evidence or vet delegated stdio.
+
 ## Features
 
 | Feature | Default | Pulls | Enables |

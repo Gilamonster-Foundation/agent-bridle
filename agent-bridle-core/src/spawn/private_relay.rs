@@ -70,10 +70,18 @@ impl PrivateRelay {
 
     /// Open `child` by number and adopt it. Even a new child of a sibling
     /// thread at the same number is refused.
-    #[cfg(test)]
     pub(super) fn acquire(child: &std::process::Child) -> io::Result<Self> {
         use rustix::process::{pidfd_open, Pid, PidfdFlags};
         Self::adopt(pidfd_open(Pid::from_child(child), PidfdFlags::empty())?)
+    }
+
+    /// Borrow the live handle for a bounded non-consuming poll.
+    #[cfg(all(
+        feature = "linux-landlock",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn poll_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.fd.as_fd()
     }
 
     /// Send a signal to the original relay, even if its PID has been reused.

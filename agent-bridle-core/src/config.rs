@@ -165,9 +165,8 @@ pub enum ChildNetworkPolicy {
     /// / AF_PACKET → `EACCES`) on the confining thread immediately before spawn,
     /// so the child and every fork/exec descendant cannot create ANY off-box
     /// socket regardless of protocol — closing the UDP/DNS/raw leg Landlock
-    /// misses. `AF_UNIX` is deliberately still allowed (a path-named unix socket
-    /// is already governed by the fs fence; abstract-namespace unix sockets are a
-    /// bounded residual). Takes effect only when the `net` caveat is already
+    /// misses. Both pathname and abstract Unix sockets remain available.
+    /// Takes effect only when the `net` caveat is already
     /// deny-all (`net: none`); a granted net scope leaves it inert (the caller
     /// asked for egress). Requires the `linux-landlock` backend (which pulls the
     /// safe `seccompiler` install path); on other platforms it is inert, so a
@@ -189,6 +188,38 @@ pub enum ChildNetworkPolicy {
     /// before any child exists, so there its children get only the deny-all
     /// floors, without the stdio check, and `run` reports the fallback.
     PrivateBuild,
+    /// Under denied network authority, require Linux Landlock and deny
+    /// socket creation across all families. Retain anonymous Unix streams
+    /// and sequenced pairs for private IPC. This governs socket creation,
+    /// not credentials or application messages on a delegated channel.
+    DenyDirectAndLocal,
+    /// Private builds retain only private loopback and anonymous IPC.
+    /// If private setup is unavailable the full denial above still applies.
+    PrivateBuildNoLocal,
+}
+
+impl ChildNetworkPolicy {
+    /// Whether the caller selected private build namespaces.
+    #[must_use]
+    pub fn is_private_build(self) -> bool {
+        matches!(self, Self::PrivateBuild | Self::PrivateBuildNoLocal)
+    }
+
+    /// Whether a deny-all network grant also forbids host-local sockets.
+    #[must_use]
+    pub fn denies_local_sockets(self) -> bool {
+        matches!(self, Self::DenyDirectAndLocal | Self::PrivateBuildNoLocal)
+    }
+
+    pub(crate) fn denies_direct_sockets(self) -> bool {
+        matches!(
+            self,
+            Self::DenyDirect
+                | Self::PrivateBuild
+                | Self::DenyDirectAndLocal
+                | Self::PrivateBuildNoLocal
+        )
+    }
 }
 
 /// Sandbox path lists + ABI floors (`sandbox.rs` constants).

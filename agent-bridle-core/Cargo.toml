@@ -154,3 +154,8 @@ tokio = { workspace = true }
 name = "worker_resource_visibility"
 harness = false
 required-features = ["linux-landlock"]
+
+# The isolated process checks the actual re-executed image and its pipes.
+[[test]]
+name = "isolated_session"
+harness = false

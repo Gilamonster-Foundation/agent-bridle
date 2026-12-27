@@ -1861,9 +1861,12 @@ mod appcontainer_resolved_authority_tests {
 }
 
 #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+mod local_sockets;
+
+#[cfg(all(target_os = "linux", feature = "linux-landlock"))]
 pub(crate) mod landlock_impl {
     use super::{Sandbox, SandboxKind};
-    use crate::{Caveats, ChildNetworkPolicy, SandboxPolicy, Scope, ToolError, ToolResult};
+    use crate::{Caveats, SandboxPolicy, Scope, ToolError, ToolResult};
     use landlock::{
         path_beneath_rules, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible,
         PathBeneath, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI,
@@ -2259,9 +2262,9 @@ pub(crate) mod landlock_impl {
             build_inputs: &[std::path::PathBuf],
         ) -> ToolResult<Option<super::BuildPreparation>> {
             let confine_net = super::net_fully_denied(effective);
-            let private_build = confine_net
-                && self.policy.child_network == ChildNetworkPolicy::PrivateBuild
-                && command.is_some();
+            let deny_local = self.policy.child_network.denies_local_sockets();
+            let private_build =
+                confine_net && self.policy.child_network.is_private_build() && command.is_some();
             let (ruleset, scratch_access) =
                 self.prepare_rules(effective, worker, held, confine_net && !private_build)?;
             if private_build {
@@ -2289,23 +2292,22 @@ pub(crate) mod landlock_impl {
                 use agent_bridle_fdguard::build_isolation::{
                     confine_with_shutdown, BuildFences, Fences,
                 };
-                // Each program's socket rule is a denylist. Private mode denies
-                // AF_PACKET and keeps inet sockets, which reach only the new
-                // namespace's loopback. The fallback denies AF_INET, AF_INET6 and
-                // AF_PACKET, as DenyDirect does. Neither filters other families.
+                // Private mode keeps inet sockets in a loopback-only
+                // namespace. Local socket denial, if requested, applies in
+                // both modes, including a retry after failed private setup.
                 let (fallback, report, shutdown) = confine_with_shutdown(
                     command.expect("private build requires a command"),
                     BuildFences {
                         private: Fences {
                             filesystem: require_fd(ruleset)?,
-                            network: seccomp_egress_program(true)?,
+                            network: seccomp_egress_program(true, deny_local)?,
                         },
                         // Verified and held here, in the host namespace,
                         // before any child exists.
                         private_binds: held_git_alias_binds(),
                         fallback: Fences {
                             filesystem: require_fd(fallback_rules)?,
-                            network: seccomp_egress_program(false)?,
+                            network: seccomp_egress_program(false, deny_local)?,
                         },
                     },
                     (kernel_handled(scratch_access).bits(), private_scratch),
@@ -2333,12 +2335,8 @@ pub(crate) mod landlock_impl {
             // already fully denied (a granted net scope leaves it inert), and
             // fail-closed: a failed install refuses the spawn rather than let the
             // caller believe UDP/DNS/raw egress is denied when it is not.
-            if matches!(
-                self.policy.child_network,
-                ChildNetworkPolicy::DenyDirect | ChildNetworkPolicy::PrivateBuild
-            ) && confine_net
-            {
-                install_seccomp_egress_deny()?;
+            if self.policy.child_network.denies_direct_sockets() && confine_net {
+                install_seccomp_egress_deny(deny_local)?;
             }
             Ok(None)
         }
@@ -2466,10 +2464,7 @@ pub(crate) mod landlock_impl {
             let net = if matches!(effective.net, Scope::All) {
                 ResolvedScope::Unbounded
             } else if super::net_fully_denied(effective)
-                && matches!(
-                    self.policy.child_network,
-                    ChildNetworkPolicy::DenyDirect | ChildNetworkPolicy::PrivateBuild
-                )
+                && self.policy.child_network.denies_direct_sockets()
             {
                 ResolvedScope::from_scope(&effective.net)
             } else {
@@ -2569,7 +2564,7 @@ pub(crate) mod landlock_impl {
     }
 
     /// Install the seccomp `socket()`-family egress deny on the CURRENT thread —
-    /// the [`ChildNetworkPolicy::DenyDirect`] leg (`crate::ChildNetworkPolicy`).
+    /// the [`crate::ChildNetworkPolicy::DenyDirect`] leg (`crate::ChildNetworkPolicy`).
     ///
     /// Denies `socket()` for the off-box address families (`AF_INET` /
     /// `AF_INET6` / `AF_PACKET`) with `EACCES`; `AF_UNIX` and every other syscall
@@ -2591,12 +2586,15 @@ pub(crate) mod landlock_impl {
     /// irreversible, and is inherited by every `fork`/`execve` descendant.
     /// `apply_filter` is a safe fn, so core keeps `unsafe_code = forbid`. Must run
     /// on the confining thread, after `restrict_self`, immediately before the spawn.
-    fn install_seccomp_egress_deny() -> ToolResult<()> {
-        seccompiler::apply_filter(&seccomp_egress_program(false)?)
+    fn install_seccomp_egress_deny(deny_local: bool) -> ToolResult<()> {
+        seccompiler::apply_filter(&seccomp_egress_program(false, deny_local)?)
             .map_err(|e| ToolError::denied(format!("seccomp egress deny not installed: {e}")))
     }
 
-    fn seccomp_egress_program(private_loopback: bool) -> ToolResult<seccompiler::BpfProgram> {
+    fn seccomp_egress_program(
+        private_loopback: bool,
+        deny_local: bool,
+    ) -> ToolResult<seccompiler::BpfProgram> {
         use seccompiler::{
             BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
             SeccompFilter, SeccompRule, TargetArch,
@@ -2648,6 +2646,9 @@ pub(crate) mod landlock_impl {
         per_syscall.insert(libc::SYS_io_uring_setup, Vec::new());
         per_syscall.insert(libc::SYS_io_uring_enter, Vec::new());
         per_syscall.insert(libc::SYS_io_uring_register, Vec::new());
+        if deny_local {
+            super::local_sockets::restrict(&mut per_syscall, private_loopback)?;
+        }
 
         let filter = SeccompFilter::new(
             per_syscall,
@@ -2666,6 +2667,39 @@ pub(crate) mod landlock_impl {
 
     #[cfg(test)]
     mod private_program_tests {
+        use rustix::net::{socket, AddressFamily, SocketType};
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        /// #1599. Exercise both filters even on CI hosts where the private
+        /// namespace itself is unavailable. No socket is bound or connected.
+        #[test]
+        fn private_and_fallback_filters_both_deny_local_socket_creation() {
+            for private in [true, false] {
+                std::thread::spawn(move || {
+                    let filter = super::seccomp_egress_program(private, true)
+                        .expect("compile ordinary local socket denial");
+                    seccompiler::apply_filter(&filter).unwrap();
+                    assert_eq!(
+                        UnixDatagram::unbound().unwrap_err().raw_os_error(),
+                        Some(libc::EACCES)
+                    );
+                    assert_eq!(
+                        UnixDatagram::pair().unwrap_err().raw_os_error(),
+                        Some(libc::EACCES)
+                    );
+                    assert!(UnixStream::pair().is_ok());
+                    let inet = socket(AddressFamily::INET, SocketType::STREAM, None);
+                    if private {
+                        assert!(inet.is_ok());
+                    } else {
+                        assert_eq!(inet.unwrap_err(), rustix::io::Errno::ACCESS);
+                    }
+                })
+                .join()
+                .unwrap();
+            }
+        }
+
         /// The private program's own floors, applied with no namespace, so this
         /// runs in plain CI. A child under it keeps inet sockets, which private
         /// mode confines to the namespace's loopback, and gets the program's
@@ -2721,7 +2755,8 @@ print(
             // seccomp is per-thread and irreversible: install it on a throwaway
             // thread, whose child inherits it, as `ConfinedLaunch::run` does.
             let output = std::thread::spawn(move || {
-                let program = super::seccomp_egress_program(true).expect("build the program");
+                let program =
+                    super::seccomp_egress_program(true, false).expect("build the program");
                 seccompiler::apply_filter(&program).expect("install the program");
                 std::process::Command::new(python)
                     .args(["-c", &probe])
