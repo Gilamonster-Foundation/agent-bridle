@@ -1,6 +1,8 @@
 use super::*;
 use crate::{BrokerPeer, PreparedBrokerCommand};
-use std::sync::{mpsc, OnceLock, Weak};
+use std::sync::mpsc;
+#[cfg(target_os = "linux")]
+use std::sync::{OnceLock, Weak};
 
 fn start(broker: Arc<dyn CommandBroker>, context: ToolContext) -> (BrokerRuntime, UnixStream) {
     BrokerRuntime::start(
@@ -337,7 +339,9 @@ fn acknowledged_exit_refuses_helpers_at_once() {
 }
 
 /// A prepared command that exits before its registration request is handled.
+#[cfg(target_os = "linux")]
 struct Exits(Arc<OnceLock<Weak<Session>>>);
+#[cfg(target_os = "linux")]
 impl CommandBroker for Exits {
     fn prepare(
         &self,
@@ -357,7 +361,9 @@ impl CommandBroker for Exits {
 
 /// Refuses on_spawn when the recorded session is already marked used: the
 /// mark belongs to the registration, after on_spawn.
+#[cfg(target_os = "linux")]
 struct UnusedAtSpawn(Arc<OnceLock<Weak<Session>>>);
+#[cfg(target_os = "linux")]
 impl BrokerSession for UnusedAtSpawn {
     fn on_spawn(&self, _: &BrokerProcess, _: &BrokerControl) -> ToolResult<()> {
         let session = self
@@ -410,6 +416,7 @@ fn report_spawn(
 }
 
 /// An exited but unreaped child must still be acknowledged, not registered.
+#[cfg(target_os = "linux")]
 #[test]
 fn exited_native_child_is_acknowledged_not_registered() {
     use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
@@ -636,6 +643,7 @@ fn exit_watch(pid: u32) -> impl Fn(Duration) -> bool {
 
 /// An exit that completes after the image read is still seen within the bound,
 /// and a child that keeps running is never seen as exited.
+#[cfg(target_os = "linux")]
 #[test]
 fn exit_wait_sees_a_late_exit_and_not_a_live_child() {
     use agent_bridle_core::ConfinedCommand;

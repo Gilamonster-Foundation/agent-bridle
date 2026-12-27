@@ -421,7 +421,6 @@ impl State {
                 // Linux translates from the pidfd. On macOS only the worker
                 // authenticated for this exact request may report a child.
                 // The host checks its live parent, birth and executable.
-                #[cfg(target_os = "linux")]
                 let (parent, birth) = broker_transport::process_parent_and_birth(kernel_pid)?;
                 #[cfg(target_os = "macos")]
                 let (parent, birth, _) = broker_transport::child_parent_birth_and_exit(kernel_pid)?;
