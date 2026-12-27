@@ -157,6 +157,8 @@ impl Session {
 
 struct State {
     broker: Arc<dyn CommandBroker>,
+    #[cfg(target_os = "macos")]
+    receipts: broker_transport::Receipts,
     context: ToolContext,
     control: BrokerControl,
     worker_pid: u32,
@@ -279,6 +281,8 @@ impl State {
                     if let Err(error) = broker_transport::serve_request(
                         stream,
                         &request_state.control,
+                        #[cfg(target_os = "macos")]
+                        &request_state.receipts,
                         expected,
                         |peer, payload, process_handle, deadline| {
                             request_state.control.check()?;
@@ -414,8 +418,9 @@ impl State {
                 )?;
                 #[cfg(target_os = "macos")]
                 let kernel_pid = pid;
-                // The declared inside PID is only compared with translation;
-                // every host lookup starts from the received kernel handle.
+                // Linux translates from the pidfd. On macOS only the worker
+                // authenticated for this exact request may report a child.
+                // The host checks its live parent, birth and executable.
                 let (parent, birth) = broker_transport::process_parent_and_birth(kernel_pid)?;
                 let translated = broker_transport::process_innermost_pid(kernel_pid)?;
                 // An exiting child loses its image before its pidfd turns
@@ -560,6 +565,7 @@ pub(crate) struct BrokerRuntime {
 }
 
 impl BrokerRuntime {
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn start(
         broker: Arc<dyn CommandBroker>,
         context: ToolContext,
@@ -567,9 +573,34 @@ impl BrokerRuntime {
         cancelled: Arc<AtomicBool>,
         deadline: Instant,
     ) -> ToolResult<(Self, UnixStream)> {
+        let (host, worker) = UnixStream::pair()?;
+        let runtime = Self::bind(
+            broker,
+            context,
+            worker_pid,
+            cancelled,
+            deadline,
+            host,
+            #[cfg(target_os = "macos")]
+            agent_bridle_fdguard::mach_receipt::Inbox::new()?,
+        )?;
+        Ok((runtime, worker))
+    }
+
+    pub(crate) fn bind(
+        broker: Arc<dyn CommandBroker>,
+        context: ToolContext,
+        worker_pid: u32,
+        cancelled: Arc<AtomicBool>,
+        deadline: Instant,
+        host: UnixStream,
+        #[cfg(target_os = "macos")] inbox: agent_bridle_fdguard::mach_receipt::Inbox,
+    ) -> ToolResult<Self> {
         let worker_pid = bound_worker_pid(worker_pid)?;
         let state = Arc::new(State {
             broker,
+            #[cfg(target_os = "macos")]
+            receipts: broker_transport::Receipts::new(inbox)?,
             context,
             control: BrokerControl {
                 cancelled,
@@ -584,9 +615,8 @@ impl BrokerRuntime {
             #[cfg(test)]
             fail_next_thread: AtomicBool::new(false),
         });
-        let (host, worker) = UnixStream::pair()?;
         state.listen(host, None)?;
-        Ok((Self { state }, worker))
+        Ok(Self { state })
     }
 }
 
@@ -873,27 +903,6 @@ mod tests {
         )
     }
 
-    /// The transport requires per-message credentials for attributed requests.
-    /// Refuse the configured broker before a Brush worker can run on macOS.
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn brush_refuses_broker_without_writer_attribution() {
-        let (broker, context, seen, _) = fixture();
-        let tool = crate::BrushShellTool::new().with_command_broker(broker);
-        let error = tool
-            .invoke(serde_json::json!({"cmd": ":"}), &context)
-            .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("native command broker is unavailable"),
-            "{error}"
-        );
-        assert!(!seen.load(Ordering::Acquire));
-    }
-
-    #[cfg(target_os = "linux")]
     #[test]
     fn broker_preserves_context_and_releases_owner_after_services_join() {
         let (broker, context, seen, dropped) = fixture();
@@ -929,7 +938,6 @@ mod tests {
         assert!(dropped.load(Ordering::Acquire));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn cancellation_closes_pending_handshake_before_releasing_resources() {
         use std::io::Read;
@@ -963,6 +971,5 @@ mod tests {
         let mut byte = [0];
         assert_eq!(stalled.read(&mut byte).unwrap(), 0);
     }
-    #[cfg(target_os = "linux")]
     mod lifecycle;
 }

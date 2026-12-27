@@ -7,20 +7,20 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 # crates.io metadata — this crate is a published dependency of agent-bridle-core
-# (ADR 0008), so it is NOT `publish = false`. It exists solely to encapsulate the
-# one `unsafe` call the fd-hygiene fix needs, so core can keep `unsafe_code =
-# forbid` (see docs/adr/0026 slice-1 decision).
+# (ADR 0008). See ADR 0026 for the original fd-hygiene boundary.
 keywords = ["capability", "sandbox", "file-descriptor", "cloexec", "agent"]
 categories = ["development-tools", "os::unix-apis"]
 
-# This crate deliberately ALLOWS `unsafe` — it is the encapsulation boundary for
-# the async-signal-safe `close_range` pre-exec that core cannot host. Unsafe is
-# kept to the single documented block in `src/lib.rs`.
+# Keep platform calls, including macOS Mach audit trailers, behind safe APIs
+# so core and the shell can continue to forbid unsafe code.
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { version = "0.2" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.8.1"
 
 # Linux private build isolation: the seccomp network filter and the Landlock
 # access constants used in the single-threaded fork child.

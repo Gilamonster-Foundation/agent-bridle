@@ -30,7 +30,7 @@ use agent_bridle_tool_shell::{
 #[path = "support/posix_discovery.rs"]
 mod posix_discovery;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "support/broker_round_trip.rs"]
 mod broker_round_trip;
 
@@ -93,7 +93,7 @@ fn main() {
     if let Some(code) = agent_bridle_tool_shell::maybe_dispatch() {
         std::process::exit(code);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--broker-reply-fixture"))
     {
         broker_round_trip::helper();
@@ -105,13 +105,11 @@ fn main() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_platform() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
-    #[cfg(target_os = "linux")]
     run_async_case(
         &runtime,
         "broker_prepares_registers_and_replies",
         broker_round_trip::exercise,
     );
-    #[cfg(target_os = "linux")]
     run_async_case(
         &runtime,
         "fast_exiting_command_reports_its_exit_code",

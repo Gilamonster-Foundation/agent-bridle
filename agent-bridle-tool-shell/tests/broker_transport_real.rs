@@ -1,5 +1,5 @@
 //! Real sockets ground the injected endpoint-lifetime tests: a missing hello
-//! reaches the read timeout, and Linux completes the authenticated endpoint exchange.
+//! reaches the read timeout, and both backends complete authenticated exchanges.
 //! Run explicitly with `--broker-transport-real`; cases execute sequentially.
 
 // Keep the production module hierarchy so the codec and transport resolve
@@ -16,11 +16,28 @@ mod shell {
     pub(super) mod broker_transport;
     pub(super) mod command_broker;
     pub(super) mod private_control;
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn write_request(
+        socket: &mut std::os::unix::net::UnixStream,
+        challenge: &[u8],
+    ) -> Vec<u8> {
+        let request =
+            broker_codec::make_frame(vec![], challenge.to_vec(), Default::default(), None, false)
+                .unwrap();
+        broker_codec::write_frame(socket, &request).unwrap();
+        request.id.to_bytes()
+    }
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use shell::{broker_codec, broker_transport, command_broker, private_control};
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--receipt-child") {
+        receipt_child();
+        return;
+    }
     if std::env::args().any(|arg| arg == "--list") {
         if std::env::args().any(|arg| arg == "--ignored") {
             println!("broker_transport_real: test");
@@ -33,8 +50,9 @@ fn main() {
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     server_died_before_hello();
-    // The attributed server requires per-message credentials, available on Linux.
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    shared_socket_cannot_delegate_sender_identity();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     broker_handshakes();
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     panic!("broker transport requires Linux or macOS");
@@ -77,7 +95,82 @@ fn server_died_before_hello() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn receipts() -> broker_transport::Receipts {
+    let inbox = agent_bridle_fdguard::mach_receipt::Inbox::new().unwrap();
+    broker_transport::Receipts::new(inbox).unwrap()
+}
+
+/// Ground the sender check with a second, live copy of this executable. The
+/// socket's owner starts a valid handshake. Its child holds the same socket,
+/// writes the request and sends the correct ID. Only the kernel's receipt
+/// distinguishes the child from the owner after the handshake.
+#[cfg(target_os = "macos")]
+fn shared_socket_cannot_delegate_sender_identity() {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let receipts = receipts();
+    for expected in [Some(std::process::id()), None] {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let control = command_broker::BrokerControl {
+            cancelled: Default::default(),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        std::thread::scope(|scope| {
+            let served = scope.spawn(|| {
+                broker_transport::serve_request(
+                    server,
+                    &control,
+                    &receipts,
+                    expected,
+                    |_, _, _, _| panic!("a different process authorized a callback"),
+                )
+            });
+            client.write_all(&std::process::id().to_le_bytes()).unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("--receipt-child")
+                .stdin(Stdio::from(OwnedFd::from(client.try_clone().unwrap())));
+            agent_bridle_fdguard::deny_inherited_fds(&mut command);
+            let mut child = command.spawn().unwrap();
+            let error = served.join().unwrap().unwrap_err().to_string();
+            assert!(child.wait().unwrap().success());
+            assert!(error.contains("broker receipt sender mismatch"), "{error}");
+        });
+    }
+    println!("shared_socket_cannot_delegate_sender_identity ... ok");
+}
+
+#[cfg(target_os = "macos")]
+fn receipt_child() {
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+
+    let mut socket = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let mut hello = [0; 44];
+    socket.read_exact(&mut hello).unwrap();
+    let id = shell::write_request(&mut socket, &hello[12..]);
+    let mut locator = [0; 16];
+    socket.read_exact(&mut locator).unwrap();
+    agent_bridle_fdguard::mach_receipt::send(
+        &locator,
+        id.try_into().unwrap(),
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    // Stay alive until the server has ruled on the sender.
+    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn broker_handshakes() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
@@ -103,6 +196,8 @@ fn broker_handshakes() {
         .unwrap();
     std::thread::scope(|scope| {
         let server = scope.spawn(move || {
+            #[cfg(target_os = "macos")]
+            let receipts = receipts();
             for _ in 0..iterations {
                 std::thread::yield_now();
                 let stream = receive_control_endpoint(&receiver).unwrap();
@@ -116,6 +211,8 @@ fn broker_handshakes() {
                 broker_transport::serve_request(
                     stream,
                     &control,
+                    #[cfg(target_os = "macos")]
+                    &receipts,
                     Some(std::process::id()),
                     |_, payload, process, _| {
                         assert!(process.is_none());

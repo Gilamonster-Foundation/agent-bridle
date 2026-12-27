@@ -64,7 +64,7 @@ impl BrokerControl {
     }
 }
 
-/// Helper identity observed and verified by the Linux Brush runtime.
+/// Helper identity observed and verified by the Linux and macOS Brush runtimes.
 ///
 /// Other integrations must also derive these fields from kernel observations
 /// before admitting the callback.
@@ -84,7 +84,7 @@ pub struct BrokerPeer {
     pub parent_birth: u64,
 }
 
-/// Native process identity captured by the Linux Brush runtime at registration.
+/// Native process identity captured by Brush at registration on Linux and macOS.
 ///
 /// Other integrations must also verify these fields against the native child
 /// before admitting helper requests.
