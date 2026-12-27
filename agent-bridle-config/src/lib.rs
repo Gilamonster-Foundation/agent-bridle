@@ -6,10 +6,10 @@
 //! one key (e.g. `BRIDLE_LIMITS_MAX_TIMEOUT_SECS=120`) overrides only that field
 //! and leaves its siblings at the lower layer's value.
 //!
-//! The config TYPES live in `agent-bridle-core` (serde-only); this crate is the
-//! only place `toml`/env I/O lives, keeping core lean (ADR 0008/0017). It tunes
-//! **mechanism** only — the `Caveats` grant (authority) is sourced separately
-//! (`agent-bridle-mcp`'s caveats source), and its deny-all default is untouched.
+//! This crate loads `[bridle]` settings into the configuration types in
+//! `agent-bridle-core`. It shares the TOML parser with core policy files
+//! and MCP. The server reads `[caveats]` separately and denies all access
+//! when the operator supplies no grant.
 //!
 //! [`resolve`] is a **pure function** of `(file, env, api)` — unit-testable with
 //! in-memory inputs, no process state. [`load`] is the thin process-facing wrapper.
@@ -490,3 +490,5 @@ mod tests {
         .is_err());
     }
 }
+
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 11:53 EST | Date: 2026-12-27
