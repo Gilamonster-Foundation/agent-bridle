@@ -33,7 +33,9 @@ use agent_bridle_core::{
 use async_trait::async_trait;
 use brush_builtins::{default_builtins, BuiltinSet};
 use brush_core::builtins::Registration;
-use brush_core::extensions::{DefaultErrorFormatter, ShellExtensionsImpl};
+use brush_core::extensions::{
+    DefaultErrorFormatter, DefaultProcessLauncher, DefaultTaskSpawner, ShellExtensionsImpl,
+};
 use brush_core::filter::NoOpSourceFilter;
 use brush_core::openfiles::{OpenFile, OpenFiles};
 use brush_core::variables::ShellVariable;
@@ -71,6 +73,8 @@ fn default_timeout() -> Duration {
 /// by this engine: the default error formatter plus the capability interceptor.
 type LeashedExtensions = ShellExtensionsImpl<
     DefaultErrorFormatter,
+    DefaultProcessLauncher,
+    DefaultTaskSpawner,
     CaveatInterceptor,
     NoOpSourceFilter,
     CaveatInterceptor,
@@ -107,6 +111,8 @@ pub struct BrushShellTool {
     timeout: Duration,
     sandbox_policy: Arc<SandboxPolicy>,
     named_host_roots: bool,
+    git_commit_guard: bool,
+    build_profile: Option<crate::BuildProfile>,
 }
 
 impl std::fmt::Debug for BrushShellTool {
@@ -138,6 +144,8 @@ impl BrushShellTool {
             timeout: default_timeout(),
             sandbox_policy: Arc::new(SandboxPolicy::default()),
             named_host_roots: false,
+            git_commit_guard: false,
+            build_profile: None,
         }
     }
 
@@ -198,6 +206,23 @@ impl BrushShellTool {
     #[must_use]
     pub fn with_private_build_scratch(mut self, paths: Vec<std::path::PathBuf>) -> Self {
         self.private_build_scratch = paths;
+        self
+    }
+
+    /// Require broker preparation for Git commits and refuse other
+    /// commit-producing lifecycle operations at final argv authorization.
+    /// Direct spawns only. Child processes of a native launcher retain the OS fence.
+    #[must_use]
+    pub fn with_git_commit_guard(mut self) -> Self {
+        self.git_commit_guard = true;
+        self
+    }
+
+    /// Apply a host-approved build profile to selected external commands.
+    /// Redirects and all other commands use the profile's ordinary scope.
+    #[must_use]
+    pub fn with_build_profile(mut self, profile: crate::BuildProfile) -> Self {
+        self.build_profile = Some(profile);
         self
     }
 
@@ -304,6 +329,9 @@ impl Tool for BrushShellTool {
         // configured timeout, clamped to the limits ceiling.
         let limits = &self.limits;
         let request = crate::request::ShellRequest::parse(&args)?;
+        if let Some(profile) = &self.build_profile {
+            profile.admit(cx)?;
+        }
         let cmd = request.require_cmd("brush")?.to_string();
         let timeout = request.timeout(limits, self.timeout);
         let cwd = request
@@ -332,7 +360,10 @@ impl Tool for BrushShellTool {
             .or_insert_with(|| path_value.clone());
 
         if let Some((root, argv)) = crate::named_host_root::select_named_host_root(
-            self.named_host_roots && self.command_broker.is_none(),
+            self.named_host_roots
+                && self.command_broker.is_none()
+                && !self.git_commit_guard
+                && self.build_profile.is_none(),
             &cmd,
             cx.caveats(),
         )
@@ -401,6 +432,8 @@ impl Tool for BrushShellTool {
         )
         .with_launcher_image_dir(self.launcher_image_dir.clone());
         payload.broker = self.command_broker.is_some();
+        payload.git_commit_guard = self.git_commit_guard;
+        payload.build_profile = self.build_profile.clone();
         let confined = worker.spawn(cx, &nonce, &cwd)?;
         // The mechanism the funnel admitted for the worker, stdio posture
         // included (#492). Rebuilding it here would drop that posture and
@@ -2053,4 +2086,4 @@ mod handshake_error_tests {
     }
 }
 
-// Model: gpt-6-astra | Harness: Codex 0.153.4 | Operator: Shawn Hartsock | Time: 22:29 UTC | Date: 2026-09-12
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:19 EST | Date: 2026-12-27
