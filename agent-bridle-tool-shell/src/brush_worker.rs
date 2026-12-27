@@ -36,6 +36,10 @@ pub(crate) struct WorkerPayload {
     max_output: usize,
     #[serde(default)]
     pub(crate) broker: bool,
+    #[serde(default)]
+    pub(crate) git_commit_guard: bool,
+    #[serde(default)]
+    pub(crate) build_profile: Option<crate::BuildProfile>,
     /// Host-supplied directory of the real developer tools.
     #[serde(default)]
     launcher_image_dir: Option<std::path::PathBuf>,
@@ -56,6 +60,8 @@ impl WorkerPayload {
             env,
             max_output,
             broker: false,
+            git_commit_guard: false,
+            build_profile: None,
             launcher_image_dir: None,
         }
     }
@@ -100,7 +106,7 @@ fn receive_request() -> Result<(WorkerPayload, ToolContext, Option<WorkerEndpoin
     if !request.has_supported_version() {
         return Err("unsupported worker protocol version".to_string());
     }
-    let (nonce, authority, payload) = request.into_parts();
+    let (nonce, authority, mut payload) = request.into_parts();
     let expected = std::env::var("AGENT_BRIDLE_WORKER_NONCE")
         .map_err(|_| "worker nonce is absent".to_string())?;
     if nonce != expected {
@@ -110,8 +116,13 @@ fn receive_request() -> Result<(WorkerPayload, ToolContext, Option<WorkerEndpoin
     // Core re-mints through `Gate::authorize`, re-applying the delegated
     // per-axis floor and the sandbox kind of the fence this worker runs under.
     let cx = authority
-        .authorize(&WorkerTool)
+        .authorize_stage(&WorkerTool(
+            payload.build_profile.as_ref().map(|p| p.ordinary.clone()),
+        ))
         .map_err(|error| format!("worker authorization failed: {error}"))?;
+    if let Some(profile) = &mut payload.build_profile {
+        profile.worker = Some(Arc::new(authority));
+    }
     Ok((payload, cx, endpoint))
 }
 
@@ -132,6 +143,8 @@ fn run(request: WorkerPayload, cx: ToolContext, endpoint: Option<WorkerEndpoint>
     let cancel = Arc::new(AtomicBool::new(false));
     let interceptor = CaveatInterceptor::new(cx, Arc::clone(&sink))
         .with_cancel(Arc::clone(&cancel))
+        .with_git_commit_guard(request.git_commit_guard)
+        .with_build_profile(request.build_profile)
         .with_launcher_image_dir(request.launcher_image_dir.clone());
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -226,10 +239,16 @@ fn run(request: WorkerPayload, cx: ToolContext, endpoint: Option<WorkerEndpoint>
     }
 }
 
-struct WorkerTool;
+struct WorkerTool(Option<agent_bridle_core::Caveats>);
 
 #[async_trait::async_trait]
 impl Tool for WorkerTool {
+    fn required(&self) -> agent_bridle_core::Caveats {
+        self.0
+            .clone()
+            .unwrap_or_else(agent_bridle_core::Caveats::top)
+    }
+
     fn name(&self) -> &str {
         "brush-worker"
     }
