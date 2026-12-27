@@ -192,6 +192,71 @@ pub(super) async fn exercise() {
     }
 }
 
+/// `/bin/sh` on macOS execs the selected shell. Its helpers are accepted only
+/// when the host names that image.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct Launcher(Option<std::path::PathBuf>);
+#[cfg(target_os = "macos")]
+impl CommandBroker for Launcher {
+    fn prepare(
+        &self,
+        _: &BrokerCommand,
+        _: &ToolContext,
+        _: &BrokerControl,
+    ) -> ToolResult<Option<PreparedBrokerCommand>> {
+        Ok(Some(PreparedBrokerCommand {
+            args: Some(vec![
+                "-c".into(),
+                r#""$1" --broker-reply-fixture; exit $?"#.into(),
+                "fixture".into(),
+                std::env::current_exe()?.into_os_string(),
+            ]),
+            expected_process_image: self.0.clone(),
+            env: Vec::new(),
+            target_fd: ENDPOINT,
+            session: Arc::new(self.clone()),
+        }))
+    }
+}
+#[cfg(target_os = "macos")]
+impl BrokerSession for Launcher {
+    fn on_spawn(&self, _: &BrokerProcess, _: &BrokerControl) -> ToolResult<()> {
+        Ok(())
+    }
+    fn request(&self, _: &BrokerPeer, _: &[u8], _: &BrokerControl) -> ToolResult<Vec<u8>> {
+        assert!(self.0.is_some(), "helper of an undeclared image was served");
+        Ok(b"broker reply".to_vec())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn sh_launcher_requires_its_expected_image() {
+    let selected = std::fs::canonicalize("/private/var/select/sh").unwrap();
+    for image in [Some(selected), None] {
+        let declared = image.is_some();
+        let tool = BrushShellTool::new().with_command_broker(Arc::new(Launcher(image)));
+        let grant = Caveats {
+            #[cfg(feature = "macos-seatbelt")]
+            net: Scope::none(),
+            ..Caveats::top()
+        };
+        let context = Gate::new(0).authorize(&tool, &grant).unwrap();
+        let result = tool
+            .invoke(serde_json::json!({"cmd": "/bin/sh -c 'exit 7'"}), &context)
+            .await;
+        if declared {
+            let result = result.unwrap();
+            assert_eq!(result["exit_code"], 0, "{result}");
+            assert_eq!(result["stdout"], "broker reply", "{result}");
+        } else if let Ok(result) = result {
+            // Registration itself refuses if the exec has already happened.
+            assert_ne!(result["exit_code"], 0, "{result}");
+            assert_ne!(result["stdout"], "broker reply", "{result}");
+        }
+    }
+}
+
 /// A broker that declares a read-only resource directory.
 #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
 struct ResourcePrepare(std::path::PathBuf);

@@ -115,6 +115,12 @@ fn run_platform() {
         "fast_exiting_command_reports_its_exit_code",
         broker_round_trip::fast_exiting_command_reports_its_exit_code,
     );
+    #[cfg(target_os = "macos")]
+    run_async_case(
+        &runtime,
+        "sh_launcher_requires_its_expected_image",
+        broker_round_trip::sh_launcher_requires_its_expected_image,
+    );
     #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
     run_async_case(
         &runtime,

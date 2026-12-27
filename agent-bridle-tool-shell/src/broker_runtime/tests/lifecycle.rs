@@ -511,6 +511,13 @@ fn exited_native_child_is_acknowledged_not_registered() {
         acknowledged.err()
     );
 
+    // The acknowledgement uses the invocation but registers no helper parent.
+    {
+        let session = runtime.state.sessions.lock().unwrap()[&id].clone();
+        assert!(session.used.load(Ordering::Acquire));
+        assert!(session.registered.lock().unwrap().is_none());
+    }
+
     // Third: a second Spawn for the same invocation is refused.
     let second = report_spawn(&client, id, child.id(), child.id());
     assert!(
@@ -519,6 +526,93 @@ fn exited_native_child_is_acknowledged_not_registered() {
     );
     let _ = child.kill();
     child.wait().unwrap();
+    drop(runtime);
+}
+
+/// macOS has no pidfd, so an exit counts only for the same parent and birth,
+/// and only until the child is reaped. A reaped child is refused.
+#[cfg(target_os = "macos")]
+#[test]
+fn exit_evidence_requires_the_same_unreaped_child() {
+    use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+    let (_, context, _, _) = fixture();
+    let (runtime, endpoint) = start(Arc::new(Exits(Arc::new(OnceLock::new()))), context);
+    let client = BrokerClient::new(endpoint);
+    let reply = client
+        .request_inner(
+            &encode(&Request::Prepare(BrokerCommand {
+                program: "/usr/bin/true".into(),
+                original_command: "reaped".into(),
+                argv0: "reaped".into(),
+                args: Vec::new(),
+                env: Vec::new(),
+                cwd: std::env::current_dir().unwrap(),
+            }))
+            .unwrap(),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    let Reply::Prepared(Some((id, _))) = decode(&reply.payload).unwrap() else {
+        panic!("prepared reply expected");
+    };
+    let session = runtime.state.sessions.lock().unwrap()[&id].clone();
+
+    let context = Gate::new(0)
+        .authorize(&ContextTool, &Caveats::top())
+        .unwrap();
+    let mut child = agent_bridle_core::ConfinedCommand::new("/usr/bin/true")
+        .spawn(&context)
+        .unwrap()
+        .child;
+    let pid = child.id();
+    waitid(
+        WaitId::Pid(Pid::from_raw(pid as i32).unwrap()),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )
+    .unwrap();
+    let (parent, birth, exited) = broker_transport::child_parent_birth_and_exit(pid).unwrap();
+    assert!(exited);
+    let exits = |parent, birth| child_exits_within(pid, parent, birth, Duration::ZERO);
+    assert!(exits(parent, birth));
+    assert!(!exits(parent + 1, birth), "another parent's child");
+    assert!(!exits(parent, birth + 1), "another incarnation of the PID");
+
+    // `sleep` replaces the shell and never reaps the shell's exited child.
+    let mut other = agent_bridle_core::ConfinedCommand::new("/bin/bash")
+        .args(["-c", "/usr/bin/true & echo $!; exec /bin/sleep 30"])
+        .stdout(std::process::Stdio::piped())
+        .spawn(&context)
+        .unwrap()
+        .child;
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(other.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    let grandchild = line.trim().parse().unwrap();
+    let (parent_of, born, _) = broker_transport::child_parent_birth_and_exit(grandchild).unwrap();
+    assert_eq!(parent_of, other.id());
+    assert!(child_exits_within(
+        grandchild,
+        parent_of,
+        born,
+        Duration::from_secs(30)
+    ));
+    let foreign = report_spawn(&client, id, grandchild, grandchild).map(|_| ());
+    let _ = other.kill();
+    other.wait().unwrap();
+    assert!(
+        foreign
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("does not match")),
+        "another process's exited child was acknowledged: {foreign:?}"
+    );
+
+    child.wait().unwrap();
+    assert!(!exits(parent, birth), "a reaped child");
+    assert!(report_spawn(&client, id, pid, pid).is_err());
+    assert!(!session.used.load(Ordering::Acquire));
     drop(runtime);
 }
 
@@ -536,8 +630,6 @@ fn exit_watch(pid: u32) -> impl Fn(Duration) -> bool {
     #[cfg(target_os = "macos")]
     {
         let (parent, birth) = broker_transport::process_parent_and_birth(pid).unwrap();
-        // Another process's identity never counts as this child's exit.
-        assert!(!child_exits_within(pid, parent, birth + 1, Duration::ZERO));
         move |bound| child_exits_within(pid, parent, birth, bound)
     }
 }
