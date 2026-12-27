@@ -7,8 +7,9 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 Third-party components
 ================================================================================
 
-This product depends on `brush` (brush-core, brush-builtins,
-brush-coreutils-builtins) — a POSIX/bash shell runtime in Rust — used by the
+This product depends on the Brush shell packages (brush-ocap-parser,
+brush-ocap-core, brush-ocap-winnow-args-adapter, brush-ocap-builtins and
+brush-ocap-coreutils-builtins). These provide the POSIX/Bash runtime for the
 `agent-bridle-tool-shell` crate with the `brush` feature. The
 `carried-coreutils` feature adds the focused bundled utility set used as the
 carried, batteries-included shell/coreutils runtime ("the hands").
@@ -185,3 +186,5 @@ implementation (the serde_bytes dependency is used under Apache-2.0):
 
 The macOS broker uses mach2 under Apache-2.0 for the Mach IPC bindings.
   mach2                https://github.com/JohnTitor/mach2
+
+Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:20 EST | Date: 2026-12-27
