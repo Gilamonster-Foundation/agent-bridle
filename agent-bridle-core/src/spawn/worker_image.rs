@@ -46,24 +46,43 @@ impl WorkerImage {
                 )
                 .map_err(|e| ToolError::denied(format!("cannot bind worker image: {e}")))?,
             );
-            if !file.metadata()?.is_file() {
-                return Err(ToolError::denied(
-                    "trusted worker image must be a regular file",
-                ));
-            }
-            // Command's stdio setup may overwrite descriptors 0..=2. Duplicate
-            // into the non-stdio range without reopening the object.
-            let file =
-                File::from(rustix::io::fcntl_dupfd_cloexec(&file, 3).map_err(|e| {
-                    ToolError::denied(format!("cannot retain worker descriptor: {e}"))
-                })?);
-            Ok(Self { program, file })
+            Self::retain(program, file)
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (kind, program);
             Err(ToolError::denied("trusted worker image binding is unsupported on this platform; refusing pathname execution"))
         }
+    }
+
+    /// The kernel supplies this image even when the installed name has gone
+    /// away. Only the fixed worker route may select it. Deliberately follow
+    /// this one kernel link, never a supplied pathname or a replacement file.
+    #[cfg(target_os = "linux")]
+    pub(super) fn running(program: &str) -> ToolResult<Self> {
+        let file = rustix::fs::open(
+            "/proc/self/exe",
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|e| ToolError::denied(format!("cannot bind running worker image: {e}")))?;
+        Self::retain(program.to_owned(), File::from(file))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retain(program: String, file: File) -> ToolResult<Self> {
+        if !file.metadata()?.is_file() {
+            return Err(ToolError::denied(
+                "trusted worker image must be a regular file",
+            ));
+        }
+        // Command's stdio setup may overwrite descriptors 0..=2. Duplicate
+        // into the non-stdio range without reopening the object.
+        let file = File::from(
+            rustix::io::fcntl_dupfd_cloexec(&file, 3)
+                .map_err(|e| ToolError::denied(format!("cannot retain worker descriptor: {e}")))?,
+        );
+        Ok(Self { program, file })
     }
 
     /// Linux resolves this magic link to the held descriptor at exec, even if

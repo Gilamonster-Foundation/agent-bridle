@@ -43,7 +43,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # Parses the `[caveats]` table in ~/.agent-bridle/config.toml into the
 # agent-mesh `Caveats` serde shape (the second leash source).
-toml = "0.8"
+toml.workspace = true
 # Async stdio + the JSON-RPC read/dispatch/write loop. The MCP frontend is a
 # leaf, so tokio lives here (not in core).
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal", "sync"] }
@@ -51,3 +51,5 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "
 [dev-dependencies]
 async-trait = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+# Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:38 EST | Date: 2026-12-27

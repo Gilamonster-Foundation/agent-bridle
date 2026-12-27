@@ -7,9 +7,12 @@ authority types (`Caveats`, `Scope`, `CountBound`) from `agent-mesh-protocol`
 so every host and tool speaks one lattice.
 
 Trusted-worker image binding (PR #419) is specific to the Linux Landlock
-backend. The worker is opened once through the held-root resolver and must be
-a regular file. Landlock read/exec exceptions use that descriptor, and execution
-uses its `/proc/self/fd` operand with close-on-exec retained. Path replacement
+backend. A trusted worker with no extra read resources can reuse the running
+executable through `/proc/self/exe`. Replacing the installed binary leaves the
+current session on its original image. A worker that declares extra read
+resources still binds its image through the held-root resolver. Both routes
+require a regular file. Landlock read and execute rules use its descriptor.
+Execution uses the `/proc/self/fd` operand with close-on-exec. Path replacement
 cannot change the launched object or widen the exception to a directory; this
 pins an inode, not immutable contents. Missing procfs or unsupported descriptor
 execution refuses the Landlock launch, without falling back to the pathname.

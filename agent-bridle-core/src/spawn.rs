@@ -997,6 +997,9 @@ pub struct ConfinedCommand {
     /// Put the child in a fresh process group so a supervising caller can
     /// terminate the complete descendant tree at a timeout boundary.
     new_process_group: bool,
+    /// The fixed Linux worker needs no installed pathname unless it uses aliases.
+    #[cfg(target_os = "linux")]
+    worker_from_running_image: bool,
     /// Validated fixed-worker alias roots; only SandboxedWorker can set these.
     worker_read_resources: BTreeSet<String>,
     #[cfg(target_os = "macos")]
@@ -1032,6 +1035,8 @@ impl ConfinedCommand {
             stdout: None,
             stderr: None,
             new_process_group: false,
+            #[cfg(target_os = "linux")]
+            worker_from_running_image: false,
             worker_read_resources: BTreeSet::new(),
             #[cfg(target_os = "macos")]
             broker: None,
@@ -1261,7 +1266,15 @@ impl ConfinedCommand {
         // dispatch, never a pathname fallback after a failed Landlock bind.
         let worker_image =
             if authority == SpawnAuthority::TrustedWorker && kind == SandboxKind::Landlock {
-                Some(WorkerImage::bind(kind, &self.program)?)
+                #[cfg(target_os = "linux")]
+                let image = if self.worker_from_running_image {
+                    WorkerImage::running(&self.program)?
+                } else {
+                    WorkerImage::bind(kind, &self.program)?
+                };
+                #[cfg(not(target_os = "linux"))]
+                let image = WorkerImage::bind(kind, &self.program)?;
+                Some(image)
             } else {
                 None
             };
@@ -1411,6 +1424,8 @@ impl ConfinedCommand {
             private_build_scratch,
             // Already consumed above into `sandbox` via `best_available_sandbox`.
             sandbox_policy: _,
+            #[cfg(target_os = "linux")]
+            worker_from_running_image,
             worker_read_resources,
             #[cfg(target_os = "macos")]
                 broker: _,
@@ -1442,6 +1457,10 @@ impl ConfinedCommand {
             // a second target string. Verification consumes fresh backend state.
             let exec_operand = match &worker_image {
                 Some(image) => image.exec_operand()?,
+                #[cfg(target_os = "linux")]
+                None if worker_from_running_image && kind == SandboxKind::None => {
+                    "/proc/self/exe".to_owned()
+                }
                 None => program.clone(),
             };
             let (spawn_program, spawn_args) = wrap_argv(&prefix, &exec_operand, &args);
@@ -1845,8 +1864,18 @@ impl SandboxedWorker {
         cx.check_path_read(cwd)?;
         let request_caveats = cx.caveats().clone();
         let request_strength_floor = cx.strength_floor();
+        // The kernel-reported name is declaration text for an ordinary Linux
+        // worker. Reopening it would lose the running image on package upgrade.
+        // Alias roots still require a canonical target on disk.
+        let running = cfg!(target_os = "linux") && self.read_only_resources.is_empty();
         let executable = std::env::current_exe()
-            .and_then(std::fs::canonicalize)
+            .and_then(|path| {
+                if running {
+                    Ok(path)
+                } else {
+                    path.canonicalize()
+                }
+            })
             .map_err(|error| ToolError::denied(format!("worker executable is invalid: {error}")))?;
         // Read once, so validation and the spawn below cannot disagree.
         let unbridled = crate::is_unbridled();
@@ -1905,6 +1934,10 @@ impl SandboxedWorker {
             for (name, value) in self.temporary_env {
                 command = command.env(name, value);
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            command.worker_from_running_image = running;
         }
         command.worker_read_resources = worker_read_resources;
         #[cfg(target_os = "macos")]
@@ -6146,4 +6179,4 @@ mod seatbelt_child_tests {
     }
 }
 
-// Model: gpt-6-astra | Harness: Codex 0.153.4 | Operator: Shawn Hartsock | Time: 22:29 UTC | Date: 2026-09-12
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 23:45 EST | Date: 2026-12-26

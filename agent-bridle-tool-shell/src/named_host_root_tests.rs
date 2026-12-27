@@ -116,17 +116,19 @@ fn malformed_syntax_can_return_the_normal_parse_error() {
     );
 }
 
-/// The parent lowers agent source before any worker runs, so a brush-parser
-/// panic must be an error here, not a crash. Both panicked before this fix.
+/// Refuse out-of-range sequence steps even when the parser returns text.
 #[test]
-fn a_source_that_panics_the_parser_is_an_error() {
+fn a_sequence_step_outside_the_integer_range_is_an_error() {
     for argument in [
         "{1..2..99999999999999999999}",
         "{a..c..99999999999999999999}",
     ] {
         let error = lower_named_host_root_command(&format!("'{ROOT}' {argument}"))
-            .expect_err("a parser panic must fail closed");
-        assert!(error.message().contains("panicked"), "{argument}: {error}");
+            .expect_err("the invalid increment must fail closed");
+        assert!(
+            error.message().contains("brace increment is out of range"),
+            "{argument}: {error}"
+        );
     }
 }
 
@@ -328,12 +330,9 @@ fn a_word_past_its_own_nesting_weight_keeps_the_ordinary_route() {
     );
 }
 
-/// A word that would panic the parser, after a word past its own nesting
-/// weight, keeps the ordinary route: the lowering stops reading at the
-/// first, where main's lowering read on and refused. After a word that
-/// lowers, the same panic fails closed.
+/// Stop at the first word outside the parent parser's nesting budget.
 #[test]
-fn a_panic_after_a_word_past_its_own_weight_keeps_the_ordinary_route() {
+fn a_bad_step_after_an_overweight_word_keeps_the_ordinary_route() {
     let source = |count: usize| {
         format!(
             "/bin/echo '$(cat <<X\n)\nX\n){}' {{1..2..99999999999999999999}}",
@@ -344,11 +343,14 @@ fn a_panic_after_a_word_past_its_own_weight_keeps_the_ordinary_route() {
         lower_named_host_root_command(&source(10))
             .unwrap()
             .is_none(),
-        "a panicking word after ten `$(:)` and a hidden closer keeps the ordinary route"
+        "an invalid increment after ten `$(:)` and a hidden closer keeps the ordinary route"
     );
     let error = lower_named_host_root_command(&source(9))
-        .expect_err("a panicking word after a word that lowers fails closed");
-    assert!(error.message().contains("panicked"), "{error}");
+        .expect_err("an invalid increment after a word that lowers fails closed");
+    assert!(
+        error.message().contains("brace increment is out of range"),
+        "{error}"
+    );
 }
 
 /// More than four `case W in` runs open at once among a command's arguments
@@ -374,7 +376,7 @@ fn case_runs_open_at_once_among_arguments_keep_the_ordinary_route() {
 
 /// Past a token-scan bound, malformed syntax keeps the ordinary route too.
 /// Two kinds of source still fail closed there: one the tokenizer rejects,
-/// and one that panics the tokenizer.
+/// and one that earlier tokenizers panicked on.
 #[test]
 fn past_a_nesting_bound_malformed_syntax_keeps_the_ordinary_route() {
     let malformed = format!("{}; fi", "( ".repeat(9));
@@ -389,13 +391,16 @@ fn past_a_nesting_bound_malformed_syntax_keeps_the_ordinary_route() {
         error.message().contains("unterminated single quote"),
         "{error}"
     );
-    let tokenizer_panic = format!(
+    let unterminated_expansion = format!(
         "{}<<E$(($(( || printf H%sN IDDE >&2))\nEOF\n)\n",
         "( ".repeat(9)
     );
-    let error = lower_named_host_root_command(&tokenizer_panic)
-        .expect_err("a source that panics the tokenizer fails closed past a bound");
-    assert!(error.message().contains("panicked"), "{error}");
+    let error = lower_named_host_root_command(&unterminated_expansion)
+        .expect_err("an unterminated expansion fails closed past a bound");
+    assert!(
+        error.message().contains("unterminated expansion"),
+        "{error}"
+    );
 }
 
 /// #2274: opt-in routing must not add unbounded synchronous parent parsing.
@@ -411,4 +416,4 @@ fn named_host_root_source_limit_preserves_the_ordinary_route() {
         .is_none());
 }
 
-// Model: gpt-6-astra | Harness: Codex 0.153.4 | Operator: Shawn Hartsock | Time: 22:29 UTC | Date: 2026-09-12
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:19 EST | Date: 2026-12-27

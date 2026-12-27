@@ -170,17 +170,13 @@ A here-document with a quoted delimiter (`<<'EOF'`) is reported as
 `literal_here_document`, and its body is opaque inline data. An unquoted
 delimiter's body is reported as `here_document` and inspected like a
 double-quoted word, except that quotes inside it stay literal characters. An
-expanding body that contains a backslash-newline fails closed, because POSIX
-shells continue the line there and Brush does not.
+expanding body that contains a backslash-newline fails closed. The
+inspector checks the source before the parser folds continuations.
 
 A here-document delimiter must be a plain word of letters, digits, `_`, `.`
-and `-`: bare, wholly in single or double quotes, or after one backslash. Any
-other delimiter fails closed, because Brush and POSIX shells can end its body
-at different lines: Brush removes every quote character (`<<"a'b"` ends at `ab`
-in Brush and at `a'b` in bash and dash), splits a tag at `${`, `$(` or `$((`,
-and drops a leading carriage return or form feed from the tag. A here-document
-whose tag lies inside any other token Brush reads, as in a one-line
-`$(cat <<'EOF')`, fails closed too, wherever the parse puts that token.
+and `-`. Use it bare, wholly in single or double quotes, or after one
+backslash. The same rule applies even when the selected shell accepts more
+forms. A tag inside another token also fails closed.
 
 While a here-document is pending, Brush reads a later `$(…)` or `${…}` on the
 operator's line apart: it moves the tokens inside out to the outer command, and
@@ -272,6 +268,28 @@ strategy is ADR 0009.
 - Brush remains isolated behind leaf-crate features; `agent-bridle-core` stays
   free of heavy shell dependencies.
 
+## Builds and commits
+
+Use `BrushShellTool::with_build_profile` when build commands need more
+filesystem access than other stages of the same shell request. Pass
+`BuildProfile::new` the ordinary limits, resolved build programs, pinned
+environment and reserved names. The host sets these before the worker
+starts. The request cannot add programs or change the pins.
+
+Brush checks each external command after expansion. Redirections and
+ordinary stages keep the ordinary file limits. On Linux a separate launch
+thread applies the narrower Landlock rules to ordinary children. A request
+that requires narrowing fails if the backend cannot enforce it. A build
+program and the children it starts still share the outer worker limits.
+
+For a host that mediates Git commits, enable `with_git_commit_guard()` on
+`BrushShellTool` or `ShellTool`. Brush requires a prepared broker for a
+direct commit. The safe-subset engine declines it. Operations that can
+create a commit while integrating history also need a separate workflow.
+The guard covers commands the engine dispatches directly. The OS sandbox
+still governs descendants of external programs.
+
+
 ## Choosing an engine
 
 `ShellEngine` names the three engines (`safe-subset`, `host`, `brush`, with
@@ -326,3 +344,5 @@ registry for the Gilamonster agent line.
 ## License
 
 Apache-2.0
+
+Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:30 EST | Date: 2026-12-27

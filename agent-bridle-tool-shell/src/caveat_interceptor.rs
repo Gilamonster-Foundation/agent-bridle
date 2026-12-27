@@ -149,9 +149,21 @@ pub struct CaveatInterceptor {
     /// tool a platform locator stub would only forward to. `None` leaves
     /// every command unchanged.
     launcher_image_dir: Option<std::path::PathBuf>,
+    git_commit_guard: bool,
+    build_profile: Option<Arc<crate::BuildProfile>>,
 }
 
 impl CaveatInterceptor {
+    pub(crate) fn with_build_profile(mut self, profile: Option<crate::BuildProfile>) -> Self {
+        self.build_profile = profile.map(Arc::new);
+        self
+    }
+
+    pub(crate) fn with_git_commit_guard(mut self, enabled: bool) -> Self {
+        self.git_commit_guard = enabled;
+        self
+    }
+
     /// Build an interceptor that enforces `cx`'s effective caveats and records
     /// every denial it makes into `sink`.
     ///
@@ -168,6 +180,8 @@ impl CaveatInterceptor {
             broker: None,
             allow_cache: Some(Arc::new(Mutex::new(HashSet::new()))),
             launcher_image_dir: None,
+            git_commit_guard: false,
+            build_profile: None,
         }
     }
 
@@ -459,7 +473,6 @@ impl CmdExecFilter for CaveatInterceptor {
         &self,
         params: ExternalCmdParams<'a, SE>,
     ) -> PreFilterResult<ExternalCmdParams<'a, SE>, brush_core::filter::ExternalCmdOutput> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut params = params;
         // Before the broker sees the command: it must describe the image that
         // will actually run. Admission of the final program still follows in
@@ -483,7 +496,49 @@ impl CmdExecFilter for CaveatInterceptor {
                 ));
             }
         }
+        if let Some(profile) = &self.build_profile {
+            profile.prepare(&mut params.command);
+        }
         PreFilterResult::Continue(params)
+    }
+
+    fn spawn_setup(
+        &self,
+        command: &brush_core::filter::ExternalCommand,
+    ) -> Option<brush_core::filter::SpawnSetup> {
+        let profile = self.build_profile.as_ref()?;
+        if profile.selected(command) && profile.verified(command) {
+            return None;
+        }
+
+        let program = command.program().to_string_lossy().into_owned();
+        #[cfg(feature = "carried-coreutils")]
+        let logical = crate::coreutils_dispatch::logical_carried_command(
+            &program,
+            &command
+                .args()
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+        );
+        #[cfg(not(feature = "carried-coreutils"))]
+        let logical: Option<String> = None;
+        let carried = logical.is_some();
+        let name = logical.unwrap_or(program);
+        let worker = profile.worker.clone();
+        let policy = self.clone();
+        Some(Box::new(move || {
+            let refuse = |reason: String| {
+                policy.record(DenialKind::Exec, name.as_str(), reason.as_str());
+                exec_denied(&name, reason)
+            };
+            let (Some(worker), Some(cx)) = (worker, &policy.cx) else {
+                return Err(refuse("missing authenticated worker authority".to_owned()));
+            };
+            worker
+                .restrict_stage(cx, carried)
+                .map_err(|err| refuse(err.to_string()))
+        }))
     }
 
     async fn external_cmd_spawned(
@@ -585,6 +640,27 @@ impl CmdExecFilter for CaveatInterceptor {
                 "final executable is unresolved; an explicit program path is required",
             ));
         };
+        if self.git_commit_guard {
+            // Delegations above have already been checked against this
+            // invocation's prepared native commands. argv0 grants nothing.
+            #[cfg(unix)]
+            let prepared = !params.command.delegated_fds().is_empty();
+            #[cfg(not(unix))]
+            let prepared = false;
+            crate::git_commit::check(&program, params.command.args(), prepared).map_err(deny)?;
+        }
+        if let Some(profile) = &self.build_profile {
+            if profile.selected(&params.command) {
+                if !profile.verified(&params.command) {
+                    return Err(deny("build environment changed after preparation"));
+                }
+                if profile.direct(&program) {
+                    // The host supplied this exception only for the admitted
+                    // command. Never add it to the ordinary allow cache.
+                    return Ok(());
+                }
+            }
+        }
         let program = program
             .to_str()
             .ok_or_else(|| deny("executable path is not representable by the exec grant"))?;
@@ -1006,6 +1082,124 @@ mod tests {
         let (interceptor, sink) = interceptor_with_sink(Caveats::default());
         assert!(matches!(interceptor.check_cancelled("rm"), Ok(())));
         assert!(drain(&sink).is_empty(), "an Allow records no denial");
+    }
+
+    /// A resolved Git invocation needs the native broker for a commit.
+    /// A single recovery argument is different from a message with the same text.
+    #[tokio::test]
+    async fn git_recovery_is_classified_from_final_arguments() {
+        let shell = policy_test_shell().await;
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let (policy, sink) = interceptor_with_sink(Caveats::top());
+        let policy = policy.with_git_commit_guard(true);
+        let check = |args: &[&str]| {
+            let mut command = brush_core::filter::ExternalCommand::new(cwd.join("git"));
+            command.set_current_dir(&cwd).clear_env().args_extend(args);
+            ExternalCmdParams::with_original_command(&shell, "git", command)
+        };
+        for args in [
+            &["status"][..],
+            &["rebase", "--abort"],
+            &["merge", "--quit"],
+            &["rebase", "--show-current-patch"],
+        ] {
+            assert!(
+                policy.authorize_external_cmd(&check(args)).await.is_ok(),
+                "{args:?}"
+            );
+        }
+        assert!(drain(&sink).is_empty());
+        for args in [
+            &["merge", "-m", "--abort", "topic"][..],
+            &["commit", "-m", "resolved"],
+            &["rebase", "--continue"],
+        ] {
+            assert!(
+                policy.authorize_external_cmd(&check(args)).await.is_err(),
+                "{args:?}"
+            );
+        }
+        assert_eq!(drain(&sink).len(), 3);
+    }
+
+    /// Newt #3778. Approving a build must not approve an unrelated
+    /// executable, an interpreter redirect, or a changed child environment.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_uses_frozen_pins_only_at_the_authorized_spawn() {
+        use brush_core::filter::{ExternalCommand, FileOpenAccess, FileOpenParams};
+        let shell = policy_test_shell().await;
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let tool = std::env::current_exe().unwrap();
+        let ordinary = Caveats {
+            fs_write: Scope::none(),
+            exec: Scope::none(),
+            ..Caveats::top()
+        };
+        let profile = crate::BuildProfile::new(
+            ordinary.clone(),
+            [tool.clone()],
+            [
+                ("PATH".into(), "/usr/bin".into()),
+                ("CARGO_NET_OFFLINE".into(), "true".into()),
+                ("RUSTC_WRAPPER".into(), String::new()),
+            ]
+            .into(),
+            &[],
+        )
+        .unwrap();
+        let (policy, _sink) = interceptor_with_sink(ordinary);
+        let policy = policy.with_build_profile(Some(profile));
+        let mut command = ExternalCommand::new(&tool);
+        command
+            .set_current_dir(&cwd)
+            .clear_env()
+            .env("CARGO_NET_OFFLINE", "false")
+            .env("RUSTC_WRAPPER", "changed")
+            .env("RUST_LOG", "debug")
+            .env("PATH", "changed");
+        let params = ExternalCmdParams::new(&shell, command);
+        let PreFilterResult::Continue(mut prepared) = policy.pre_external_cmd(params).await else {
+            panic!("expected a prepared build")
+        };
+        policy.authorize_external_cmd(&prepared).await.unwrap();
+        assert!(prepared
+            .command
+            .envs()
+            .iter()
+            .any(|(k, v)| k == "RUSTC_WRAPPER" && v.is_empty()));
+        assert!(prepared
+            .command
+            .envs()
+            .iter()
+            .any(|(k, v)| k == "CARGO_NET_OFFLINE" && v == "true"));
+        assert!(prepared
+            .command
+            .envs()
+            .iter()
+            .any(|(k, v)| k == "RUST_LOG" && v == "debug"));
+        assert!(prepared
+            .command
+            .envs()
+            .iter()
+            .any(|(k, v)| k == "PATH" && v == "/usr/bin"));
+        prepared.command.env("CARGO_NET_OFFLINE", "false");
+        assert!(policy.authorize_external_cmd(&prepared).await.is_err());
+        let mut other = ExternalCommand::new(cwd.join("other"));
+        other.set_current_dir(&cwd).clear_env();
+        assert!(policy
+            .authorize_external_cmd(&ExternalCmdParams::new(&shell, other))
+            .await
+            .is_err());
+        let dst = cwd.join("ordinary-only");
+        assert!(policy
+            .pre_open_file(FileOpenParams::new(
+                &shell,
+                &dst,
+                &dst,
+                FileOpenAccess::Write
+            ))
+            .is_err());
     }
 
     async fn policy_test_shell() -> brush_core::Shell {

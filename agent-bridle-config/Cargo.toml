@@ -12,10 +12,12 @@ description = "Layered configuration loader (defaults → file → env → API) 
 # dependency surface.
 
 [dependencies]
-# The config TYPES live in core (serde-only); this crate is the file/env LOADER
-# (the only place `toml` lives, keeping core lean — ADR 0008/0017).
+# This crate loads config from files and the environment. Use the same
+# TOML parser as core policy files and the MCP caveat table.
 agent-bridle-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
-toml = "0.8"
+toml.workspace = true
+
+# Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:38 EST | Date: 2026-12-27

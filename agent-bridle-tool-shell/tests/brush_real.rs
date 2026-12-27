@@ -201,8 +201,8 @@ fn run_platform() {
     #[cfg(unix)]
     run_async_case(
         &runtime,
-        "delimiter_quotes_split_brush_and_posix_shells",
-        delimiter_quotes_split_brush_and_posix_shells,
+        "delimiter_quotes_keep_the_plain_word_boundary",
+        delimiter_quotes_keep_the_plain_word_boundary,
     );
     #[cfg(unix)]
     run_async_case(
@@ -213,8 +213,8 @@ fn run_platform() {
     #[cfg(unix)]
     run_async_case(
         &runtime,
-        "brace_reassembled_substitution_runs_in_real_brush",
-        brace_reassembled_substitution_runs_in_real_brush,
+        "quoted_braces_in_a_default_value_remain_literal",
+        quoted_braces_in_a_default_value_remain_literal,
     );
     #[cfg(unix)]
     run_async_case(
@@ -231,8 +231,8 @@ fn run_platform() {
     #[cfg(unix)]
     run_async_case(
         &runtime,
-        "assignment_index_runs_twice_in_real_brush",
-        assignment_index_runs_twice_in_real_brush,
+        "assignment_index_inspection_survives_worker_updates",
+        assignment_index_inspection_survives_worker_updates,
     );
     run_async_case(
         &runtime,
@@ -634,11 +634,10 @@ async fn nested_operand_expansion_runs_in_real_brush() {
     assert_eq!(out["stdout"], "ran\n", "{out}");
 }
 
-/// Grounds the brace refusal in the real worker with no variable at all:
-/// Brush brace-expands the default value and parses each result again, so
-/// `{$,}(…)` becomes a command substitution that runs.
+/// The new worker preserves the quoted default literally. Keep the
+/// inspection decision independent of the parser version.
 #[cfg(unix)]
-async fn brace_reassembled_substitution_runs_in_real_brush() {
+async fn quoted_braces_in_a_default_value_remain_literal() {
     let source = r#"echo "${unset:-"{$,}(printf ran)"}""#;
     agent_bridle_tool_shell::inspect_shell(source)
         .expect_err("a substitution assembled by brace expansion must fail closed");
@@ -647,7 +646,7 @@ async fn brace_reassembled_substitution_runs_in_real_brush() {
         .await
         .expect("invoke the brace-assembled substitution");
     assert_eq!(out["exit_code"], 0, "{out}");
-    assert_eq!(out["stdout"], "ran (printf ran)\n", "{out}");
+    assert_eq!(out["stdout"], "{$,}(printf ran)\n", "{out}");
 }
 
 /// Each source runs in Brush only if the inspector approves it, as a caller
@@ -690,26 +689,23 @@ async fn brace_reassembly_is_refused_before_brush_runs_it() {
     );
 }
 
-/// Grounds the assignment-index refusal in the real worker. Brush expands an
-/// assigned element's index as a word, then expands the result again as
-/// arithmetic, braces included, so syntax that quotes, a variable or a tilde
-/// carry past the first expansion runs: `~0` becomes the working directory,
-/// in the tilde row one named `x$(touch M)`. In the last row an empty alias
-/// leaves no command word, so Brush assigns the suffix word. The inspector
-/// approved each before.
+/// The inspector rejects all six assignment indices. Record the pinned
+/// worker's behavior separately so a parser change cannot change that rule.
 #[cfg(unix)]
-async fn assignment_index_runs_twice_in_real_brush() {
+async fn assignment_index_inspection_survives_worker_updates() {
     let dir = unique_temp("assignment-index");
     std::fs::create_dir(&dir).expect("create index fixture");
     let (mut approved, mut inert) = (Vec::new(), Vec::new());
-    for source in [
+    let literal_braces = [
         "payload='$(touch M)'; a['{$,}{payload@P}']=1",
         "x='{$,}(touch M)'; a[$x]=1",
+    ];
+    for source in literal_braces.into_iter().chain([
         "a['$(touch M)']=1",
         "x='$(touch M)'; a[$x]=1",
         "mkdir 'x$(touch M)' && cd 'x$(touch M)' && a[~0]=1",
         "shopt -s expand_aliases; alias e=; e a['$(touch M)']=1",
-    ] {
+    ]) {
         if agent_bridle_tool_shell::inspect_shell(source).is_ok() {
             approved.push(source);
         }
@@ -728,11 +724,8 @@ async fn assignment_index_runs_twice_in_real_brush() {
         }
     }
     std::fs::remove_dir_all(&dir).expect("remove index fixture");
-    assert!(inert.is_empty(), "Brush did not run: {inert:#?}");
-    assert!(
-        approved.is_empty(),
-        "approved, though Brush runs the payload: {approved:#?}"
-    );
+    assert!(approved.is_empty(), "unexpected approval: {approved:#?}");
+    assert_eq!(inert, literal_braces);
 }
 
 /// Grounds the here-document projection in the real worker: a literal body
@@ -788,11 +781,10 @@ async fn heredoc_projection_matches_real_brush() {
     }
 }
 
-/// Grounds the delimiter refusals on both readings: `/bin/sh` ends each body
-/// early and runs `printf hidden`, while Brush keeps that line in the body or
-/// never runs it.
+/// Brush rc.2 and /bin/sh agree on these four bodies. The inspector
+/// still requires a plain tag independently of either runtime.
 #[cfg(unix)]
-async fn delimiter_quotes_split_brush_and_posix_shells() {
+async fn delimiter_quotes_keep_the_plain_word_boundary() {
     for source in [
         "/bin/cat <<\"a'b\"\na'b\nprintf hidden\nab\n",
         "/bin/cat <<\"${EOF}\"\n${EOF}\nprintf hidden\nEOF\n",
@@ -819,9 +811,9 @@ async fn delimiter_quotes_split_brush_and_posix_shells() {
             .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
             .await
             .expect("invoke the delimiter");
-        let stdout = out["stdout"].as_str().unwrap_or_default();
-        assert!(
-            !stdout.lines().any(|line| line == "hidden"),
+        assert_eq!(
+            out["stdout"].as_str(),
+            Some(std::str::from_utf8(&posix.stdout).unwrap()),
             "{source:?}: {out}"
         );
     }
@@ -2057,3 +2049,5 @@ async fn literal_shell_words_match_real_brush_argv() {
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:33 EST | Date: 2026-12-27

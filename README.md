@@ -103,6 +103,15 @@ construction-time selection. It is a capability probe, not a security override.
 On unsupported targets (currently including Windows), Brush fails closed and
 the facade registry advertises the safe-subset `ShellTool` instead.
 
+On Linux a worker without extra read resources starts from the running image.
+Installing an update while a session is open leaves that session on the same
+version. Restart the host to use the new binary.
+
+A host can configure `BrushShellTool::with_build_profile` to reserve build
+access for selected programs. Both Brush and the safe-subset engine support
+`with_git_commit_guard` for hosts that route commits through a broker. See the
+[shell configuration](agent-bridle-tool-shell/README.md#builds-and-commits).
+
 If a host approves a command based on a prospective enforcement check, it
 should use `Registry::dispatch_with_strength_floor(...)` for the actual call.
 That stamps the approved minimum into the minted context and its trusted-worker

@@ -7,8 +7,8 @@ use brush_parser::ast::{Command, CommandPrefixOrSuffixItem, SeparatorOperator};
 use brush_parser::ParserOptions;
 
 use crate::shell_inspect::{
-    contain_parser, ensure_nesting_is_bounded, ensure_parse_is_bounded, parse_shell_program,
-    static_shell_word, ShellInspectionError,
+    contain_parser, ensure_nesting_is_bounded, ensure_parse_is_bounded, named_root_word,
+    parse_shell_program, ShellInspectionError,
 };
 
 /// Lower one synchronous, literal, absolute command without evaluating it.
@@ -39,8 +39,8 @@ use crate::shell_inspect::{
 /// word or form that keeps the ordinary route or panics the parser decides:
 /// an assignment, a redirect, a process substitution, a dynamic word, a
 /// root that is relative or has a `..` component, or a word past its own
-/// nesting weight returns `Ok(None)`, and a word that panics the parser
-/// returns an error. A word's nesting weight is checked before the parser
+/// nesting weight returns `Ok(None)`. An invalid range step or a parser
+/// panic returns an error. A word's nesting weight is checked before the parser
 /// reads that word.
 pub fn lower_named_host_root_command(
     source: &str,
@@ -97,7 +97,7 @@ fn lower_literal_command(
     let Some(word) = &simple.word_or_name else {
         return Ok(None);
     };
-    let Ok(root) = static_shell_word(word, &options) else {
+    let Some(root) = named_root_word(word, &options)? else {
         return Ok(None);
     };
     if !Path::new(&root).is_absolute()
@@ -113,7 +113,7 @@ fn lower_literal_command(
             let CommandPrefixOrSuffixItem::Word(word) = item else {
                 return Ok(None);
             };
-            let Ok(value) = static_shell_word(word, &options) else {
+            let Some(value) = named_root_word(word, &options)? else {
                 return Ok(None);
             };
             argv.push(value);
@@ -143,4 +143,4 @@ pub(crate) fn select_named_host_root(
 #[path = "named_host_root_tests.rs"]
 mod tests;
 
-// Model: gpt-6-astra | Harness: Codex 0.153.4 | Operator: Shawn Hartsock | Time: 22:29 UTC | Date: 2026-09-12
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:19 EST | Date: 2026-12-27

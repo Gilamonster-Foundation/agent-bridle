@@ -46,6 +46,25 @@ mod linux {
         Gate::new(0).authorize(&Probe, &grant).unwrap()
     }
 
+    /// Newt #3780: installing a replacement unlinks the running image.
+    /// An ordinary worker must still execute this image and retain its fence.
+    fn replaced_image_worker(cwd: &Path) {
+        // The parent closes this pipe after replacing *its own test copy*.
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+        let mut worker = SandboxedWorker::brush()
+            .sandbox_policy(Arc::new(SandboxPolicy {
+                child_network: ChildNetworkPolicy::PrivateBuild,
+                ..SandboxPolicy::default()
+            }))
+            .spawn(&context(), cwd.to_str().unwrap(), cwd)
+            .expect("start worker from the running image after replacement");
+        assert_eq!(
+            worker.sandbox_kind,
+            agent_bridle_core::SandboxKind::Landlock
+        );
+        assert!(worker.child.wait().unwrap().success());
+    }
+
     pub fn run() {
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
         match std::env::args_os()
@@ -61,6 +80,7 @@ mod linux {
                     11
                 });
             }
+            Some("--check-replaced-image") => return replaced_image_worker(cwd),
             Some("--check-image-path") => {
                 let error = SandboxedWorker::brush()
                     .spawn(&context(), "probe", cwd)
@@ -94,6 +114,19 @@ mod linux {
             eprintln!("skipping resource visibility: kernel lacks Landlock");
             return;
         }
+        let pinned = outside.0.join("worker");
+        std::fs::copy(&image, &pinned).unwrap();
+        let mut probe = std::process::Command::new(&pinned)
+            .arg("--check-replaced-image")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::fs::remove_file(&pinned).unwrap();
+        std::fs::write(&pinned, b"replacement is not executable").unwrap();
+        drop(probe.stdin.take());
+        let replaced = probe.wait().unwrap();
+        assert!(replaced.success(), "replacement probe failed: {replaced}");
+
         let temp = ResourceDir::new_in(Path::new("/tmp"));
         let plain = outside.0.join("empty");
         std::fs::create_dir(&plain).unwrap();

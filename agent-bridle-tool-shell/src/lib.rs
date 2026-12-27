@@ -64,6 +64,10 @@ pub use command_broker::{
 #[cfg(feature = "brush")]
 mod brush_protocol;
 #[cfg(feature = "brush")]
+mod build_profile;
+#[cfg(feature = "brush")]
+pub use build_profile::BuildProfile;
+#[cfg(feature = "brush")]
 mod brush_shell;
 #[cfg(feature = "brush")]
 mod brush_worker;
@@ -94,6 +98,8 @@ mod private_control {
         Err("authenticated carried dispatch is unavailable on this platform".to_string())
     }
 }
+#[cfg(any(feature = "brush", feature = "shell"))]
+mod git_commit;
 #[cfg(feature = "host-shell")]
 mod host_shell;
 #[cfg(feature = "brush")]
