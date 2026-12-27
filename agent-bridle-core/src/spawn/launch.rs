@@ -33,8 +33,8 @@ use super::{
 use crate::sandbox::best_available_sandbox;
 use crate::{
     admit, effective_sandbox_kind_with_policy, egress_proxy_plan, unenforceable_axis,
-    AdmissionDecision, AdmittedFence, ApplyToken, BackendProjection, Caveats, ChildNetworkPolicy,
-    ConfinedAxis, ConfinementMechanism, DenialKind, HeldReadRoot, ResolvedAuthority, ResolvedScope,
+    AdmissionDecision, AdmittedFence, ApplyToken, BackendProjection, Caveats, ConfinedAxis,
+    ConfinementMechanism, DenialKind, HeldReadRoot, ResolvedAuthority, ResolvedScope,
     RuntimeClosure, Sandbox, SandboxKind, SandboxPolicy, Scope, StdioPosture, ToolContext,
     ToolError, ToolResult,
 };
@@ -291,6 +291,12 @@ impl ConfinedLaunch {
         after_admission: impl FnOnce(&mut Caveats),
     ) -> Result<Self, LaunchRefusal> {
         plan.require_device_aces()?;
+        super::require_local_socket_floor(
+            &plan.policy,
+            plan.mechanism.kind(),
+            &plan.backend_caveats,
+        )
+        .map_err(|error| LaunchRefusal::axis(Some(ConfinedAxis::Net), error))?;
         // Only a backend that confines the spawning thread can anchor a rule
         // on a descriptor. A wrapper backend names paths in its profile, so it
         // refuses a held root rather than silently re-open it by name (#494).
@@ -431,7 +437,11 @@ impl ConfinedLaunch {
         // Only a thread-confining backend (Landlock) knows `PrivateBuild`; its
         // apply below then installs the deny-all floors, as for `DenyDirect`.
         let build_isolation = (applied.prefix.is_empty()
-            && fenced.admitted.mechanism().child_network() == ChildNetworkPolicy::PrivateBuild
+            && fenced
+                .admitted
+                .mechanism()
+                .child_network()
+                .is_private_build()
             && crate::sandbox::net_fully_denied(&caveats))
         .then_some(BuildIsolation::DenyAllFallback);
         let ran = std::thread::Builder::new()
@@ -817,6 +827,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
     #[test]
     fn run_reports_a_private_build_as_the_deny_all_fallback() {
+        use crate::ChildNetworkPolicy;
         if !crate::landlock_is_supported() {
             eprintln!("skipping: Landlock unavailable");
             return;
@@ -844,6 +855,55 @@ mod tests {
             let launch = ConfinedLaunch::admit(&plan, &cx, ["echo".to_string()]).expect("admit");
             let ((), isolation) = launch.run(|_| Ok(())).expect("run");
             assert_eq!(isolation, expected, "{child_network:?} with net {net:?}");
+        }
+    }
+
+    /// #1599. A disposable launch thread shares the network floors but
+    /// never gets a private namespace, so private mode must say fallback.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "linux-landlock",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_launch_thread_denies_local_sockets_under_both_strict_profiles() {
+        use crate::ChildNetworkPolicy;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        let cx = ctx(&Caveats {
+            net: Scope::none(),
+            ..Caveats::top()
+        });
+        for child_network in [
+            ChildNetworkPolicy::DenyDirectAndLocal,
+            ChildNetworkPolicy::PrivateBuildNoLocal,
+        ] {
+            let policy = Arc::new(SandboxPolicy {
+                child_network,
+                ..SandboxPolicy::default()
+            });
+            let plan = LaunchPlan::new(&cx, &policy);
+            let admitted = ConfinedLaunch::admit(&plan, &cx, ["echo".to_owned()]);
+            if !crate::landlock_net_is_supported() {
+                assert!(admitted.is_err());
+                continue;
+            }
+            let ((), isolation) = admitted
+                .unwrap()
+                .run(|_| {
+                    assert_eq!(
+                        UnixDatagram::unbound().unwrap_err().raw_os_error(),
+                        Some(libc::EACCES)
+                    );
+                    assert!(UnixStream::pair().is_ok());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                isolation,
+                child_network
+                    .is_private_build()
+                    .then_some(BuildIsolation::DenyAllFallback)
+            );
         }
     }
 
