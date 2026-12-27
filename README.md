@@ -139,7 +139,9 @@ enable `shell`; that engine accepts `program` + `args` as well as its restricted
 
 | Crate | Purpose | Heavy deps |
 |---|---|---|
-| `agent-bridle-core` | `Tool` trait, `Registry`, `Gate`, `Caveats` re-export, `Sandbox` trait, result envelope | none beyond `anyhow`, `serde`, `serde_json`, `async-trait`, `agent-mesh-protocol` |
+| `agent-bridle-core` | Tools, grants, policy files and sandbox selection | TOML for policy files. Tokio is optional. |
+| `agent-bridle-config` | Load settings from files, the environment and the host API | Shares the TOML parser with core and MCP |
+| `agent-bridle-fdguard` | Native descriptor handling and Linux process supervision | Platform bindings |
 | `agent-bridle-tool-shell` | carried Brush shell + coreutils by default; optional argv + safe-subset and host-shell engines | brush (default facade), tokio |
 | `agent-bridle-tool-web` | confined `web_fetch` (the `net` enforcer), `web` feature | reqwest+rustls, dom_smoothie, htmd, hickory-resolver, url, tokio |
 | `agent-bridle` | facade re-exporting a ready-to-use registry | — |
@@ -355,3 +357,5 @@ Apache-2.0 (see [`LICENSE`](LICENSE)). The carried Brush dependencies are MIT;
 their notices are carried in [`NOTICE`](NOTICE).
 
 [`agent_mesh_protocol::Caveats`]: https://crates.io/crates/agent-mesh-protocol
+
+Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 11:53 EST | Date: 2026-12-27

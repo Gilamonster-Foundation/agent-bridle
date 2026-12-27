@@ -5,13 +5,17 @@ combines built-in defaults, a TOML file, environment variables, and a
 programmatic overlay in that precedence order, deep-merging individual fields
 without replacing unrelated settings.
 
-Configuration data types remain in `agent-bridle-core`; this internal crate
-owns file, environment, and TOML loading so those dependencies do not enter
-the lean enforcement core. It is published because `agent-bridle-mcp` depends
-on it; it is not a separately supported crates.io surface.
+This crate loads the `[bridle]` settings into types from `agent-bridle-core`.
+The loader, core policy files and the MCP `[caveats]` table use the same TOML
+parser. Changing a setting cannot grant a permission.
+
+The MCP server depends on this internal crate. Its API follows the server
+release and has no independent support commitment.
 
 Part of [Agent Bridle](https://github.com/Gilamonster-Foundation/agent-bridle).
 
 ## License
 
 Apache-2.0
+
+Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 11:53 EST | Date: 2026-12-27
