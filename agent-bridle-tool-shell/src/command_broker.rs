@@ -136,6 +136,10 @@ pub struct PreparedBrokerCommand {
     /// For `None`, the embedder MUST require the exact admitted executable image.
     /// It MUST obtain this policy from the trusted host, never from a helper's
     /// reported path or basename.
+    ///
+    /// macOS `/bin/sh` is such a launcher: it re-executes the shell selected by
+    /// `/private/var/select/sh`, normally `/bin/bash`. Name that image here, or
+    /// helpers started by the command are refused.
     pub expected_process_image: Option<PathBuf>,
     /// Replacement native argument vector, or `None` to retain exact arguments.
     pub args: Option<Vec<OsString>>,

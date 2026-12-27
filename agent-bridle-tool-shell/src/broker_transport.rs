@@ -454,19 +454,40 @@ pub(crate) fn executable_path(pid: u32) -> ToolResult<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn process_parent_and_birth(pid: u32) -> ToolResult<(u32, u64)> {
-    let info = libproc::libproc::proc_pid::pidinfo::<libproc::libproc::bsd_info::BSDInfo>(
+fn bsd_info(pid: u32, arg: u64) -> ToolResult<libproc::libproc::bsd_info::BSDInfo> {
+    libproc::libproc::proc_pid::pidinfo(
         i32::try_from(pid).map_err(|_| ToolError::denied("invalid process ID"))?,
-        0,
+        arg,
     )
-    .map_err(ToolError::denied)?;
-    Ok((
-        info.pbi_ppid,
-        info.pbi_start_tvsec
-            .saturating_mul(1_000_000)
-            .saturating_add(info.pbi_start_tvusec),
-    ))
+    .map_err(ToolError::denied)
 }
+
+#[cfg(target_os = "macos")]
+fn birth(info: &libproc::libproc::bsd_info::BSDInfo) -> u64 {
+    info.pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process_parent_and_birth(pid: u32) -> ToolResult<(u32, u64)> {
+    let info = bsd_info(pid, 0)?;
+    Ok((info.pbi_ppid, birth(&info)))
+}
+
+/// The parent and birth of a spawned child, and whether it has exited. Unlike
+/// [`process_parent_and_birth`], this still describes a child that exited but
+/// was not reaped, as `/proc` does on Linux.
+#[cfg(target_os = "macos")]
+pub(crate) fn child_parent_birth_and_exit(pid: u32) -> ToolResult<(u32, u64, bool)> {
+    // xnu's PROC_PIDTBSDINFO includes zombies only when its argument is 1.
+    let info = bsd_info(pid, 1)?;
+    Ok((info.pbi_ppid, birth(&info), info.pbi_status == SZOMB))
+}
+
+/// `SZOMB` from `<sys/proc.h>`: exited, awaiting collection by its parent.
+#[cfg(target_os = "macos")]
+const SZOMB: u32 = 5;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn process_parent_and_birth(pid: u32) -> ToolResult<(u32, u64)> {

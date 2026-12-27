@@ -34,6 +34,16 @@ An unavailable service or missing proof fails closed. See
 [ADR 0015 E10](../docs/adr/0015-macos-seatbelt-net-loopback-and-remote-host-frontier.md)
 for the sandbox boundary. Other platforms refuse brokered invocations.
 
+A command can exit before its registration is handled. Both platforms then
+acknowledge it without calling `on_spawn` and still report its exit code.
+
+On macOS an embedder also needs to know that:
+
+- `/bin/sh` re-executes another shell, normally `/bin/bash`. Set
+  `expected_process_image` to that shell, or the command's helpers are refused.
+- A host whose own sandbox denies `mach-register` cannot start the broker. The
+  invocation fails with `broker Mach register failed (1100)`.
+
 The `brush` feature consumes the `brush-ocap-*` prereleases based on the
 upstream static-filter API. Its final command policy checks the transformed
 program and working directory, requires an explicit environment, and preserves

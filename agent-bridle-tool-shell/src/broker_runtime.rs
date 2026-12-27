@@ -421,12 +421,16 @@ impl State {
                 // Linux translates from the pidfd. On macOS only the worker
                 // authenticated for this exact request may report a child.
                 // The host checks its live parent, birth and executable.
+                #[cfg(target_os = "linux")]
                 let (parent, birth) = broker_transport::process_parent_and_birth(kernel_pid)?;
+                #[cfg(target_os = "macos")]
+                let (parent, birth, _) = broker_transport::child_parent_birth_and_exit(kernel_pid)?;
                 let translated = broker_transport::process_innermost_pid(kernel_pid)?;
                 // An exiting child loses its image before its pidfd turns
                 // readable, and a zombie keeps its stat, NSpid and pidfd Pid
                 // but never its image. Judge exit from the received pidfd,
-                // never the PID, and let a started exit finish first.
+                // never the PID, and let a started exit finish first. macOS
+                // has no pidfd: require the same parent and birth instead.
                 let executable = match broker_transport::executable_path(kernel_pid) {
                     Ok(executable) => Some(executable),
                     #[cfg(target_os = "linux")]
@@ -435,6 +439,10 @@ impl State {
                             handle_exits_within(&handle.as_fd(), EXIT_SETTLE_BOUND)
                         }) =>
                     {
+                        None
+                    }
+                    #[cfg(target_os = "macos")]
+                    Err(_) if child_exits_within(kernel_pid, parent, birth, EXIT_SETTLE_BOUND) => {
                         None
                     }
                     Err(err) => return Err(err),
@@ -528,11 +536,30 @@ fn verify_spawn_identity(
 /// How long a child whose image is already gone may take to finish exiting.
 /// The gap is microseconds to a few milliseconds. A child still running, or
 /// still exiting, when the bound ends fails closed with the image error.
-#[cfg(target_os = "linux")]
 const EXIT_SETTLE_BOUND: Duration = Duration::from_secs(1);
 // Near zero, the bound would turn ordinary fast exits into image errors.
-#[cfg(target_os = "linux")]
 const _: () = assert!(EXIT_SETTLE_BOUND.as_millis() >= 100);
+
+/// Whether this exact child, by parent and birth, becomes an unreaped exit
+/// within `bound`. A reaped or replaced PID is not evidence of its exit.
+#[cfg(target_os = "macos")]
+fn child_exits_within(pid: u32, parent: u32, birth: u64, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    loop {
+        match broker_transport::child_parent_birth_and_exit(pid) {
+            Ok((p, b, exited)) if (p, b) == (parent, birth) => {
+                if exited {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
 
 /// Whether the pidfd reports the process exited within `bound`.
 #[cfg(target_os = "linux")]

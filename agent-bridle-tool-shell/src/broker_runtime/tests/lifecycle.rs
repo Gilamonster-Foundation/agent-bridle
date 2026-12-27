@@ -1,8 +1,6 @@
 use super::*;
 use crate::{BrokerPeer, PreparedBrokerCommand};
-use std::sync::mpsc;
-#[cfg(target_os = "linux")]
-use std::sync::{OnceLock, Weak};
+use std::sync::{mpsc, OnceLock, Weak};
 
 fn start(broker: Arc<dyn CommandBroker>, context: ToolContext) -> (BrokerRuntime, UnixStream) {
     BrokerRuntime::start(
@@ -339,9 +337,7 @@ fn acknowledged_exit_refuses_helpers_at_once() {
 }
 
 /// A prepared command that exits before its registration request is handled.
-#[cfg(target_os = "linux")]
 struct Exits(Arc<OnceLock<Weak<Session>>>);
-#[cfg(target_os = "linux")]
 impl CommandBroker for Exits {
     fn prepare(
         &self,
@@ -361,9 +357,7 @@ impl CommandBroker for Exits {
 
 /// Refuses on_spawn when the recorded session is already marked used: the
 /// mark belongs to the registration, after on_spawn.
-#[cfg(target_os = "linux")]
 struct UnusedAtSpawn(Arc<OnceLock<Weak<Session>>>);
-#[cfg(target_os = "linux")]
 impl BrokerSession for UnusedAtSpawn {
     fn on_spawn(&self, _: &BrokerProcess, _: &BrokerControl) -> ToolResult<()> {
         let session = self
@@ -386,14 +380,46 @@ impl BrokerSession for UnusedAtSpawn {
     }
 }
 
+/// Report `declared` as the spawned child, with the real child's pidfd on Linux.
+fn report_spawn(
+    client: &BrokerClient,
+    invocation: ContentId,
+    child: u32,
+    declared: u32,
+) -> ToolResult<RpcReply> {
+    #[cfg(target_os = "linux")]
+    let handle = rustix::process::pidfd_open(
+        rustix::process::Pid::from_raw(child as i32).unwrap(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .unwrap();
+    #[cfg(target_os = "macos")]
+    let _ = child;
+    client.request_with_process(
+        &encode(&Request::Spawn {
+            invocation,
+            pid: declared,
+        })
+        .unwrap(),
+        Duration::from_secs(3),
+        #[cfg(target_os = "linux")]
+        Some(handle.as_fd()),
+        #[cfg(target_os = "macos")]
+        None,
+    )
+}
+
 /// An exited but unreaped child must still be acknowledged, not registered.
-#[cfg(target_os = "linux")]
 #[test]
 fn exited_native_child_is_acknowledged_not_registered() {
-    use rustix::process::{pidfd_open, waitid, Pid, PidfdFlags, WaitId, WaitIdOptions};
+    use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
     let (_, context, _, _) = fixture();
     let recorded = Arc::new(OnceLock::new());
-    let (runtime, endpoint) = start(Arc::new(Exits(recorded.clone())), context.clone());
+    let (runtime, endpoint) = start(Arc::new(Exits(recorded.clone())), context);
+    // Spawn directly: a restricted child on macOS starts as sandbox-exec.
+    let context = Gate::new(0)
+        .authorize(&ContextTool, &Caveats::top())
+        .unwrap();
     let client = BrokerClient::new(endpoint);
 
     // First: a live child still registers.
@@ -421,32 +447,14 @@ fn exited_native_child_is_acknowledged_not_registered() {
         .spawn(&context)
         .unwrap()
         .child;
-    let pid = Pid::from_raw(live.id() as i32).unwrap();
-    let handle = pidfd_open(pid, PidfdFlags::empty()).unwrap();
-    let registered = client.request_with_process(
-        &encode(&Request::Spawn {
-            invocation: id,
-            pid: live.id(),
-        })
-        .unwrap(),
-        Duration::from_secs(3),
-        Some(handle.as_fd()),
-    );
+    let registered = report_spawn(&client, id, live.id(), live.id());
     assert!(
         registered.is_ok(),
         "live child registration failed: {:?}",
         registered.err()
     );
     // Registration uses the invocation, so the same child cannot register again.
-    let again = client.request_with_process(
-        &encode(&Request::Spawn {
-            invocation: id,
-            pid: live.id(),
-        })
-        .unwrap(),
-        Duration::from_secs(3),
-        Some(handle.as_fd()),
-    );
+    let again = report_spawn(&client, id, live.id(), live.id());
     assert!(
         again
             .as_ref()
@@ -486,18 +494,9 @@ fn exited_native_child_is_acknowledged_not_registered() {
         WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
     )
     .unwrap();
-    let handle = pidfd_open(pid, PidfdFlags::empty()).unwrap();
     // A wrong declared PID is refused before any acknowledgement, and the
     // refusal leaves the invocation unused.
-    let mismatched = client.request_with_process(
-        &encode(&Request::Spawn {
-            invocation: id,
-            pid: child.id() + 1,
-        })
-        .unwrap(),
-        Duration::from_secs(3),
-        Some(handle.as_fd()),
-    );
+    let mismatched = report_spawn(&client, id, child.id(), std::process::id());
     assert!(
         mismatched.as_ref().is_err_and(|error| error
             .to_string()
@@ -505,15 +504,7 @@ fn exited_native_child_is_acknowledged_not_registered() {
         "an exited child with a wrong PID was not refused: {:?}",
         mismatched.map(|_| ())
     );
-    let acknowledged = client.request_with_process(
-        &encode(&Request::Spawn {
-            invocation: id,
-            pid: child.id(),
-        })
-        .unwrap(),
-        Duration::from_secs(3),
-        Some(handle.as_fd()),
-    );
+    let acknowledged = report_spawn(&client, id, child.id(), child.id());
     assert!(
         acknowledged.is_ok(),
         "exited child should be acknowledged, not terminated: {:?}",
@@ -521,15 +512,7 @@ fn exited_native_child_is_acknowledged_not_registered() {
     );
 
     // Third: a second Spawn for the same invocation is refused.
-    let second = client.request_with_process(
-        &encode(&Request::Spawn {
-            invocation: id,
-            pid: child.id(),
-        })
-        .unwrap(),
-        Duration::from_secs(3),
-        Some(handle.as_fd()),
-    );
+    let second = report_spawn(&client, id, child.id(), child.id());
     assert!(
         second.is_err(),
         "second Spawn for same invocation should be refused"
@@ -539,13 +522,31 @@ fn exited_native_child_is_acknowledged_not_registered() {
     drop(runtime);
 }
 
+/// This platform's bounded exit check, bound to a child that is still alive.
+fn exit_watch(pid: u32) -> impl Fn(Duration) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let handle = rustix::process::pidfd_open(
+            rustix::process::Pid::from_raw(pid as i32).unwrap(),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .unwrap();
+        move |bound| handle_exits_within(&handle.as_fd(), bound)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (parent, birth) = broker_transport::process_parent_and_birth(pid).unwrap();
+        // Another process's identity never counts as this child's exit.
+        assert!(!child_exits_within(pid, parent, birth + 1, Duration::ZERO));
+        move |bound| child_exits_within(pid, parent, birth, bound)
+    }
+}
+
 /// An exit that completes after the image read is still seen within the bound,
 /// and a child that keeps running is never seen as exited.
-#[cfg(target_os = "linux")]
 #[test]
 fn exit_wait_sees_a_late_exit_and_not_a_live_child() {
     use agent_bridle_core::ConfinedCommand;
-    use rustix::process::{pidfd_open, Pid, PidfdFlags};
     let (_, context, _, _) = fixture();
 
     // `cat` exits when its stdin closes, which the closer does after a delay.
@@ -554,11 +555,7 @@ fn exit_wait_sees_a_late_exit_and_not_a_live_child() {
         .spawn(&context)
         .unwrap()
         .child;
-    let handle = pidfd_open(
-        Pid::from_raw(late.id() as i32).unwrap(),
-        PidfdFlags::empty(),
-    )
-    .unwrap();
+    let exits_within = exit_watch(late.id());
     let stdin = late.stdin.take().unwrap();
     let closer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
@@ -566,7 +563,7 @@ fn exit_wait_sees_a_late_exit_and_not_a_live_child() {
     });
     // The bound is a hang guard only: the exit is seen whenever it lands.
     assert!(
-        handle_exits_within(&handle.as_fd(), Duration::from_secs(30)),
+        exits_within(Duration::from_secs(30)),
         "an exit that completed within the bound was missed"
     );
     closer.join().unwrap();
@@ -577,13 +574,9 @@ fn exit_wait_sees_a_late_exit_and_not_a_live_child() {
         .spawn(&context)
         .unwrap()
         .child;
-    let handle = pidfd_open(
-        Pid::from_raw(live.id() as i32).unwrap(),
-        PidfdFlags::empty(),
-    )
-    .unwrap();
+    let exits_within = exit_watch(live.id());
     assert!(
-        !handle_exits_within(&handle.as_fd(), Duration::from_millis(100)),
+        !exits_within(Duration::from_millis(100)),
         "a running child was seen as exited"
     );
     let _ = live.kill();
