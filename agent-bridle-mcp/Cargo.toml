@@ -14,7 +14,10 @@ path = "src/main.rs"
 [features]
 # Serve the carried Brush shell + bundled coreutils by default. `shell` remains
 # an explicit lean-build alternative selecting the argv + safe-subset engine.
-default = ["carried-coreutils"]
+# `os-sandbox` is on by default (#495): without a compiled L3 backend the
+# no-op sandbox cannot meet the kernel filesystem floor, so admission refuses
+# every fs-restricted grant. Each backend is inert off its target OS.
+default = ["carried-coreutils", "os-sandbox"]
 shell = ["agent-bridle/shell"]
 carried-coreutils = ["agent-bridle/carried-coreutils"]
 # Expose the confined `web_fetch` tool (the `net` enforcer) through the server.
@@ -32,15 +35,21 @@ os-sandbox = ["linux-landlock", "macos-seatbelt", "windows-appcontainer"]
 # workspace entry pins `default-features = false`, so this crate's own `shell`
 # feature (default-on) is what enables the facade's shell tool.
 agent-bridle = { workspace = true }
+# The layered mechanism config (`[bridle]` + `BRIDLE_*` env): which shell
+# engine to build, its limits and sandbox policy, and the gate floor (#495).
+agent-bridle-config = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Parses the `[caveats]` table in ~/.agent-bridle/config.toml into the
 # agent-mesh `Caveats` serde shape (the second leash source).
-toml = "0.8"
+toml.workspace = true
 # Async stdio + the JSON-RPC read/dispatch/write loop. The MCP frontend is a
 # leaf, so tokio lives here (not in core).
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal", "sync"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["process", "io-util", "macros", "rt-multi-thread", "time"] }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["process", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+# Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:38 EST | Date: 2026-12-27

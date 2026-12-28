@@ -1,13 +1,13 @@
 //! MCP protocol handlers: `initialize`, `tools/list`, `tools/call`.
 //!
 //! These translate between the MCP wire shapes and the agent-bridle
-//! [`Registry`]. The load-bearing one is [`tools_call`]: it dispatches through
-//! the registry (the single capability choke point) and — crucially — surfaces
-//! a leash **denial** as an MCP *tool error* (`isError: true`) inside an `Ok`
-//! result, NOT a JSON-RPC transport error. The MCP boundary must carry the
+//! [`Registry`]. The load-bearing one is [`tools_call_with_floor`]: it dispatches
+//! through the registry (the single capability choke point) and — crucially —
+//! surfaces a leash **denial** as an MCP *tool error* (`isError: true`) inside an
+//! `Ok` result, NOT a JSON-RPC transport error. The MCP boundary must carry the
 //! denial reason back to the model so the leash is observable end-to-end.
 
-use agent_bridle::{Grant, Registry, ToolError};
+use agent_bridle::{EnforcementFloor, Grant, Registry, ToolError};
 use serde_json::Value;
 
 use crate::server::PROTOCOL_VERSION;
@@ -64,7 +64,16 @@ pub fn tools_list(registry: &Registry) -> Value {
 /// `tools/call` always yields a `result`. Genuinely malformed params (e.g. a
 /// missing/non-string `name`) also come back as an `isError` content result,
 /// because they are a tool-level mistake, not a protocol fault.
-pub async fn tools_call(registry: &Registry, grant: &Grant, params: Value) -> Value {
+///
+/// `floor` is the per-axis confinement floor (#495): it is stamped into the
+/// tool's context at the gate, and a spawn refuses when a restricted axis
+/// would fall below it.
+pub async fn tools_call_with_floor(
+    registry: &Registry,
+    grant: &Grant,
+    floor: EnforcementFloor,
+    params: Value,
+) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return tool_error("missing or non-string `name` in tools/call params");
     };
@@ -73,13 +82,19 @@ pub async fn tools_call(registry: &Registry, grant: &Grant, params: Value) -> Va
         .cloned()
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 
-    match registry.dispatch(name, arguments, grant).await {
+    match registry
+        .dispatch_with_enforcement_floor(name, arguments, grant, floor)
+        .await
+    {
         // An Ok result can still carry a STRUCTURED in-band denial: a free-form
         // shell `cmd` that the interceptor refused returns `Ok` with
         // `denied: true` in the envelope (the brush run "succeeded" at the
         // process level — exit 126 — but a capability was refused). Surface that
         // as an MCP tool error too, reading the structured field, NOT stderr.
-        Ok(result) if is_denied(&result) => tool_error(&denial_reason(&result)),
+        // The reason leads, but the whole envelope follows (#478): a Brush run
+        // keeps going past a refused exec, so stdout and exit code report
+        // effects that already happened.
+        Ok(result) if is_denied(&result) => tool_denied(&denial_reason(&result), &result),
         Ok(result) => tool_success(&result),
         // A leash denial on the Err path — the argv/pre-dispatch case. Surface
         // the reason in-band.
@@ -89,6 +104,12 @@ pub async fn tools_call(registry: &Registry, grant: &Grant, params: Value) -> Va
         // tool, or an error from inside a tool that passed the leash.
         Err(e) => tool_error(&e.to_string()),
     }
+}
+
+/// [`tools_call_with_floor`] at the default floor.
+#[cfg(test)]
+pub async fn tools_call(registry: &Registry, grant: &Grant, params: Value) -> Value {
+    tools_call_with_floor(registry, grant, EnforcementFloor::DEFAULT, params).await
 }
 
 /// Whether a tool result carries the structured `denied: true` flag.
@@ -119,17 +140,32 @@ fn denial_reason(result: &Value) -> String {
     }
 }
 
-/// A successful MCP tool result: the tool's JSON value rendered as `text`
-/// content. (Structured output is preserved verbatim so a client that prefers
-/// the raw envelope can re-parse it.)
-fn tool_success(result: &Value) -> Value {
-    let text = match result {
+/// A tool's JSON value rendered as `text`. (Structured output is preserved
+/// verbatim so a client that prefers the raw envelope can re-parse it.)
+fn render(result: &Value) -> String {
+    match result {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
-    };
+    }
+}
+
+/// A successful MCP tool result: the tool's JSON value as `text` content.
+fn tool_success(result: &Value) -> Value {
     serde_json::json!({
-        "content": [{ "type": "text", "text": text }],
+        "content": [{ "type": "text", "text": render(result) }],
         "isError": false,
+    })
+}
+
+/// An in-band denial: `isError: true`, the reason as the first text block and
+/// the whole envelope (output, typed denials, disclosure) as the second.
+fn tool_denied(reason: &str, result: &Value) -> Value {
+    serde_json::json!({
+        "content": [
+            { "type": "text", "text": reason },
+            { "type": "text", "text": render(result) },
+        ],
+        "isError": true,
     })
 }
 
@@ -159,11 +195,29 @@ mod tests {
     #[cfg(all(feature = "shell", not(feature = "carried-coreutils"), windows))]
     const OK_PROGRAM: &str = "cmd";
 
-    #[cfg(all(feature = "shell", not(feature = "carried-coreutils"), not(windows)))]
+    #[cfg(all(
+        feature = "shell",
+        not(feature = "carried-coreutils"),
+        not(windows),
+        any(
+            all(target_os = "linux", feature = "linux-landlock"),
+            all(target_os = "macos", feature = "macos-seatbelt"),
+            all(windows, feature = "windows-appcontainer")
+        )
+    ))]
     fn ok_args() -> serde_json::Value {
         serde_json::json!(["hi"])
     }
-    #[cfg(all(feature = "shell", not(feature = "carried-coreutils"), windows))]
+    #[cfg(all(
+        feature = "shell",
+        not(feature = "carried-coreutils"),
+        windows,
+        any(
+            all(target_os = "linux", feature = "linux-landlock"),
+            all(target_os = "macos", feature = "macos-seatbelt"),
+            all(windows, feature = "windows-appcontainer")
+        )
+    ))]
     fn ok_args() -> serde_json::Value {
         serde_json::json!(["/c", "echo hi"])
     }
@@ -207,7 +261,18 @@ mod tests {
     // surfaced as an in-band denial, and a free-form denial read from the
     // structured `denied` field (not stderr).
 
-    #[cfg(all(feature = "shell", not(feature = "carried-coreutils")))]
+    // A narrowed `exec` grant only spawns where an OS backend can enforce it;
+    // a no-backend build refuses it (L3 BOUND, covered in tool-shell's
+    // `real_no_backend_restricted_exec_refuses_before_spawn`).
+    #[cfg(all(
+        feature = "shell",
+        not(feature = "carried-coreutils"),
+        any(
+            all(target_os = "linux", feature = "linux-landlock"),
+            all(target_os = "macos", feature = "macos-seatbelt"),
+            all(windows, feature = "windows-appcontainer")
+        )
+    ))]
     #[tokio::test]
     async fn call_in_scope_succeeds() {
         let reg = agent_bridle::registry();
@@ -275,7 +340,18 @@ mod tests {
     /// denied free-form `cmd` must leave the budget intact so a later in-scope
     /// call still runs. Before the typed `Invocation` accounting this in-band
     /// denial silently spent the call, and the follow-up would fail with Budget.
-    #[cfg(all(feature = "shell", not(feature = "carried-coreutils")))]
+    // A narrowed `exec` grant only spawns where an OS backend can enforce it;
+    // a no-backend build refuses it (L3 BOUND, covered in tool-shell's
+    // `real_no_backend_restricted_exec_refuses_before_spawn`).
+    #[cfg(all(
+        feature = "shell",
+        not(feature = "carried-coreutils"),
+        any(
+            all(target_os = "linux", feature = "linux-landlock"),
+            all(target_os = "macos", feature = "macos-seatbelt"),
+            all(windows, feature = "windows-appcontainer")
+        )
+    ))]
     #[tokio::test]
     async fn mcp_inband_denial_does_not_consume_budget() {
         use agent_bridle::{CountBound, Scope};
@@ -321,6 +397,45 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("no_such_tool"));
+    }
+
+    /// #478: a denied `Ok` envelope must keep the output of commands that ran
+    /// and the typed denial, not collapse to its reason strings.
+    #[tokio::test]
+    async fn denied_envelope_keeps_output_and_typed_denials() {
+        struct Stub;
+        #[async_trait::async_trait]
+        impl agent_bridle::Tool for Stub {
+            fn name(&self) -> &str {
+                "stub"
+            }
+            fn schema(&self) -> Value {
+                serde_json::json!({ "type": "object" })
+            }
+            async fn invoke(
+                &self,
+                _args: Value,
+                _cx: &agent_bridle::ToolContext,
+            ) -> agent_bridle::ToolResult<Value> {
+                Ok(serde_json::json!({
+                    "stdout": "before\n",
+                    "exit_code": 0,
+                    "denied": true,
+                    "denials": [{ "kind": "exec", "target": "rm", "reason": "rm not granted" }],
+                }))
+            }
+        }
+        let reg = Registry::builder().tool(std::sync::Arc::new(Stub)).build();
+        let grant = reg.mint_grant(Caveats::top());
+        let v = tools_call(&reg, &grant, serde_json::json!({ "name": "stub" })).await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert_eq!(v["content"][0]["text"], "rm not granted");
+        let text = v["content"].to_string();
+        assert!(text.contains("before"), "stdout dropped: {text}");
+        assert!(
+            text.contains(r#"\"target\":\"rm\""#),
+            "typed denial dropped: {text}"
+        );
     }
 
     #[tokio::test]

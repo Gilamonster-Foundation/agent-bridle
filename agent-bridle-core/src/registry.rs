@@ -7,33 +7,111 @@
 //! referenced by an explicit anchor symbol. We deliberately do **not** use
 //! `inventory` in P0.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::gate::DEFAULT_STRENGTH_FLOOR;
 use crate::{
-    AxisEnforcement, CallRequest, Caveats, CountBound, DischargeProvider, DischargeVerifier, Gate,
-    Invocation, StepUpPolicy, Tool, ToolContext, ToolError, ToolResult,
+    AxisEnforcement, CallRequest, Caveats, CountBound, DischargeProvider, DischargeVerifier,
+    EnforcementFloor, Gate, Invocation, SessionId, StepUpPolicy, Tool, ToolContext, ToolError,
+    ToolResult,
 };
 
-/// An unforgeable, opaque grant identity minted by a [`Registry`]. It keys the
-/// persistent per-grant call-budget ledger (AB-001, #264), so a grant's
-/// `max_calls` is enforced **across** dispatches — not reset every call. Its
-/// constructor is private, so a caller cannot forge one; and every mint yields a
-/// fresh id, so two grants with *equal caveats* get **independent** budgets (the
-/// ledger is keyed by identity, never by serialized caveats).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct GrantId(u64);
+/// The **shared, unforgeable mutable call budget** carried by a [`Grant`]
+/// (AB-001, #264; issuer-binding hardening for v0.8).
+///
+/// Every clone of a grant shares *this* cell via [`Arc`], and the budget lives
+/// **inside the grant**, not in per-`Registry` state keyed by a forgeable id.
+/// So a grant's `max_calls` **cannot regenerate**: not by cloning the grant, not
+/// by dispatching it through a *different* [`Registry`], and not by recreating a
+/// session — every dispatch decrements the same cell. (The earlier design kept
+/// the budget in a per-Registry `HashMap<GrantId, _>` with create-on-first-use,
+/// so the *same* grant crossing to a second Registry — whose map lacked that id
+/// — silently minted a fresh budget. That regeneration is now impossible.)
+///
+/// `None` ⇒ unlimited; `Some(n)` ⇒ `n` calls remaining. The `Mutex` makes the
+/// check-and-decrement atomic, so concurrent dispatches on one grant cannot
+/// overspend. Its constructor is private, so a caller cannot forge a budget.
+///
+/// An **attenuated** grant ([`Grant::attenuate`], #431) has its own cell for
+/// its narrower `max_calls`, chained to the cell it was narrowed from. A
+/// charge debits the whole chain or none of it, so narrowing a grant never
+/// mints a fresh budget: the child spends its parent's calls.
+#[derive(Debug)]
+struct GrantBudget {
+    remaining: Mutex<Option<u64>>,
+    /// The budget this one was attenuated from.
+    parent: Option<Arc<GrantBudget>>,
+}
 
-/// A minted grant: authority ([`Caveats`]) bound to an unforgeable [`GrantId`].
-/// Pass it to [`Registry::dispatch`] and **reuse it across calls** so the call
-/// budget persists — mint it once per session (`Registry::mint_grant`), not per
-/// call. Minting a fresh grant per call gives per-call budget semantics.
+impl GrantBudget {
+    fn new(max_calls: CountBound, parent: Option<Arc<GrantBudget>>) -> Self {
+        Self {
+            remaining: Mutex::new(match max_calls {
+                CountBound::AtMost(n) => Some(n),
+                CountBound::Unlimited => None,
+            }),
+            parent,
+        }
+    }
+
+    /// Charge one call against this cell and every ancestor. `Unlimited` never
+    /// exhausts; `AtMost(0)` (or a spent budget) anywhere in the chain is a
+    /// fail-closed [`ToolError::Budget`] that debits nothing.
+    ///
+    /// This cell stays locked while its ancestors are charged, so the chain is
+    /// debited all-or-nothing and concurrent charges cannot overspend. Locks
+    /// are always taken descendant first, and a chain is a path in a tree, so
+    /// two charges cannot deadlock.
+    fn charge(&self) -> ToolResult<()> {
+        let mut remaining = self.remaining.lock().expect("grant budget mutex poisoned");
+        if matches!(*remaining, Some(0)) {
+            return Err(ToolError::Budget);
+        }
+        if let Some(parent) = &self.parent {
+            parent.charge()?;
+        }
+        if let Some(n) = remaining.as_mut() {
+            *n -= 1;
+        }
+        Ok(())
+    }
+
+    /// Return a charge that did not result in an admitted call (a pre-run
+    /// denial), to this cell and every ancestor.
+    fn refund(&self) {
+        let mut remaining = self.remaining.lock().expect("grant budget mutex poisoned");
+        if let Some(parent) = &self.parent {
+            parent.refund();
+        }
+        if let Some(n) = remaining.as_mut() {
+            *n += 1;
+        }
+    }
+
+    /// The calls left: the tightest bound along the chain.
+    fn remaining(&self) -> CountBound {
+        let own = *self.remaining.lock().expect("grant budget mutex poisoned");
+        let inherited = self.parent.as_ref().map(|parent| parent.remaining());
+        match (own, inherited) {
+            (None, None | Some(CountBound::Unlimited)) => CountBound::Unlimited,
+            (None, Some(bound)) => bound,
+            (Some(n), Some(CountBound::AtMost(m))) => CountBound::AtMost(n.min(m)),
+            (Some(n), _) => CountBound::AtMost(n),
+        }
+    }
+}
+
+/// A minted grant: authority ([`Caveats`]) bound to a shared, unforgeable
+/// grant-budget cell. Pass it to [`Registry::dispatch`] and **reuse it across
+/// calls** so the `max_calls` budget persists — mint it once per session
+/// (`Registry::mint_grant`), not per call (a fresh grant per call gives per-call
+/// budget semantics). Cloning a grant shares the *same* budget, and the budget
+/// travels with the grant, so it cannot regenerate across Registries or sessions.
 #[derive(Clone, Debug)]
 pub struct Grant {
-    id: GrantId,
     caveats: Caveats,
+    budget: Arc<GrantBudget>,
 }
 
 impl Grant {
@@ -43,10 +121,79 @@ impl Grant {
         &self.caveats
     }
 
-    /// The grant's opaque, unforgeable identity.
+    /// The calls this grant can still make (#431): its own remaining budget,
+    /// bounded by every grant it was attenuated from. It moves with every
+    /// charge and refund, on this grant, its clones, and its attenuations.
     #[must_use]
-    pub fn id(&self) -> GrantId {
-        self.id
+    pub fn remaining(&self) -> CountBound {
+        self.budget.remaining()
+    }
+
+    /// Narrow this grant to `narrower` **within its budget** (#431).
+    ///
+    /// Minting a new grant to narrow authority starts a fresh budget, which
+    /// silently resets `max_calls`. An attenuated grant instead gets its own
+    /// cell for `narrower.max_calls`, chained to this grant's: every call on
+    /// the child also spends one of the parent's, and a refund credits both.
+    ///
+    /// # Errors
+    /// [`ToolError::Denied`] unless `narrower ⊑ self.caveats()` on every axis,
+    /// `max_calls` included. Attenuation can only narrow.
+    pub fn attenuate(&self, narrower: Caveats) -> ToolResult<Grant> {
+        if !narrower.leq(&self.caveats) {
+            return Err(ToolError::denied(
+                "attenuation must narrow: the requested caveats exceed the parent grant on an axis",
+            ));
+        }
+        let budget = Arc::new(GrantBudget::new(
+            narrower.max_calls,
+            Some(Arc::clone(&self.budget)),
+        ));
+        Ok(Grant {
+            caveats: narrower,
+            budget,
+        })
+    }
+
+    /// Charge one call against this grant, for a caller that authorizes
+    /// through a [`Gate`] directly and so never reaches
+    /// [`Registry::dispatch`]'s own charge (#431).
+    ///
+    /// The returned guard refunds the charge when dropped. Call
+    /// [`ChargeGuard::commit`] once the call has actually run, so an early
+    /// return or a refusal before the effect costs nothing.
+    ///
+    /// # Errors
+    /// [`ToolError::Budget`] when this grant, or one it was attenuated from,
+    /// is spent. Nothing is charged.
+    pub fn try_charge(&self) -> ToolResult<ChargeGuard> {
+        self.budget.charge()?;
+        Ok(ChargeGuard {
+            budget: Some(Arc::clone(&self.budget)),
+        })
+    }
+}
+
+/// One call charged against a [`Grant`] by [`Grant::try_charge`]. Dropping it
+/// refunds the charge; [`Self::commit`] keeps it.
+#[derive(Debug)]
+#[must_use = "an uncommitted charge is refunded when the guard is dropped"]
+pub struct ChargeGuard {
+    budget: Option<Arc<GrantBudget>>,
+}
+
+impl ChargeGuard {
+    /// The call ran: keep the charge.
+    pub fn commit(mut self) {
+        self.budget = None;
+    }
+}
+
+impl Drop for ChargeGuard {
+    fn drop(&mut self) {
+        if let Some(budget) = self.budget.take() {
+            budget.refund();
+        }
     }
 }
 
@@ -62,12 +209,17 @@ struct StepUp {
     policy: StepUpPolicy,
     provider: Arc<dyn DischargeProvider + Send + Sync>,
     verifier: Arc<dyn DischargeVerifier + Send + Sync>,
+    /// The lifetime-unique session identity every dispatched gate binds its
+    /// step-up challenges to (see [`SessionId`]). Supplied by the host when it
+    /// wires step-up, so a discharge obtained under this registry's session
+    /// cannot be replayed into a different registry/session or a recreated one.
+    session: SessionId,
 }
 
 /// A catalog of tools that dispatches through the leash.
 ///
 /// Each [`Registry::dispatch`] looks up the named tool, has a fresh [`Gate`]
-/// authorize it against the supplied grant (the single mint site), then runs
+/// (the single mint site) authorize it against the supplied grant, then runs
 /// it. A registry has no ambient authority of its own — all authority flows in
 /// per-dispatch as the `granted` caveats.
 pub struct Registry {
@@ -80,19 +232,13 @@ pub struct Registry {
     step_up: Option<StepUp>,
     /// Monotonic single-use nonce counter for the step-up ceremony. Core is
     /// rng-less; a per-registry counter is single-use *across* dispatches, which
-    /// is what anti-replay needs here — the gate binds `challenge(action,
-    /// generation, nonce)`, so a fresh nonce makes a captured discharge invalid on
-    /// any later call. (A host wanting unpredictable nonces runs its own ceremony.)
+    /// is what anti-replay needs *within* a session — the gate binds
+    /// `challenge(session, action, generation, nonce)`, so a fresh nonce makes a
+    /// captured discharge invalid on any later call. The `session` component (see
+    /// [`StepUp`]) additionally invalidates it across *different* sessions and
+    /// recreated registries. (A host wanting unpredictable nonces runs its own
+    /// ceremony.)
     step_up_nonce: AtomicU64,
-    /// Monotonic grant-id counter. Core is rng-less (like `step_up_nonce`); the
-    /// private [`GrantId`] constructor is the unforgeability guarantee, and a
-    /// counter gives every mint a distinct id (⇒ independent budgets).
-    grant_counter: AtomicU64,
-    /// AB-001 (#264): the **persistent** per-grant call-budget ledger, keyed by
-    /// the grant's unforgeable id. `None` ⇒ unlimited; `Some(n)` ⇒ n calls
-    /// remaining. Seeded create-on-first-use from the grant's `max_calls`, and
-    /// charged under the lock so concurrent dispatches cannot overspend.
-    ledger: Mutex<HashMap<GrantId, Option<u64>>>,
 }
 
 impl Registry {
@@ -131,14 +277,13 @@ impl Registry {
 
     /// Mint a [`Grant`] from `caveats`. **Reuse the returned grant across calls**
     /// so the `max_calls` budget persists — mint once per session, not per call
-    /// (AB-001, #264). Two grants minted from equal caveats have distinct ids and
-    /// therefore **independent** budgets.
+    /// (AB-001, #264). Two grants minted from equal caveats carry **independent**
+    /// budgets (each mint allocates its own budget cell); a *clone* of one
+    /// grant shares that grant's budget.
     #[must_use]
     pub fn mint_grant(&self, caveats: Caveats) -> Grant {
-        Grant {
-            id: GrantId(self.grant_counter.fetch_add(1, Ordering::Relaxed)),
-            caveats,
-        }
+        let budget = Arc::new(GrantBudget::new(caveats.max_calls, None));
+        Grant { caveats, budget }
     }
 
     /// Dispatch `name` with `args`, enforced by the leash, charging `grant`'s
@@ -153,24 +298,57 @@ impl Registry {
         args: serde_json::Value,
         grant: &Grant,
     ) -> ToolResult<serde_json::Value> {
-        self.dispatch_with_strength_floor(name, args, grant, DEFAULT_STRENGTH_FLOOR)
+        self.dispatch_axis(name, args, grant, EnforcementFloor::DEFAULT)
             .await
     }
 
-    /// Dispatch `name` with an explicit minimum confinement strength.
-    ///
-    /// This is the strong-principal form of [`Self::dispatch`]. The selected
-    /// floor is stamped into the unforgeable [`crate::ToolContext`] at the
-    /// gate's mint site and follows delegated trusted-worker requests. A
-    /// subprocess boundary then refuses to launch if any restricted axis would
-    /// fall below that floor. This closes the gap between a host's prospective
-    /// enforcement check and the backend actually governing execution.
+    /// Dispatch `name` with an explicit minimum confinement strength (the
+    /// **scalar** form: filesystem always Kernel, exec/net take `strength_floor`,
+    /// via [`EnforcementFloor::from_scalar`]). A confined executor that wants the
+    /// exec axis accepted at the interceptor tier should call
+    /// [`Self::dispatch_with_enforcement_floor`] with
+    /// [`EnforcementFloor::CONFINED`] instead of a blanket scalar `Kernel`.
     pub async fn dispatch_with_strength_floor(
         &self,
         name: &str,
         args: serde_json::Value,
         grant: &Grant,
         strength_floor: AxisEnforcement,
+    ) -> ToolResult<serde_json::Value> {
+        self.dispatch_axis(
+            name,
+            args,
+            grant,
+            EnforcementFloor::from_scalar(strength_floor),
+        )
+        .await
+    }
+
+    /// Dispatch `name` with an explicit **per-axis** confinement floor.
+    ///
+    /// This is the strong-principal form of [`Self::dispatch`]. The selected
+    /// floor is stamped into the unforgeable [`crate::ToolContext`] at the
+    /// gate's mint site and follows delegated trusted-worker requests. A
+    /// subprocess boundary then refuses to launch if any restricted axis would
+    /// fall below its per-axis floor — with no fallback to a weaker backend for a
+    /// restricted axis. This closes the gap between a host's prospective
+    /// enforcement check and the backend actually governing execution.
+    pub async fn dispatch_with_enforcement_floor(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        grant: &Grant,
+        floor: EnforcementFloor,
+    ) -> ToolResult<serde_json::Value> {
+        self.dispatch_axis(name, args, grant, floor).await
+    }
+
+    async fn dispatch_axis(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        grant: &Grant,
+        floor: EnforcementFloor,
     ) -> ToolResult<serde_json::Value> {
         let tool = self
             .tools
@@ -180,14 +358,14 @@ impl Registry {
 
         // AB-001 (#264): charge the PERSISTENT per-grant budget first. Under the
         // ledger lock, so concurrent dispatches on one grant cannot overspend.
-        self.charge_grant(grant)?;
+        grant.budget.charge()?;
 
         // Authorize (generation / step-up / strength-floor). A pre-invoke error
         // means the tool never ran, so refund the charge unconditionally.
-        let cx = match self.authorize_grant(tool.as_ref(), grant.caveats(), name, strength_floor) {
+        let cx = match self.authorize_grant(tool.as_ref(), grant.caveats(), name, floor) {
             Ok(cx) => cx,
             Err(e) => {
-                self.refund_grant(grant);
+                grant.budget.refund();
                 return Err(e);
             }
         };
@@ -207,13 +385,13 @@ impl Registry {
         match tool.invoke_accounted(args, &cx).await {
             Ok(outcome) => {
                 if outcome.is_denied() {
-                    self.refund_grant(grant);
+                    grant.budget.refund();
                 }
                 Ok(outcome.into_value())
             }
             Err(e) => {
                 if matches!(e, ToolError::Denied { .. }) {
-                    self.refund_grant(grant);
+                    grant.budget.refund();
                 }
                 Err(e)
             }
@@ -223,10 +401,8 @@ impl Registry {
     /// Dispatch `name` with `args` as a **stateless one-shot**: enforce
     /// `caveats.max_calls` for this single call *without* creating a persistent
     /// ledger entry (AB-001 review, #264). A one-shot has no cross-call budget to
-    /// track, so minting a `Grant` (and leaving its immortal ledger row) would
-    /// leak one `HashMap` entry per call in a long-running embedder. Because no
-    /// grant id is shared, nothing here can race a concurrent dispatch or erase a
-    /// reused session grant's state.
+    /// track. The grant's budget lives in the grant (dropped with the ephemeral
+    /// grant), so there is no per-Registry state to leak, race, or resurrect.
     ///
     /// `AtMost(0)` denies (fail-closed); `AtMost(n≥1)` or `Unlimited` admits the
     /// one call. Accounting for the single call still honors the typed
@@ -237,17 +413,35 @@ impl Registry {
         args: serde_json::Value,
         caveats: &Caveats,
     ) -> ToolResult<serde_json::Value> {
-        self.dispatch_oneshot_with_strength_floor(name, args, caveats, DEFAULT_STRENGTH_FLOOR)
+        self.dispatch_oneshot_with_enforcement_floor(name, args, caveats, EnforcementFloor::DEFAULT)
             .await
     }
 
-    /// [`Self::dispatch_oneshot`] with an explicit minimum enforcement floor.
+    /// [`Self::dispatch_oneshot`] with an explicit **scalar** minimum floor
+    /// (filesystem always Kernel, exec/net take `strength_floor`).
     pub async fn dispatch_oneshot_with_strength_floor(
         &self,
         name: &str,
         args: serde_json::Value,
         caveats: &Caveats,
         strength_floor: AxisEnforcement,
+    ) -> ToolResult<serde_json::Value> {
+        self.dispatch_oneshot_with_enforcement_floor(
+            name,
+            args,
+            caveats,
+            EnforcementFloor::from_scalar(strength_floor),
+        )
+        .await
+    }
+
+    /// [`Self::dispatch_oneshot`] with an explicit **per-axis** minimum floor.
+    pub async fn dispatch_oneshot_with_enforcement_floor(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        caveats: &Caveats,
+        floor: EnforcementFloor,
     ) -> ToolResult<serde_json::Value> {
         let tool = self
             .tools
@@ -261,7 +455,7 @@ impl Registry {
             return Err(ToolError::Budget);
         }
 
-        let cx = self.authorize_grant(tool.as_ref(), caveats, name, strength_floor)?;
+        let cx = self.authorize_grant(tool.as_ref(), caveats, name, floor)?;
         tool.invoke_accounted(args, &cx)
             .await
             .map(Invocation::into_value)
@@ -276,15 +470,19 @@ impl Registry {
         tool: &dyn Tool,
         granted: &Caveats,
         name: &str,
-        strength_floor: AxisEnforcement,
+        strength_floor: EnforcementFloor,
     ) -> ToolResult<ToolContext> {
         let gate = Gate::with_budget(self.generation, CountBound::Unlimited)
-            .with_strength_floor(strength_floor);
+            .with_enforcement_floor(strength_floor);
         match &self.step_up {
             // Step-up wired in (ADR 0018 R2): a policy-demanded gesture is
             // obtained + verified before minting; a refusal is a fail-closed
             // denial. The gate stays the single mint site.
             Some(su) => {
+                // Bind this registry's session so the gate domain-separates its
+                // step-up challenges — a discharge from another session (or a
+                // recreated registry) cannot answer them (v0.8 replay defense).
+                let gate = gate.with_session(su.session);
                 let request = CallRequest::unspecified(name);
                 // Fresh single-use nonce per ceremony (monotonic counter → the
                 // gate's bound challenge differs each call, defeating replay).
@@ -303,38 +501,6 @@ impl Registry {
                 Ok(cx)
             }
             None => gate.authorize(tool, granted),
-        }
-    }
-
-    /// Charge one call against `grant`'s persistent budget, seeding it
-    /// create-on-first-use from the grant's `max_calls`. `Unlimited` never
-    /// exhausts; `AtMost(0)` (or a spent budget) is a fail-closed
-    /// [`ToolError::Budget`]. Held under the ledger lock so concurrent charges
-    /// cannot overspend.
-    fn charge_grant(&self, grant: &Grant) -> ToolResult<()> {
-        let mut ledger = self.ledger.lock().expect("grant ledger mutex poisoned");
-        let remaining = ledger
-            .entry(grant.id)
-            .or_insert_with(|| match grant.caveats.max_calls {
-                CountBound::AtMost(n) => Some(n),
-                CountBound::Unlimited => None,
-            });
-        match remaining {
-            None => Ok(()),
-            Some(0) => Err(ToolError::Budget),
-            Some(n) => {
-                *n -= 1;
-                Ok(())
-            }
-        }
-    }
-
-    /// Return a charge that did not result in an admitted call (a denied
-    /// authorize) to `grant`'s budget.
-    fn refund_grant(&self, grant: &Grant) {
-        let mut ledger = self.ledger.lock().expect("grant ledger mutex poisoned");
-        if let Some(Some(n)) = ledger.get_mut(&grant.id) {
-            *n += 1;
         }
     }
 }
@@ -368,9 +534,15 @@ impl RegistryBuilder {
     /// policy-demanded human gesture is obtained via `provider`, verified by
     /// `verifier`, and required before the tool runs — on the default path and
     /// even while unbridled. Omit to keep today's gesture-free dispatch.
+    ///
+    /// `session` is a **lifetime-unique** [`SessionId`] the host supplies (core
+    /// is rng-less); it domain-separates this registry's step-up challenges so a
+    /// discharge obtained here cannot be replayed into a different registry or a
+    /// recreated one. Mint it fresh per registry lifetime — see [`SessionId`].
     #[must_use]
     pub fn step_up(
         mut self,
+        session: SessionId,
         policy: StepUpPolicy,
         provider: Arc<dyn DischargeProvider + Send + Sync>,
         verifier: Arc<dyn DischargeVerifier + Send + Sync>,
@@ -379,6 +551,7 @@ impl RegistryBuilder {
             policy,
             provider,
             verifier,
+            session,
         });
         self
     }
@@ -391,8 +564,6 @@ impl RegistryBuilder {
             generation: self.generation,
             step_up: self.step_up,
             step_up_nonce: AtomicU64::new(0),
-            grant_counter: AtomicU64::new(0),
-            ledger: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -554,9 +725,13 @@ mod tests {
     #[test]
     fn explicit_dispatch_strength_floor_refuses_backend_downgrade() {
         let registry = Registry::builder().tool(Arc::new(SpawnProbeTool)).build();
-        // A non-empty hostname allow-list is advisory for a directly spawned
-        // process on every current host backend. Requiring Kernel must therefore
-        // refuse before the deliberately nonexistent program reaches the OS.
+        // A non-empty hostname allow-list cannot be BOUNDED by any current host
+        // backend (Landlock/Seatbelt express no hostname net rules), so the
+        // conservative projection resolves the net axis to `Unknown`/`Unbounded`
+        // and admission refuses at the SCOPE bound (L3) — reached before, and
+        // strictly stronger than, the strength-floor downgrade. Either way a Kernel
+        // net floor over an un-bound-able net grant must refuse before the
+        // deliberately nonexistent program reaches the OS.
         let granted = Caveats {
             net: Scope::only(["example.invalid".to_string()]),
             ..Caveats::top()
@@ -572,10 +747,39 @@ mod tests {
         let ToolError::Denied { reason } = error else {
             panic!("backend downgrade returned the wrong error: {error:?}");
         };
+        // The typed refusal names the unenforceable net axis (whether via the L3
+        // scope bound — the net axis cannot be bounded — or the L4 strength floor).
         assert!(
-            reason.contains("required strength floor (Kernel)"),
-            "denial must identify the unachievable strength floor: {reason}"
+            reason.contains("Net"),
+            "denial must identify the unenforceable net axis: {reason}"
         );
+    }
+
+    /// The per-axis dispatch path threads [`EnforcementFloor::CONFINED`] to the
+    /// spawn confinement check: a restricted **net** axis with no kernel net
+    /// backend refuses (net floor = Kernel), and the refused admission does not
+    /// consume the grant's call budget (#309 accounting preserved on this path).
+    #[test]
+    fn dispatch_with_axis_confined_floor_refuses_net_and_refunds() {
+        let registry = Registry::builder().tool(Arc::new(SpawnProbeTool)).build();
+        let grant = registry.mint_grant(Caveats {
+            net: Scope::only(["example.invalid".to_string()]),
+            max_calls: CountBound::AtMost(1),
+            ..Caveats::top()
+        });
+        let call = || {
+            block_on(registry.dispatch_with_enforcement_floor(
+                "spawn_probe",
+                serde_json::json!({}),
+                &grant,
+                EnforcementFloor::CONFINED,
+            ))
+        };
+        let err = call().unwrap_err();
+        assert!(matches!(err, ToolError::Denied { .. }));
+        // Budget intact (the refusal was pre-spawn): the same refusal reproduces,
+        // proving the AtMost(1) was not spent.
+        assert!(matches!(call().unwrap_err(), ToolError::Denied { .. }));
     }
 
     /// AB-001 regression: a `max_calls` bound is enforced *across* dispatches on
@@ -813,12 +1017,11 @@ mod tests {
         );
     }
 
-    /// AB-001 #309-B regression: a stateless one-shot dispatch does NOT create a
-    /// persistent ledger row. Before `dispatch_oneshot`, the Python binding
-    /// minted a fresh grant per call, leaking one immortal `HashMap` entry each
-    /// time. Many one-shots must leave the ledger empty.
+    /// AB-001 #309-B: a stateless one-shot dispatch keeps **no per-call state**.
+    /// The Registry no longer holds any per-grant ledger (the budget lives in the
+    /// grant), so a leak is structurally impossible — 1000 one-shots just run.
     #[test]
-    fn oneshot_dispatch_does_not_grow_ledger() {
+    fn oneshot_dispatch_keeps_no_per_call_state() {
         let r = budget_reg();
         for _ in 0..1000 {
             let _ = block_on(r.dispatch_oneshot(
@@ -828,18 +1031,13 @@ mod tests {
             ))
             .unwrap();
         }
-        assert_eq!(
-            r.ledger.lock().unwrap().len(),
-            0,
-            "one-shot dispatch must not accumulate per-call ledger rows"
-        );
+        // Nothing to assert about the Registry — it carries no per-grant state.
     }
 
     /// A one-shot still enforces `max_calls` for its single call: `AtMost(0)`
-    /// denies fail-closed; `AtMost(1)`/`Unlimited` admit the one call — all
-    /// without a ledger row.
+    /// denies fail-closed; `AtMost(1)`/`Unlimited` admit the one call.
     #[test]
-    fn oneshot_respects_max_calls_without_ledger() {
+    fn oneshot_respects_max_calls() {
         let r = budget_reg();
         let zero = block_on(r.dispatch_oneshot(
             "budget_probe",
@@ -866,11 +1064,9 @@ mod tests {
             .is_ok(),
             "AtMost(1) admits the single one-shot call"
         );
-        assert_eq!(r.ledger.lock().unwrap().len(), 0, "no ledger rows created");
     }
 
-    /// An in-band one-shot denial surfaces its envelope (and, being a one-shot,
-    /// creates no ledger row regardless of accounting).
+    /// An in-band one-shot denial surfaces its envelope.
     #[test]
     fn oneshot_inband_denial_surfaces_envelope() {
         let r = budget_reg();
@@ -881,7 +1077,80 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(out["denied"], true);
-        assert_eq!(r.ledger.lock().unwrap().len(), 0);
+    }
+
+    // ── Grant issuer/budget binding (v0.8): a grant's budget cannot regenerate ──
+
+    /// A grant CLONE shares the same budget: exhausting the clone exhausts the
+    /// original (the budget is one shared `Arc<GrantBudget>`, not per-value).
+    #[test]
+    fn cloned_grant_shares_one_budget() {
+        let r = budget_reg();
+        let grant = r.mint_grant(Caveats {
+            max_calls: CountBound::AtMost(1),
+            ..Caveats::top()
+        });
+        let clone = grant.clone();
+        // Spend the single call via the CLONE.
+        assert!(budget_call(&r, &clone, "ran_ok").is_ok());
+        // The ORIGINAL is now spent too — the clone did not get its own budget.
+        assert!(
+            matches!(
+                budget_call(&r, &grant, "ran_ok").unwrap_err(),
+                ToolError::Budget
+            ),
+            "a cloned grant must not carry an independent budget"
+        );
+    }
+
+    /// THE issuer-binding fix: a grant minted by Registry A, once spent, **cannot
+    /// regenerate its budget** by being dispatched through a *different* Registry
+    /// B. The budget lives in the grant, so B decrements the SAME cell. Before the
+    /// fix, B's per-Registry ledger (keyed by a per-Registry id counter) had no
+    /// entry for the grant and minted a fresh `max_calls` budget.
+    #[test]
+    fn spent_grant_cannot_regenerate_budget_in_a_second_registry() {
+        let reg_a = budget_reg();
+        let reg_b = budget_reg(); // a distinct Registry — its own id counter, no shared state
+        let grant = reg_a.mint_grant(Caveats {
+            max_calls: CountBound::AtMost(1),
+            ..Caveats::top()
+        });
+        // Spend the single call in Registry A.
+        assert!(budget_call(&reg_a, &grant, "ran_ok").is_ok());
+        assert!(matches!(
+            budget_call(&reg_a, &grant, "ran_ok").unwrap_err(),
+            ToolError::Budget
+        ));
+        // Cross to Registry B with the SAME (spent) grant — must STAY spent.
+        assert!(
+            matches!(
+                budget_call(&reg_b, &grant, "ran_ok").unwrap_err(),
+                ToolError::Budget
+            ),
+            "a spent grant must not regenerate its budget by crossing to another Registry"
+        );
+    }
+
+    /// Recreating the session/Registry does not resurrect a spent grant: the
+    /// spent grant, dispatched through a freshly built Registry, is still spent.
+    #[test]
+    fn recreated_registry_does_not_resurrect_a_spent_grant() {
+        let reg1 = budget_reg();
+        let grant = reg1.mint_grant(Caveats {
+            max_calls: CountBound::AtMost(1),
+            ..Caveats::top()
+        });
+        assert!(budget_call(&reg1, &grant, "ran_ok").is_ok());
+        drop(reg1); // session ends
+        let reg2 = budget_reg(); // "restart" — a brand-new Registry
+        assert!(
+            matches!(
+                budget_call(&reg2, &grant, "ran_ok").unwrap_err(),
+                ToolError::Budget
+            ),
+            "a spent grant carried across a session restart stays spent"
+        );
     }
 
     /// A provider whose ceremony always fails (no authenticator / human declined)
@@ -891,6 +1160,7 @@ mod tests {
     impl crate::DischargeProvider for FailingProvider {
         fn obtain(
             &self,
+            _session: &SessionId,
             _request: &crate::CallRequest,
             _required: &crate::AttestRequirement,
             _generation: u64,
@@ -926,7 +1196,12 @@ mod tests {
         );
         let r = Registry::builder()
             .tool(Arc::new(ProbeTool))
-            .step_up(policy, Arc::new(FailingProvider), Arc::new(StubVerifier))
+            .step_up(
+                SessionId::new([7u8; 32]),
+                policy,
+                Arc::new(FailingProvider),
+                Arc::new(StubVerifier),
+            )
             .build();
         let granted = Caveats {
             exec: Scope::only(["echo".to_string()]),
@@ -958,7 +1233,12 @@ mod tests {
         );
         let r = Registry::builder()
             .tool(Arc::new(ProbeTool))
-            .step_up(policy, Arc::new(FailingProvider), Arc::new(StubVerifier))
+            .step_up(
+                SessionId::new([7u8; 32]),
+                policy,
+                Arc::new(FailingProvider),
+                Arc::new(StubVerifier),
+            )
             .build();
         // top() authority does NOT bypass the demanded gesture.
         let grant = r.mint_grant(Caveats::top());
@@ -979,5 +1259,220 @@ mod tests {
         assert!(defs[0]["inputSchema"].is_object());
         assert!(r.contains("probe"));
         assert_eq!(r.tool_names(), vec!["probe"]);
+    }
+
+    // ── #431: attenuation within one grant's budget ─────────────────────────
+
+    fn call(r: &Registry, grant: &Grant) -> ToolResult<serde_json::Value> {
+        block_on(r.dispatch("probe", serde_json::json!({ "program": "echo" }), grant))
+    }
+
+    fn at_most(n: u64) -> Caveats {
+        Caveats {
+            max_calls: CountBound::AtMost(n),
+            ..Caveats::top()
+        }
+    }
+
+    /// #431: `remaining()` tracks every charge and every refund.
+    #[test]
+    fn remaining_tracks_every_charge_and_refund() {
+        let r = reg();
+        let grant = r.mint_grant(Caveats {
+            exec: Scope::only(["echo".to_string()]),
+            ..at_most(3)
+        });
+        assert_eq!(grant.remaining(), CountBound::AtMost(3));
+        call(&r, &grant).expect("in-scope call");
+        assert_eq!(grant.remaining(), CountBound::AtMost(2));
+        // A leash denial runs nothing, so its charge is refunded.
+        let denied = block_on(r.dispatch("probe", serde_json::json!({ "program": "rm" }), &grant));
+        assert!(
+            matches!(denied, Err(ToolError::Denied { .. })),
+            "{denied:?}"
+        );
+        assert_eq!(grant.remaining(), CountBound::AtMost(2));
+        assert_eq!(
+            r.mint_grant(Caveats::top()).remaining(),
+            CountBound::Unlimited
+        );
+    }
+
+    /// #431: `attenuate` refuses a widening on any axis.
+    #[test]
+    fn attenuate_refuses_widening_on_any_axis() {
+        let r = reg();
+        let one = |name: &str| Scope::only([name.to_string()]);
+        let parent_caveats = Caveats {
+            fs_read: one("/r"),
+            fs_write: one("/w"),
+            exec: one("echo"),
+            net: one("example.test"),
+            max_calls: CountBound::AtMost(5),
+            valid_for_generation: Scope::only([0]),
+        };
+        let parent = r.mint_grant(parent_caveats.clone());
+        assert!(
+            parent.attenuate(parent_caveats.clone()).is_ok(),
+            "equal is allowed"
+        );
+        let wider = [
+            Caveats {
+                fs_read: Scope::All,
+                ..parent_caveats.clone()
+            },
+            Caveats {
+                fs_write: Scope::only(["/w".to_string(), "/x".to_string()]),
+                ..parent_caveats.clone()
+            },
+            Caveats {
+                exec: Scope::All,
+                ..parent_caveats.clone()
+            },
+            Caveats {
+                net: Scope::All,
+                ..parent_caveats.clone()
+            },
+            Caveats {
+                max_calls: CountBound::AtMost(6),
+                ..parent_caveats.clone()
+            },
+            Caveats {
+                max_calls: CountBound::Unlimited,
+                ..parent_caveats.clone()
+            },
+            Caveats {
+                valid_for_generation: Scope::All,
+                ..parent_caveats.clone()
+            },
+        ];
+        for caveats in wider {
+            let refused = parent.attenuate(caveats.clone());
+            assert!(
+                matches!(refused, Err(ToolError::Denied { .. })),
+                "a widening must be refused: {caveats:?}"
+            );
+        }
+        // Refusals cost nothing.
+        assert_eq!(parent.remaining(), CountBound::AtMost(5));
+    }
+
+    /// #431: a child's own bound holds while the parent can still spend.
+    /// Before, narrowing meant minting a new grant, which had a fresh budget.
+    #[test]
+    fn attenuated_child_is_bounded_by_its_own_max_calls() {
+        let r = reg();
+        let parent = r.mint_grant(at_most(10));
+        let child = parent.attenuate(at_most(1)).expect("attenuate");
+        call(&r, &child).expect("the child's one call");
+        assert!(matches!(call(&r, &child), Err(ToolError::Budget)));
+        assert_eq!(child.remaining(), CountBound::AtMost(0));
+        // The child's call spent one of the parent's; its refused call did not.
+        assert_eq!(parent.remaining(), CountBound::AtMost(9));
+        call(&r, &parent).expect("the parent can still spend");
+    }
+
+    /// #431: a child spends its parent's budget. One call on the parent and
+    /// one on a child exhaust a parent of two; a third on either is refused.
+    #[test]
+    fn attenuated_child_spends_the_parents_budget() {
+        let r = reg();
+        let parent = r.mint_grant(at_most(2));
+        let child = parent.attenuate(at_most(2)).expect("attenuate");
+        assert_eq!(child.remaining(), CountBound::AtMost(2));
+        call(&r, &parent).expect("parent call");
+        assert_eq!(
+            child.remaining(),
+            CountBound::AtMost(1),
+            "bounded by the parent"
+        );
+        call(&r, &child).expect("child call");
+        assert!(matches!(call(&r, &parent), Err(ToolError::Budget)));
+        assert!(matches!(call(&r, &child), Err(ToolError::Budget)));
+        // A grandchild is bounded by the whole chain, in any registry.
+        let grandchild = child.attenuate(at_most(1)).expect("attenuate");
+        assert!(matches!(call(&reg(), &grandchild), Err(ToolError::Budget)));
+        assert_eq!(grandchild.remaining(), CountBound::AtMost(0));
+    }
+
+    /// #431: a dropped, uncommitted `ChargeGuard` refunds; a committed one
+    /// does not; a spent grant yields no guard.
+    #[test]
+    fn charge_guard_refunds_unless_committed() {
+        let r = reg();
+        let parent = r.mint_grant(at_most(2));
+        let child = parent.attenuate(at_most(2)).expect("attenuate");
+
+        let guard = child.try_charge().expect("charge");
+        assert_eq!(child.remaining(), CountBound::AtMost(1));
+        assert_eq!(
+            parent.remaining(),
+            CountBound::AtMost(1),
+            "the chain is charged"
+        );
+        drop(guard);
+        assert_eq!(
+            child.remaining(),
+            CountBound::AtMost(2),
+            "dropped: refunded"
+        );
+        assert_eq!(parent.remaining(), CountBound::AtMost(2));
+
+        child.try_charge().expect("charge").commit();
+        assert_eq!(child.remaining(), CountBound::AtMost(1), "committed: kept");
+        parent.try_charge().expect("charge").commit();
+        assert!(matches!(child.try_charge(), Err(ToolError::Budget)));
+        assert!(matches!(parent.try_charge(), Err(ToolError::Budget)));
+        assert_eq!(
+            parent.remaining(),
+            CountBound::AtMost(0),
+            "a refusal charges nothing"
+        );
+    }
+
+    /// #431: the no-overspend property holds across attenuated grants. Many
+    /// threads race on separate children of one parent; exactly the parent's
+    /// budget is admitted.
+    #[test]
+    fn concurrent_dispatches_on_attenuated_grants_never_overspend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const THREADS: usize = 64;
+        const BUDGET: u64 = 20;
+        let r = reg();
+        let parent = r.mint_grant(at_most(BUDGET));
+        let children: Vec<Grant> = (0..THREADS)
+            .map(|_| parent.attenuate(at_most(BUDGET)).expect("attenuate"))
+            .collect();
+        let admitted = AtomicUsize::new(0);
+        let denied = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for child in &children {
+                s.spawn(|| match call(&r, child) {
+                    Ok(_) => {
+                        admitted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(ToolError::Budget) => {
+                        denied.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => panic!("unexpected error under concurrency: {e:?}"),
+                });
+            }
+        });
+        assert_eq!(admitted.load(Ordering::Relaxed), BUDGET as usize);
+        assert_eq!(denied.load(Ordering::Relaxed), THREADS - BUDGET as usize);
+        assert_eq!(parent.remaining(), CountBound::AtMost(0));
+    }
+
+    /// #431: a spent grant cannot regenerate its budget by being attenuated,
+    /// in this registry or a second one.
+    #[test]
+    fn spent_grant_cannot_regenerate_budget_by_attenuation() {
+        let r = reg();
+        let parent = r.mint_grant(at_most(1));
+        call(&r, &parent).expect("the one call");
+        let child = parent.attenuate(at_most(1)).expect("attenuate");
+        assert_eq!(child.remaining(), CountBound::AtMost(0));
+        assert!(matches!(call(&r, &child), Err(ToolError::Budget)));
+        assert!(matches!(call(&reg(), &child), Err(ToolError::Budget)));
     }
 }

@@ -58,7 +58,7 @@ async fn real_echo_runs_and_captures_stdout() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"program": "echo", "args": ["hello"]}),
-            &ctx(exec_only(&["echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -67,76 +67,210 @@ async fn real_echo_runs_and_captures_stdout() {
     assert!(out.get("denied").is_none());
 }
 
+/// A production `OsSpawner` must refuse restricted authority when this build has
+/// no native sandbox backend. The marker proves refusal happens before spawn.
+#[cfg(not(any(
+    all(target_os = "linux", feature = "linux-landlock"),
+    all(target_os = "macos", feature = "macos-seatbelt")
+)))]
+#[tokio::test]
+async fn real_no_backend_restricted_authority_refuses_before_spawn() {
+    let marker = unique_temp("no-backend-refusal");
+    let _ = std::fs::remove_file(&marker);
+    let restricted = Caveats {
+        net: Scope::none(),
+        ..Caveats::top()
+    };
+
+    let out = ShellTool::new()
+        .invoke(
+            serde_json::json!({"program": "touch", "args": [shell_path(&marker)]}),
+            &ctx(restricted),
+        )
+        .await
+        .expect("backend admission refusal is a structured envelope");
+
+    assert_eq!(
+        out["denied"], true,
+        "restricted authority must fail closed: {out}"
+    );
+    assert_eq!(
+        out["denials"][0]["kind"], "net",
+        "unexpected refusal: {out}"
+    );
+    assert!(
+        !marker.exists(),
+        "the marker proves the real OsSpawner must not have spawned: {out}"
+    );
+}
+
+/// A permitted direct command still must not spawn when its restricted exec
+/// authority has no native backend. This isolates the exec axis: every other
+/// caveat is unrestricted, and the marker proves refusal precedes `OsSpawner`.
+#[cfg(not(any(
+    all(target_os = "linux", feature = "linux-landlock"),
+    all(target_os = "macos", feature = "macos-seatbelt")
+)))]
+#[tokio::test]
+async fn real_no_backend_restricted_exec_refuses_before_spawn() {
+    let marker = unique_temp("no-backend-exec-refusal");
+    let _ = std::fs::remove_file(&marker);
+    let restricted = Caveats {
+        exec: Scope::only(["touch".to_string()]),
+        ..Caveats::top()
+    };
+
+    let out = ShellTool::new()
+        .invoke(
+            serde_json::json!({"program": "touch", "args": [shell_path(&marker)]}),
+            &ctx(restricted),
+        )
+        .await
+        .expect("backend admission refusal is a structured envelope");
+
+    assert_eq!(
+        out["denied"], true,
+        "restricted exec must fail closed: {out}"
+    );
+    assert_eq!(
+        out["denials"][0]["kind"], "exec",
+        "unexpected refusal: {out}"
+    );
+    assert!(
+        !marker.exists(),
+        "the marker proves the real OsSpawner must not have spawned: {out}"
+    );
+}
+
 /// #269 / AB-006: a timed-out child is KILLED and reaped — it must not run to
-/// completion. `sh -c 'sleep 3; touch MARKER'` with a 1s timeout: the envelope
-/// reports a confirmed timeout, and after the child's would-be sleep elapses the
-/// marker never appears (the sleep was SIGKILLed, not merely un-awaited). Before
-/// the fix the detached blocking worker let the child run on and write it.
-// KNOWN macOS gap (agent-bridle#318): under Seatbelt the confined `sh -c 'sleep
-// 3'` child returns immediately (`timed_out: false`) instead of sleeping and
-// being killed at the deadline — the sub-exec of `sleep` does not run on the
-// macOS runner even when it is granted, so this test cannot exercise the
-// timeout-kill there. Ignored on macOS (asserted on Linux, where the AB-006
-// kill+reap mechanism is validated) until a macOS-runner-backed fix removes it.
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "agent-bridle#318: confined sleep child does not run under Seatbelt"
-)]
+/// completion. The script writes a START marker immediately, then `sleep 3`, then
+/// a DONE marker; with a 1s timeout the envelope reports a confirmed timeout,
+/// START exists (a positive control: the child ACTUALLY STARTED — so "DONE
+/// absent" reflects a kill, not a child that never ran), and after the would-be
+/// sleep elapses DONE never appears (the sleep was SIGKILLed, not merely
+/// un-awaited).
+///
+/// This process-lifecycle test intentionally uses unrestricted caveats. Native
+/// Seatbelt exec-closure behavior is covered by the dedicated test below.
 #[tokio::test]
 async fn real_timed_out_child_is_killed_and_never_writes_marker() {
-    let marker = unique_temp("ab006-child");
-    let script = format!("sleep 3; touch {}", shell_path(&marker));
-    // Grant every program the script execs (`sh`, `sleep`, `touch`), not just
-    // `sh`: the script's children are real execs. On Linux the `exec` axis is only
-    // *interceptor* strength (a granted `sh` can exec an un-granted child anyway),
-    // but the complete grant is the honest one and closes a false-green — `touch`
-    // must be granted so the "marker absent" assertion reflects the KILL, not an
-    // exec denial that would mask a kill that failed.
+    let start = unique_temp("ab006-child-start");
+    let done = unique_temp("ab006-child-done");
+    let script = format!(
+        "touch {}; sleep 3; touch {}",
+        shell_path(&start),
+        shell_path(&done)
+    );
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"program": "sh", "args": ["-c", script], "timeout_secs": 1}),
-            &ctx(exec_only(&["sh", "sleep", "touch"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
     assert_eq!(out["timed_out"], true, "must report a confirmed timeout");
-    // Wait well past the child's 3s sleep; a killed child never reaches `touch`.
+    // Positive control: the child really started and ran its first line, so the
+    // DONE-absent assertion below cannot be satisfied by a child that never ran
+    // (the exact #318 false-green this guards against).
+    assert!(
+        start.exists(),
+        "the child never started (START marker absent) — a fast-return \
+         masquerading as a timeout, not a real kill"
+    );
+    // Wait well past the child's 3s sleep; a killed child never reaches DONE.
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     assert!(
-        !marker.exists(),
-        "the timed-out child must be killed, not run to completion (its marker was written)"
+        !done.exists(),
+        "the timed-out child must be killed, not run to completion (its DONE marker appeared)"
     );
-    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(&start);
+    let _ = std::fs::remove_file(&done);
 }
 
 /// #269 / AB-006: the kill reaches a GRANDCHILD, not just the direct child —
-/// process-group SIGKILL takes the whole tree. `sh -c 'sh -c "sleep 3; touch M"'`.
-// Same KNOWN macOS gap as the sibling test (agent-bridle#318): ignored on macOS,
-// asserted on Linux.
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "agent-bridle#318: confined sleep child does not run under Seatbelt"
-)]
+/// process-group SIGKILL takes the whole tree. The outer shell writes START, then
+/// an inner `sh -c 'sleep 3; touch DONE'`; the grandchild's sleep is what the
+/// timeout must kill. START proves the tree actually started (#318 positive
+/// control); DONE must never appear.
 #[tokio::test]
 async fn real_timed_out_grandchild_is_killed() {
-    let marker = unique_temp("ab006-grandchild");
-    let script = format!("sh -c 'sleep 3; touch {}'", shell_path(&marker));
-    // Grant every program the nested script execs (`sh` for the inner shell,
-    // `sleep`, `touch`) — the complete, honest grant; see the sibling test.
+    let start = unique_temp("ab006-grandchild-start");
+    let done = unique_temp("ab006-grandchild-done");
+    let script = format!(
+        "touch {}; sh -c 'sleep 3; touch {}'",
+        shell_path(&start),
+        shell_path(&done)
+    );
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"program": "sh", "args": ["-c", script], "timeout_secs": 1}),
-            &ctx(exec_only(&["sh", "sleep", "touch"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
     assert_eq!(out["timed_out"], true);
+    assert!(
+        start.exists(),
+        "the process tree never started (START marker absent) — not a real kill"
+    );
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     assert!(
-        !marker.exists(),
-        "the timed-out grandchild must be killed via the process group"
+        !done.exists(),
+        "the timed-out grandchild must be killed via the process group (DONE appeared)"
     );
-    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(&start);
+    let _ = std::fs::remove_file(&done);
+}
+
+/// Exec-closure scope-fidelity, on real Seatbelt (model B — the #317 review): a
+/// grant of `sh` necessarily pulls `/bin/bash` into the kernel `process-exec*`
+/// allow-list (Apple's `/bin/sh` re-execs `/bin/bash`). This RECORDS the real
+/// authority and asserts the report agrees: from a confined `sh` (exec=Only{sh}),
+/// `/bin/bash` DOES run (it is in the closure — the widening beyond the literal
+/// Caveat), which is exactly why `enforcement.exec` is reported `interceptor`, not
+/// an exact Kernel witness. An un-granted, non-variant program (`/bin/cat`) stays
+/// kernel-denied, so the closure is bounded to {sh, bash}, not opened.
+#[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+#[tokio::test]
+async fn real_seatbelt_exec_closure_includes_bash_but_not_unrelated() {
+    use agent_bridle_core::seatbelt_is_supported;
+    if !seatbelt_is_supported() {
+        return;
+    }
+    let bash = ShellTool::new()
+        .invoke(
+            serde_json::json!({"program": "sh", "args": ["-c", "/bin/bash -c 'echo IN_CLOSURE'"]}),
+            &ctx(exec_only(&["sh"])),
+        )
+        .await
+        .expect("invoke");
+    assert_eq!(bash["sandbox_kind"], "seatbelt", "{bash}");
+    assert_eq!(
+        bash["enforcement"]["exec"], "interceptor",
+        "a granted sh pulls /bin/bash → exec is NOT an exact Kernel witness: {bash}"
+    );
+    assert!(
+        bash["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("IN_CLOSURE"),
+        "/bin/bash is in the exec closure of a granted sh (the widening): {bash}"
+    );
+    // An unrelated program stays kernel-denied: the closure is bounded to {sh,bash}.
+    let cat = ShellTool::new()
+        .invoke(
+            serde_json::json!({"program": "sh", "args": ["-c", "/bin/cat /etc/hosts && echo CATRAN || echo CATDENIED"]}),
+            &ctx(exec_only(&["sh"])),
+        )
+        .await
+        .expect("invoke");
+    assert!(
+        !cat["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("CATRAN"),
+        "an un-granted, non-variant program must stay kernel-denied in the sh closure: {cat}"
+    );
 }
 
 /// #268 / AB-004: loader / interpreter / hook env vars are DROPPED before the
@@ -157,7 +291,7 @@ async fn real_loader_hook_env_vars_are_fenced_out() {
                     "SAFE_VAR": "keep",
                 },
             }),
-            &ctx(exec_only(&["env"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -187,10 +321,7 @@ async fn real_ambient_env_is_not_inherited() {
     // A parent-process (ambient) var not passed as a caller env entry.
     std::env::set_var("AB016_AMBIENT_SECRET", "leak");
     let out = ShellTool::new()
-        .invoke(
-            serde_json::json!({"program": "env"}),
-            &ctx(exec_only(&["env"])),
-        )
+        .invoke(serde_json::json!({"program": "env"}), &ctx(Caveats::top()))
         .await
         .expect("invoke");
     std::env::remove_var("AB016_AMBIENT_SECRET");
@@ -199,6 +330,204 @@ async fn real_ambient_env_is_not_inherited() {
         !stdout.contains("AB016_AMBIENT_SECRET"),
         "ambient parent env must not leak into the confined child:\n{stdout}"
     );
+}
+
+/// agent-bridle#319 regression: an *ambient* descriptor the parent left open
+/// (CLOEXEC cleared) is an object capability, and it MUST NOT be inherited by a
+/// confined child. The env analog is `real_ambient_env_is_not_inherited` above;
+/// this is the descriptor analog. A `std::fs::File` is `O_CLOEXEC` by default, so
+/// we explicitly clear CLOEXEC to model a descriptor the parent opened
+/// inheritable, then confirm it does not appear in the child's `/proc/self/fd`.
+///
+/// RED until #319 lands: today the spawn boundary relies on the CLOEXEC
+/// convention only and does not close ambient fds, so the file leaks into the
+/// child. GREEN once the spawn path closes inherited fds >= 3 (preserving stdio).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_ambient_fd_is_not_inherited() {
+    use std::os::fd::AsRawFd;
+
+    // A regular file the parent holds open with CLOEXEC CLEARED — i.e. an
+    // inheritable ambient descriptor (an object capability the child was never
+    // delegated).
+    let path = unique_temp("ab319-ambient");
+    std::fs::write(&path, b"ambient-capability").expect("write temp");
+    let file = std::fs::File::open(&path).expect("open temp");
+    rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).expect("clear cloexec");
+    let ambient_fd = file.as_raw_fd();
+    assert!(
+        ambient_fd >= 3,
+        "ambient fd should be >= 3, got {ambient_fd}"
+    );
+
+    // Run a confined child that reports its descriptor table with symlink
+    // targets. `top()` imposes no fs/exec fence, isolating fd hygiene as the only
+    // variable. An inherited *file* fd shows its path in `/proc/self/fd`; the
+    // child's own stdio pipes and dir handle do not carry this path.
+    let out = ShellTool::new()
+        .invoke(
+            serde_json::json!({"program": "ls", "args": ["-l", "/proc/self/fd"]}),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("invoke");
+
+    // Keep the ambient fd open across the spawn, then release it.
+    let stdout = out["stdout"].as_str().unwrap_or_default().to_string();
+    drop(file);
+    let _ = std::fs::remove_file(&path);
+
+    // Prove the OBSERVATION happened before concluding anything from an
+    // absence. Without this, an empty `stdout` — child never ran, `ls` failed,
+    // invocation returned nothing — satisfies the "path is absent" assertion
+    // below and certifies the claim from a dead child. The macOS twin has had
+    // an unguarded positive control since it was written; the Linux original
+    // never did, so this closes a gap rather than opening one.
+    let seen = listed_fds_long(&stdout);
+    assert_eq!(out["exit_code"], 0, "the confined `ls` must run: {out}");
+    assert!(
+        seen.contains(&1) && seen.contains(&2) && seen.len() >= 3,
+        "the child must report its OWN descriptor table (stdout, stderr and the \
+         handle `ls` opened on the directory); an empty or truncated listing \
+         would make the absence assertion below vacuous. fd 0 is not required — \
+         a confined stage\u{27}s stdin disposition is the caller\u{27}s choice.\n{stdout}"
+    );
+
+    let path_str = path.to_string_lossy();
+    assert!(
+        !stdout.contains(path_str.as_ref()),
+        "ambient descriptor {ambient_fd} ({path_str}) leaked into the confined child (agent-bridle#319):\n{stdout}"
+    );
+}
+
+/// Descriptor numbers in an `ls -l /proc/self/fd` listing — the `N -> target`
+/// column. Used to prove the child produced a real descriptor table, so that an
+/// absence in that table is an observation rather than a void.
+#[cfg(target_os = "linux")]
+fn listed_fds_long(listing: &str) -> std::collections::BTreeSet<std::os::fd::RawFd> {
+    listing
+        .lines()
+        .filter_map(|line| line.split_once(" -> "))
+        .filter_map(|(head, _)| head.rsplit(' ').next()?.parse().ok())
+        .collect()
+}
+
+/// macOS twin of `real_ambient_fd_is_not_inherited` (agent-bridle#319, macOS
+/// leg). macOS has no `/proc/self/fd` with symlink targets, so the confined
+/// child reports its OWN descriptor table via `ls /dev/fd` (devfs lists the
+/// calling process's open descriptors) and the ambient descriptor number must
+/// be absent from it. An unguarded positive control proves the descriptor
+/// really was inheritable, so the test measures the guard rather than a
+/// descriptor that was never at risk.
+///
+/// **Never probe this with a shell redirection** (`echo probe >&N`). That was
+/// the original oracle here and it is unsound on Darwin: with `N = 10` and the
+/// descriptor *provably closed* (verified in a standalone C replica — the
+/// child's inherited table was exactly `{0, 1, 2}` and the parent's file stayed
+/// empty), macOS `bash` 3.2.57 still resolved `>&10` to a descriptor of its own
+/// connected to stdout, printed `probe` and exited 0 — a false alarm on a
+/// working guard, and by the same mechanism a potential false pass. macOS
+/// `/bin/sh` (a *different* binary of the same family) does the same, silently,
+/// 3 times out of 3. Shells reserve descriptor numbers from 10 upward for their
+/// own save/restore slots; the oracle must be the child's descriptor table.
+///
+/// The `/bin/sh` -> `/bin/bash` switch in 38ca0d2 was treating the false-FAIL
+/// face of this same defect (dash parse-errors on multi-digit descriptor
+/// redirections), which is why changing shells did not help: the oracle, not
+/// the shell, was wrong.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn real_ambient_fd_is_not_inherited_macos() {
+    use std::os::fd::AsRawFd;
+
+    // A file the parent holds open with CLOEXEC CLEARED — an inheritable
+    // ambient descriptor (an object capability the child was never delegated).
+    let path = unique_temp("ab319-ambient-macos");
+    std::fs::write(&path, b"ambient-capability").expect("write temp");
+    let file = std::fs::File::open(&path).expect("open temp");
+
+    // ESTABLISH the descriptor number; do not assert about it. `open` in a
+    // freshly-spawned test process deterministically returns 3, and 3 is where
+    // `ls` puts its own handle on /dev/fd in the confined child —
+    // indistinguishable from an inherited one. Asserting `>= 4` would make the
+    // test's ability to RUN depend on how many descriptors the machine happened
+    // to have open: green on a CI runner, red on a quiet Mac, both correct
+    // reports of different worlds. Duplicating to a slot above everything
+    // currently open removes that environment dependence, exactly as
+    // `place_ambient` does in `agent-bridle-fdguard/tests/hostile_fds.rs`.
+    // Never depend on an fd number you did not choose.
+    let ambient = rustix::io::fcntl_dupfd_cloexec(&file, highest_open_fd() + 16)
+        .expect("place the ambient descriptor above the open table");
+    rustix::io::fcntl_setfd(&ambient, rustix::io::FdFlags::empty()).expect("clear cloexec");
+    let ambient_fd = ambient.as_raw_fd();
+
+    // Positive control: an UNGUARDED spawn inherits the descriptor, so the
+    // number really is visible in a child's table when nothing closes it.
+    let control = std::process::Command::new("/bin/ls")
+        .arg("/dev/fd")
+        .output()
+        .expect("spawn control ls");
+    let control_out = String::from_utf8_lossy(&control.stdout).into_owned();
+    assert!(
+        listed_fds(&control_out).contains(&ambient_fd),
+        "positive control: an unguarded child must inherit fd {ambient_fd}:\n{control_out}"
+    );
+
+    // The confined child must not see it. `top()` imposes no fs/exec fence,
+    // isolating fd hygiene as the only variable.
+    let out = ShellTool::new()
+        .invoke(
+            serde_json::json!({"program": "/bin/ls", "args": ["/dev/fd"]}),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("invoke");
+
+    // Keep the ambient fd open across the spawn, then release it.
+    let stdout = out["stdout"].as_str().unwrap_or_default().to_string();
+    drop(ambient);
+    drop(file);
+    let _ = std::fs::remove_file(&path);
+
+    let seen = listed_fds(&stdout);
+    assert_eq!(out["exit_code"], 0, "the confined `ls` must run: {out}");
+    assert!(
+        seen.contains(&1) && seen.contains(&2) && seen.len() >= 3,
+        "the child must report its OWN descriptor table (stdout, stderr and the \
+         handle `ls` opened on the directory); an empty or truncated listing \
+         would make the absence assertion below vacuous. fd 0 is not required — \
+         a confined stage\u{27}s stdin disposition is the caller\u{27}s choice.\n{stdout}"
+    );
+    assert!(
+        !seen.contains(&ambient_fd),
+        "ambient descriptor {ambient_fd} leaked into the confined child (agent-bridle#319 macOS leg):\n{stdout}"
+    );
+}
+
+/// One past the highest descriptor currently open in this process — the floor
+/// for a descriptor slot the test can call its own.
+#[cfg(target_os = "macos")]
+fn highest_open_fd() -> std::os::fd::RawFd {
+    std::fs::read_dir("/dev/fd")
+        .expect("/dev/fd must be enumerable")
+        .filter_map(|entry| {
+            entry
+                .ok()?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<std::os::fd::RawFd>().ok())
+        })
+        .max()
+        .unwrap_or(2)
+}
+
+/// Descriptor numbers in an `ls /dev/fd` listing.
+#[cfg(target_os = "macos")]
+fn listed_fds(listing: &str) -> std::collections::BTreeSet<std::os::fd::RawFd> {
+    listing
+        .split_whitespace()
+        .filter_map(|token| token.parse().ok())
+        .collect()
 }
 
 /// #143 regression: the captured-output cap is config-driven (not a hard-coded
@@ -213,7 +542,7 @@ async fn real_output_cap_is_config_driven() {
     let out = ShellTool::with_config(limits)
         .invoke(
             serde_json::json!({"program": "echo", "args": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}),
-            &ctx(exec_only(&["echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -235,7 +564,7 @@ async fn real_pipeline_passes_data_between_stages() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "echo hello | cat"}),
-            &ctx(exec_only(&["echo", "cat"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -249,7 +578,7 @@ async fn real_pipeline_exit_code_is_the_last_stage() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "true | false"}),
-            &ctx(exec_only(&["true", "false"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -262,7 +591,7 @@ async fn real_pipeline_exit_code_is_the_last_stage() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "false | true"}),
-            &ctx(exec_only(&["true", "false"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -275,7 +604,7 @@ async fn real_stderr_and_nonzero_exit_are_captured() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"program": "cat", "args": ["/nonexistent/agent-bridle/path"]}),
-            &ctx(exec_only(&["cat"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -313,7 +642,7 @@ async fn real_stdout_redirect_truncates_then_appends_a_file() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": format!("echo first > {p}")}),
-            &ctx(exec_only(&["echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -324,7 +653,7 @@ async fn real_stdout_redirect_truncates_then_appends_a_file() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": format!("echo second >> {p}")}),
-            &ctx(exec_only(&["echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -343,7 +672,7 @@ async fn real_stdin_redirect_feeds_a_file() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": format!("cat < {p}")}),
-            &ctx(exec_only(&["cat"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -363,7 +692,7 @@ async fn real_pipeline_with_stdout_redirect_on_last_stage() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": format!("echo piped | cat > {p}")}),
-            &ctx(exec_only(&["echo", "cat"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -383,7 +712,7 @@ async fn real_and_chain_runs_then_short_circuits() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "true && echo ran"}),
-            &ctx(exec_only(&["true", "echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -394,7 +723,7 @@ async fn real_and_chain_runs_then_short_circuits() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "false && echo nope"}),
-            &ctx(exec_only(&["false", "echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -408,7 +737,7 @@ async fn real_or_fallback_and_semicolon_sequence() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "false || echo fallback"}),
-            &ctx(exec_only(&["false", "echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -418,7 +747,7 @@ async fn real_or_fallback_and_semicolon_sequence() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "echo a ; echo b"}),
-            &ctx(exec_only(&["echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -439,7 +768,7 @@ async fn real_glob_expands_against_the_filesystem() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "cat *.rs", "cwd": d}),
-            &ctx(exec_only(&["cat"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -450,7 +779,7 @@ async fn real_glob_expands_against_the_filesystem() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "cat zzz*", "cwd": d}),
-            &ctx(exec_only(&["cat"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -470,7 +799,7 @@ async fn real_allowlisted_var_expands_from_the_environment() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "echo $HOME"}),
-            &ctx(exec_only(&["echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -494,7 +823,7 @@ async fn real_env_map_reaches_the_child() {
                 "program": "env",
                 "env": { "AB_ENV_SEAM_PROOF": marker },
             }),
-            &ctx(exec_only(&["env"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -514,7 +843,7 @@ async fn real_mixed_and_quoted_variable_words_expand() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "echo $HOME/sub"}),
-            &ctx(exec_only(&["echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -524,7 +853,7 @@ async fn real_mixed_and_quoted_variable_words_expand() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "echo \"prefix-$HOME\""}),
-            &ctx(exec_only(&["echo"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -544,7 +873,7 @@ async fn real_stderr_redirect_to_file() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": format!("cat /nonexistent/agent-bridle 2> {p}")}),
-            &ctx(exec_only(&["cat"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -564,7 +893,7 @@ async fn real_2to1_merges_stderr_into_captured_stdout() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "cat /nonexistent/agent-bridle 2>&1"}),
-            &ctx(exec_only(&["cat"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -583,7 +912,7 @@ async fn real_2to1_before_a_pipe_feeds_stderr_downstream() {
     let out = ShellTool::new()
         .invoke(
             serde_json::json!({"cmd": "cat /nonexistent/agent-bridle 2>&1 | cat"}),
-            &ctx(exec_only(&["cat"])),
+            &ctx(Caveats::top()),
         )
         .await
         .expect("invoke");
@@ -963,47 +1292,58 @@ async fn real_seatbelt_confines_a_spawned_childs_own_read() {
     let _ = std::fs::remove_dir_all(&forbidden);
 }
 
-// The issue #50 "find -exec curl blocked" scenario, end to end: with `net` empty
-// (no egress granted), a permitted program's OWN network connection is denied by
-// the kernel (`(deny network*)`) — egress L2 cannot see, that Landlock cannot
-// gate at all. The envelope honestly reports net=kernel.
+// agent-bridle#416 round 3 (fix-first review): round 2's rename to
+// `..._admits_and_kernel_still_denies_egress` leaned on the SAME L3 gap this
+// round's fix closes — `SeatbeltSandbox::resolved_authority` ignored stdio,
+// so ANY net:none spawn (audited or not) resolved a named `Bounded(∅)` and
+// admitted under the DEFAULT floor. `ShellTool`'s per-stage pipeline builder
+// uses raw `std::process::Stdio` (file redirects, OS pipes), never
+// `agent_bridle_core::ConfinedStdio` — it is not, and never claimed to be,
+// the "only production caller with actual per-channel knowledge of what it
+// configured" that `StdioPosture::Audited` requires (see
+// `ConfinementMechanism::with_stdio_posture`'s doc comment;
+// `ConfinedCommand::spawn` is that caller — see
+// `agent_bridle_core::spawn::seatbelt_child_tests::
+// net_none_with_audited_stdio_admits_and_the_kernel_still_blocks_egress` for
+// the positive control through THAT path). So `ShellTool` correctly reverts
+// to refusing restricted net before any spawn — the ORIGINAL, pre-#405
+// behavior this test pinned, restored for the right reason this time.
 #[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
 #[tokio::test]
-async fn real_seatbelt_denies_egress_when_net_is_empty() {
+async fn real_seatbelt_restricted_net_refuses_before_spawn() {
     use agent_bridle_core::seatbelt_is_supported;
 
-    if !seatbelt_is_supported() || !std::path::Path::new("/usr/bin/curl").exists() {
-        eprintln!("skipping: sandbox-exec or curl unavailable");
-        return;
-    }
+    assert!(
+        seatbelt_is_supported(),
+        "macOS Seatbelt evidence requires /usr/bin/sandbox-exec"
+    );
 
-    // Allow exec of curl, deny ALL network (net: none). fs stays open.
+    let marker = unique_temp("sb-net-refuses");
+    let _ = std::fs::remove_file(&marker);
     let caveats = Caveats {
-        exec: Scope::only(["curl".to_string()]),
+        exec: Scope::only(["touch".to_string()]),
         net: Scope::none(),
         ..Caveats::top()
     };
-    // Literal IP (no DNS); --max-time bounds it. Under net:none the socket is
-    // kernel-denied immediately, so curl exits non-zero without reaching the net.
+
     let out = ShellTool::new()
         .invoke(
-            serde_json::json!({ "cmd": "curl -sS --max-time 5 http://1.1.1.1/" }),
+            serde_json::json!({ "cmd": format!("touch {}", marker.display()) }),
             &ctx(caveats),
         )
         .await
-        .expect("invoke");
-
-    assert_eq!(out["sandbox_kind"], "seatbelt", "{out}");
+        .expect("backend admission refusal is a structured envelope");
     assert_eq!(
-        out["enforcement"]["net"], "kernel",
-        "net:none must report kernel-enforced egress denial: {out}"
+        out["denied"], true,
+        "a net:none spawn through ShellTool's unaudited stdio must fail closed: {out}"
     );
-    // curl exits 7 ("couldn't connect") — the socket was kernel-denied. Asserting
-    // exactly 7 (not merely non-zero) keeps this non-vacuous: a timeout (28) or a
-    // child that never launched under a broken profile (65) would not be 7.
     assert_eq!(
-        out["exit_code"], 7,
-        "egress under net:none must be denied at the socket (curl exit 7): {out}"
+        out["denials"][0]["kind"], "net",
+        "unexpected refusal: {out}"
+    );
+    assert!(
+        !marker.exists(),
+        "the marker proves ShellTool must not have spawned: {out}"
     );
 }
 
@@ -1052,4 +1392,61 @@ async fn real_landlock_write_confined_child_can_open_dev_null() {
     );
 
     let _ = std::fs::remove_dir_all(&allowed);
+}
+
+/// #385/#386: forward-port of `66960bb`'s real acceptance test, onto main's
+/// seatbelt-fixture style (`agent_bridle_core::seatbelt_is_supported`, asserted
+/// rather than env-gated, matching the other macOS fixtures in this file).
+/// Grounds the mocked private-host forwarding seam in a real confined child: an
+/// explicit private approval must not add ordinary host authority. The reserved
+/// `.invalid` destination is refused before DNS or any upstream dial.
+#[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+#[tokio::test]
+async fn real_private_hosts_do_not_widen_the_fenced_host_scope() {
+    use agent_bridle_core::seatbelt_is_supported;
+
+    assert!(
+        seatbelt_is_supported(),
+        "macOS Seatbelt evidence requires /usr/bin/sandbox-exec"
+    );
+    assert!(
+        std::path::Path::new("/usr/bin/curl").exists(),
+        "fixture requires /usr/bin/curl"
+    );
+
+    let caveats = Caveats {
+        exec: Scope::only(["curl".to_string()]),
+        net: Scope::only(["allowed.invalid".to_string()]),
+        ..Caveats::top()
+    };
+    let out = ShellTool::new()
+        .with_private_hosts(["refused.invalid".to_string()])
+        .expect("exact private approval")
+        .invoke(
+            serde_json::json!({
+                "program": "/usr/bin/curl",
+                "args": ["--silent", "--show-error", "--noproxy", "", "--max-time", "5",
+                    "--output", "/dev/null", "--write-out", "%{http_code}", "http://refused.invalid/"],
+                "timeout_secs": 10
+            }),
+            &ctx(caveats),
+        )
+        .await
+        .expect("confined proxy invocation");
+    // 0.8 posture: every restricted Seatbelt `net` scope resolves Advisory and
+    // admission refuses it before spawn (L3 BOUND; see the core README), so the
+    // 0.7 test's proxied 403 never happens here. The property still holds, more
+    // strongly: an exact private approval adds no authority, and nothing runs.
+    assert_eq!(out["denied"], true, "{out}");
+    assert_eq!(out["denials"][0]["kind"], "net", "{out}");
+    assert!(
+        out["denials"][0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("L3 BOUND")),
+        "private approval cannot widen a refused Seatbelt net scope: {out}"
+    );
+    assert!(
+        out["stdout"].as_str().unwrap_or("").is_empty(),
+        "curl never ran: {out}"
+    );
 }

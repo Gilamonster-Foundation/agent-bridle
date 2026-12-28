@@ -1,0 +1,164 @@
+# Cross-platform enforcement refinement matrix (Phase 6).
+#
+# For each authority axis × backend, records how the native fence is projected
+# into the portable ResolvedScope lattice, the enforcement primitive, the formal
+# claim it satisfies, the native evidence test, any registered residual, and the
+# exact/bounded/unknown classification.
+#
+# This is GENERATED-DATA intent: the assurance report is meant to read from here
+# rather than from hand-written prose. Do NOT force false symmetry — macOS
+# metadata observability is an ORTHOGONAL residual, NOT content fs_read=Unknown;
+# Windows write-implies-content-read IS a widening on the same content axis and
+# therefore MUST appear in ResolvedAuthority.
+#
+# Grounded in the Phase-0 inventory of agent-bridle main (37fef8d) +
+# agent-mesh-protocol 0.6.4. `class` ∈ {exact, bounded, unknown, verbatim}:
+#   exact    = Bounded equal to the grant (admits as Equal)
+#   bounded  = Bounded, admits as Subset/Equal (may carry an Unknown residual)
+#   unknown  = Unknown ⇒ fail-closed refuse
+#   verbatim = from_delegated placeholder: confines, but does not model the
+#              mechanism's true (possibly wider) authority — I15 Partial
+
+schema_version = "0.1.0"
+production_sha = "37fef8dbef0968c16ddd0f1acb0a4db7ac3ad3ed"
+algebra_crate  = "agent-mesh-protocol@0.6.4"
+
+# ─────────────────────────── fs_read (CONTENT axis) ───────────────────────────
+[fs_read.linux]
+projection    = "LandlockSandbox::resolved_authority (sandbox.rs:1076); All⇒Unbounded, restricted⇒Bounded(read roots ∪ base_read), symlinked root⇒Unknown (E1)"
+primitive     = "Landlock AccessFs::ReadFile|ReadDir, restrict_self"
+formal_claim  = "within/admit (L1..L3); Unknown-on-symlink = L6 fail-closed"
+native_test   = "agent-bridle-tool-shell/tests/real_spawn.rs (read-injection denied)"
+residual      = "E1 symlinked-root widening ⇒ Unknown (same-object bind = PR-5)"
+class         = "bounded"
+
+[fs_read.macos]
+projection    = "LEGACY/PARTIAL: from_delegated/verbatim projection; this train does not certify a faithful Seatbelt fs_read projection"
+primitive     = "SBPL (deny file-read*) + (allow file-read-metadata) + re-allow roots — CONTENT-level deny"
+formal_claim  = "within/admit at caveats grain only; faithful applied-authority projection remains pending"
+native_test   = "agent-bridle-core/src/sandbox.rs::fs_read_is_kernel_enforced_outside_scope_denied_inside_allowed (macOS seatbelt_kernel_tests: in-scope content allowed, out-of-scope content denied)"
+residual      = "ORTHOGONAL and UNDISCHARGED: file-read-metadata observability (stat/traverse, never content) has no dedicated native probe — MUST NOT be modeled as content fs_read=Unknown"
+class         = "verbatim"
+
+[fs_read.windows]
+projection    = "AppContainerSandbox::resolved_authority — main: from_delegated placeholder; #338: fs_read = fs_read ∪ fs_write"
+primitive     = "aclaunch DACL: FILE_GENERIC_READ on --fs-read paths (main.rs:486)"
+formal_claim  = "L4 windows_write_implies_read_widening (premise = the DACL union, ASSUMED)"
+native_test   = "agent-bridle-aclaunch/tests/kernel_proofs.rs (granted readable / ungranted content denied)"
+residual      = "E2: write DACL confers CONTENT read — a widening on THIS axis; must surface in ResolvedAuthority (that is #338)"
+class         = "verbatim"   # becomes `bounded` (union) when #338 lands
+
+# ─────────────────────────────── fs_write ────────────────────────────────────
+[fs_write.linux]
+projection    = "Bounded(write roots); symlinked root⇒Unknown (E1) (sandbox.rs:1104)"
+primitive     = "Landlock AccessFs::from_write + device sinks"
+formal_claim  = "within/admit (L1..L3)"
+native_test   = "real_spawn.rs (child + grandchild write denied outside scope)"
+residual      = "E1 writable-symlink root ⇒ Unknown"
+class         = "bounded"
+
+[fs_write.macos]
+projection    = "LEGACY/PARTIAL: from_delegated/verbatim projection; this train does not certify a faithful Seatbelt fs_write projection"
+primitive     = "SBPL (deny file-write*) + re-allow roots + device sinks"
+formal_claim  = "within/admit at caveats grain only; faithful applied-authority projection remains pending"
+native_test   = "agent-bridle-core/src/sandbox.rs::fs_write_is_kernel_enforced_outside_scope_denied_inside_allowed (macOS seatbelt_kernel_tests: in-scope write allowed, out-of-scope write denied)"
+residual      = "none beyond I15 verbatim"
+class         = "verbatim"
+
+[fs_write.windows]
+projection    = "from_delegated placeholder"
+primitive     = "aclaunch DACL: FILE_GENERIC_READ_WRITE on --fs-write paths (main.rs:474)"
+formal_claim  = "within/admit at caveats grain"
+native_test   = "kernel_proofs.rs (granted writable / ungranted denied)"
+residual      = "none beyond I15 verbatim"
+class         = "verbatim"
+
+# ───────────────────────────────── exec ──────────────────────────────────────
+[exec.linux]
+projection    = "Bounded(resolved program images + loader) (sandbox.rs:1119)"
+primitive     = "Landlock AccessFs::Execute on resolved program files + loader_paths"
+formal_claim  = "within/admit (L1..L3); descendant non-escalation = TLA T5"
+native_test   = "real_spawn.rs (exec closure incl. bash)"
+residual      = "ld.so mmap-exec trampoline ⇒ report strength = interceptor (ADR 0011 D7)"
+class         = "bounded"
+
+[exec.macos]
+projection    = "LEGACY/PARTIAL: from_delegated/verbatim projection; this train does not certify a faithful Seatbelt exec projection"
+primitive     = "SBPL (deny process-exec*) + re-allow granted programs — governs interior execs of ALL descendants"
+formal_claim  = "within/admit at caveats grain; TLA T5 is model-level and the faithful native projection remains pending"
+native_test   = "agent-bridle-tool-shell/tests/seatbelt_floor_evidence.rs::real_seatbelt_exec_floor_downgrades_to_interceptor_for_sh (sh→bash closure ⇒ interceptor)"
+residual      = "sh→bash closure widening ⇒ interceptor not kernel"
+class         = "verbatim"
+
+[exec.windows]
+projection    = "from_delegated placeholder (deny-all only)"
+primitive     = "PROCESS_CREATION_CHILD_PROCESS_RESTRICTED (--no-child-process)"
+formal_claim  = "TLA T5: grandchild CreateProcess blocked"
+native_test   = "kernel_proofs.rs:222 (gen-2 CreateProcess blocked, non-vacuous control)"
+residual      = "only the empty deny-all subset is a kernel primitive; a non-empty exec allowlist is inexpressible"
+class         = "verbatim"
+
+# ────────────────────────────────── net ──────────────────────────────────────
+[net.linux]
+projection    = "net:none under DenyDirect ⇒ from_scope(none) exact-empty; every other restricted net ⇒ Unknown (sandbox.rs:1135)"
+primitive     = "Landlock ABI-v4 TCP deny + seccomp socket()-family deny + io_uring deny (E3, PR #336, sandbox.rs:1280)"
+formal_claim  = "within/admit (exact); Unknown elsewhere = L6 fail-closed"
+native_test   = "agent-bridle-tool-shell/tests/child_network_seccomp_real.rs (UDP + forked-descendant socket denied)"
+residual      = "net:none under DEFAULT LandlockOnly (io_uring/UDP open) ⇒ Unknown; hostname allowlists inexpressible ⇒ Unknown"
+class         = "exact"      # for net:none/DenyDirect; else unknown
+
+[net.macos]
+projection    = "All=>Unbounded; every restricted Seatbelt net shape=>Unknown=>refuse. No net:none, loopback, or loopback-proxy authority promotion"
+primitive     = "SBPL direct-network deny; loopback may re-allow localhost; the network-denied shapes also default-deny Mach lookup with a ZERO floor and re-allow only named mach:<service> operator grants (#405)"
+formal_claim  = "Unknown fails closed (L6/T4). The nsurlsessiond close is defense in depth, not a faithful restricted-net projection"
+native_test   = "E4 A/B/A deputy differential: agent-bridle-core/src/sandbox.rs::net_none_mach_floor_has_strict_ambient_closed_ambient_differential; zero floor + named grant differential: agent-bridle-core/src/sandbox.rs::net_none_mach_floor_is_zero_and_a_named_grant_reopens_that_service; direct-socket inheritance: agent-bridle-core/src/sandbox.rs::net_none_direct_floor_is_inherited_by_a_grandchild; loopback mechanism: agent-bridle-core/src/sandbox.rs::net_loopback_only_permits_loopback_interface_denies_offbox; end-to-end restricted shapes: agent-bridle-tool-shell/tests/seatbelt_net_evidence.rs (refused before spawn)"
+residual      = "ASM-MACOS-DEPUTY UNDISCHARGED: named Mach lookup is closed (zero floor) but other ambient IPC routes are not comprehensively certified; ADR 0016 proxy path held"
+class         = "unknown"
+
+[net.windows]
+projection    = "from_delegated placeholder"
+primitive     = "AppContainer capability-SID deny-by-default; --net-allow grants INTERNET_* SIDs; --loopback-exemption"
+formal_claim  = "within/admit at caveats grain"
+native_test   = "agent-bridle-aclaunch/tests/net_proofs.rs (deny-all blocks loopback egress)"
+residual      = "general host allowlist inexpressible (deny-by-default only); loopback-exemption needs elevation"
+class         = "verbatim"
+
+# ═══════════════════ POSIX projection axes (ADR 0026) ════════════════════════
+# The object/descriptor/namespace grain over the four Caveats axes. MODEL-level
+# rows: class reflects the abstract-machine guarantee (Lean + TLA+); native
+# OS-refinement is pending (#319 for descriptor, briefs for macOS/Windows). These
+# are NOT a per-backend certification — they record the projection's design
+# classification so the assurance report reads them instead of prose.
+# See docs/design/posix-authority-matrix.md for the full per-operation grid.
+
+[posix_namespace.model]
+projection    = "openName bounds resolution by effective (Ceremony.Posix.namespace_non_amplification); a name resolves to an object capability, never to ambient authority"
+primitive     = "MODEL: openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) design; PosixNamespaceCID binding (posix-authority-model.md §6)"
+formal_claim  = "NamespaceNonAmplification@PosixAuthority_NamespaceForge.cfg; Ceremony.Posix.namespace_non_amplification"
+native_test   = "pending:agent-bridle-core/tests/posix_namespace.rs"
+residual      = "real-path namespace resolution + PosixNamespaceCID unwired (design); #319 for ambient-fd closure"
+class         = "unknown"
+
+[posix_descriptor.model]
+projection    = "derive keeps fds within the source descriptor (Ceremony.Posix.descriptor_non_amplification); reach_preserves_wf keeps fds ⊑ effective across every step"
+primitive     = "close_range(3,..) pre-exec at every confined-spawn site via agent-bridle-fdguard (#319 slice 1, Linux); reopen/O_PATH re-mediation still design"
+formal_claim  = "DescriptorNonAmplification@PosixAuthority_DescriptorForge.cfg; NoAuthorityAmplification@PosixAuthority_Amplify.cfg"
+native_test   = "agent-bridle-tool-shell/tests/real_spawn.rs::real_ambient_fd_is_not_inherited"
+residual      = "ambient-fd inheritance CLOSED on Linux (#319); macOS/Windows still CLOEXEC-convention only; /proc/self/fd + O_PATH re-mediation unwired"
+class         = "bounded"
+
+[posix_descendant.model]
+projection    = "spawnChild bounds child grant + delivered fds by the parent (Ceremony.Posix.spawnChild_attenuates, spawnChild_wf); a wider child has no attenuation witness"
+primitive     = "MODEL: refines AuthorityLifecycle T5; real kernel-fence inheritance established for existing backends"
+formal_claim  = "DescendantAttenuation@PosixAuthority_DescendantEscalate.cfg; Ceremony.Posix.spawnChild_attenuates"
+native_test   = "agent-bridle-tool-shell/tests/real_spawn.rs"
+residual      = "none at model grain; POSIX-specific delegation (SCM_RIGHTS) is a distinct unmodeled class"
+class         = "bounded"
+
+[posix_inspect.model]
+projection    = "metadata (stat/existence/size/topology) is a distinct inspect authority reported Unknown ⇒ refuse, NEVER folded into content fs_read"
+primitive     = "NONE — no backend confines metadata today"
+formal_claim  = "posix-authority-matrix.md inspect rows; subsumes ASM-MACOS-METADATA at the POSIX grain"
+native_test   = "pending:agent-bridle-core/tests/posix_inspect.rs"
+residual      = "ASM-POSIX-INSPECT: metadata confinement is a native-probe question (macOS/Windows briefs §metadata); Unknown on all backends"
+class         = "unknown"

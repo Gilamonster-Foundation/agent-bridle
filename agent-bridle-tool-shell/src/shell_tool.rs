@@ -25,22 +25,18 @@
 //! is behind a [`Spawner`] seam (mocked in unit tests; real path in
 //! `tests/real_spawn.rs`).
 
-use std::collections::BTreeMap;
+use agent_bridle_core::ConfinedProcess as Child;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{PipeReader, PipeWriter, Read};
-#[cfg(windows)]
-use std::io::{Seek, SeekFrom};
-#[cfg(unix)]
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use agent_bridle_core::{
-    best_available_sandbox, confinement_unenforceable, effective_sandbox_kind, enforcement_report,
-    human_gate, is_unbridled, Caveats, Denial, DenialKind, Disclosure, EnforcementReport,
-    Invocation, LimitsPolicy, SandboxKind, SandboxPolicy, Tool, ToolContext, ToolEnvelope,
-    ToolError, ToolResult,
+    AppliedFence, Caveats, ConfinedLaunch, ConfinementMechanism, Denial, DenialKind, Invocation,
+    LaunchPlan, LimitsPolicy, SandboxPolicy, Tool, ToolContext, ToolEnvelope, ToolError,
+    ToolResult,
 };
 use async_trait::async_trait;
 
@@ -73,8 +69,8 @@ pub(crate) struct Captured {
     /// to the result envelope by the caller. Empty on the common path.
     pub net_denials: Vec<Denial>,
     /// AB-006 (#269): the run exceeded its timeout and its process group was
-    /// killed + reaped, so nothing outlives the deadline. `true` is a *confirmed*
-    /// termination — not merely "we stopped waiting."
+    /// killed + reaped. Descendants that escape the owned process group are
+    /// outside this guarantee (agent-bridle#420).
     pub timed_out: bool,
 }
 
@@ -95,21 +91,31 @@ pub(crate) struct SpawnCfg {
     pub max_output: usize,
     /// Egress audit sink path ([`LimitsPolicy::audit_sink`]; `None` = off).
     pub audit_sink: Option<String>,
-    /// Sandbox read/exec allow-lists + ABI floors ([`SandboxPolicy`]).
-    pub sandbox: Arc<SandboxPolicy>,
-    /// Process is **unbridled** (ADR 0018): drop the L3 OS sandbox and run the
-    /// pipeline natively. The L2 grant checks in `invoke` still gate (advisory);
-    /// only the kernel mechanism is skipped. Read once from the process marker.
-    pub unbridled: bool,
+    /// Explicit private-host approvals (#385/#386, forward-ported from the 0.7
+    /// line), independently intersected with the invocation's ordinary network
+    /// scope by the shared egress proxy.
+    pub private_hosts: HashSet<String>,
+    /// The fence core admitted for this invocation (#493): every child is built
+    /// and started through it. `None` only for a mock spawner, which starts no
+    /// process; the real spawner refuses to run without one.
+    pub launch: Option<ConfinedLaunch>,
     /// Bounded presentation observer for this invocation (authority-neutral).
     pub output: OutputEmitter,
-    /// Wall-clock ceiling for the run. `run_pipeline` enforces it directly —
-    /// killing + reaping the stage process groups on the deadline (AB-006) —
-    /// so a timed-out child never outlives the call.
-    pub timeout: Duration,
+    /// One deadline for the invocation, shared through every script/pipeline
+    /// stage. Expiry kills/reaps owned groups before the worker returns.
+    pub deadline: crate::supervisor::Deadline,
 }
 
+/// The engine identity stamped on every envelope's disclosure (#492).
+const ENGINE_NAME: &str = crate::ShellEngine::SafeSubset.as_str();
+
 pub(crate) trait Spawner: Send + Sync {
+    /// Whether this spawner crosses the native process boundary and therefore
+    /// must pass the backend's ruleset-grain authority admission. Test spawners
+    /// that execute no process return `false`; every production spawner must
+    /// return `true`.
+    fn requires_backend_admission(&self) -> bool;
+
     /// Run one leash-approved pipeline to completion, capturing its output. The
     /// effective `caveats` are passed so the real spawner can apply the selected
     /// L3 OS sandbox before spawning; the mock ignores them. `env` is the
@@ -133,6 +139,10 @@ pub(crate) trait Spawner: Send + Sync {
 struct OsSpawner;
 
 impl Spawner for OsSpawner {
+    fn requires_backend_admission(&self) -> bool {
+        true
+    }
+
     fn run(
         &self,
         stages: &[Command],
@@ -141,87 +151,80 @@ impl Spawner for OsSpawner {
         env: &BTreeMap<String, String>,
         cfg: &SpawnCfg,
     ) -> ToolResult<Captured> {
-        // Unbridled (ADR 0018): the operator explicitly dropped the L3 mechanism —
-        // run natively, no OS sandbox and no egress proxy. The L2 grant checks in
-        // `invoke` already gated this run (advisory); confinement is off by consent.
-        if cfg.unbridled {
-            return run_pipeline(
-                stages,
-                cwd,
-                &[],
-                env,
-                cfg.max_output,
-                cfg.output.clone(),
-                cfg.timeout,
-            );
+        // Core admitted this launch in `invoke` (the device-ACE guard, every
+        // stage's exec check and the fence itself, #493) and decides the route:
+        // native when unbridled (ADR 0018), on the caller's thread when no
+        // backend engages, else under the applied fence. A general remote-host
+        // `net` allow-list that cannot be named in SBPL is enforced by the
+        // loopback egress proxy (#124, ADR 0016), which this engine owns.
+        let _ = caveats; // the launch carries the admitted caveats
+        let launch = cfg.launch.as_ref().ok_or_else(|| {
+            ToolError::denied("refusing to spawn: no admitted launch for this invocation")
+        })?;
+        if let Some(allow_hosts) = launch.egress_hosts() {
+            return run_with_egress_proxy(stages, cwd, env, allow_hosts.to_vec(), launch, cfg);
         }
-        // A general remote-host `net` allow-list that cannot be named in SBPL is
-        // enforced by the loopback egress proxy (#124, ADR 0016): fence the child
-        // to loopback and route it through the proxy. Self-gating — `Some` only
-        // where the fence is actually emittable (macOS + seatbelt).
-        if let Some((allow_hosts, fenced)) = egress_proxy_plan(caveats, &cfg.sandbox) {
-            return run_with_egress_proxy(stages, cwd, &fenced, env, allow_hosts, cfg);
-        }
-        // When a native OS sandbox will actually confine this run, apply its
-        // thread- or wrapper-based launch path (ADR 0005 L3 / ADR 0006 D4).
-        // Otherwise run directly — no need to spend a thread.
-        if intended_sandbox_kind(caveats, &cfg.sandbox) == SandboxKind::None {
+        let stages = stages.to_vec();
+        let cwd = cwd.map(str::to_string);
+        let env = env.clone();
+        let max_output = cfg.max_output;
+        let output = cfg.output.clone();
+        let deadline = cfg.deadline.clone();
+        let (mut captured, isolation) = launch.run(move |fence| {
             run_pipeline(
-                stages,
-                cwd,
-                &[],
-                env,
-                cfg.max_output,
-                cfg.output.clone(),
-                cfg.timeout,
+                &stages,
+                cwd.as_deref(),
+                fence,
+                &env,
+                max_output,
+                output,
+                &deadline,
             )
-        } else {
-            run_confined(stages, cwd, caveats, env, cfg)
+        })?;
+        // A private build cannot isolate this engine's children (see
+        // `ConfinedLaunch::run`): say so as a per-command child's stderr would.
+        #[cfg(target_os = "linux")]
+        if isolation == Some(agent_bridle_core::BuildIsolation::DenyAllFallback) {
+            let fallback = agent_bridle_fdguard::build_isolation::FALLBACK;
+            captured.stderr.insert_str(0, fallback);
         }
+        // Build isolation exists only on Linux.
+        #[cfg(not(target_os = "linux"))]
+        let _ = (&mut captured, isolation);
+        Ok(captured)
     }
 }
 
-/// The egress-proxy plan for `caveats`, or `None` to fall through to the ordinary
-/// confinement paths (#124, ADR 0016). Since #257 this is the SHARED core
-/// decision ([`agent_bridle_core::egress_proxy_plan`]) — the same one
-/// `ConfinedCommand::spawn_tokio` routes through — kept as a thin local alias so
-/// the spawn routing ([`OsSpawner::run`]) and the reported `sandbox_kind`
-/// ([`ShellTool::invoke`]) keep one call-shape and cannot disagree.
-fn egress_proxy_plan(
-    caveats: &Caveats,
-    sandbox: &Arc<SandboxPolicy>,
-) -> Option<(Vec<String>, Caveats)> {
-    agent_bridle_core::egress_proxy_plan(caveats, sandbox)
-}
-
-/// Run the pipeline under the loopback egress proxy (#124, ADR 0016). Mirrors
-/// [`run_confined`] but, before spawning: (1) starts a loopback forward proxy
-/// bound to the `allow_hosts` — **fail-closed** if it cannot bind; (2) computes
-/// the fence prefix from the loopback-`fenced` caveats — fail-closed if the
-/// wrapper is missing; (3) injects `*_PROXY` into a clone of the env-seam map so
-/// the child routes its HTTP/HTTPS out through the proxy. The [`ProxyHandle`] is
-/// held until the confined child has been reaped, then dropped (tearing the
-/// listener down) — so the proxy's lifetime brackets the child's.
+/// Run the pipeline under the loopback egress proxy (#124, ADR 0016). Before
+/// running under the admitted fence it: (1) starts a loopback forward proxy
+/// bound to the `allow_hosts` — **fail-closed** if it cannot bind; (2) injects
+/// `*_PROXY` into a clone of the env-seam map so the child routes its
+/// HTTP/HTTPS out through the proxy. The fence prefix and apply are core's
+/// ([`ConfinedLaunch::run`], #493). The [`ProxyHandle`] is
+/// held until the confined child has been reaped, then explicitly finalized via
+/// [`agent_bridle_core::net_proxy::ProxyHandle::shutdown_and_join`] (#372) — so
+/// the proxy's lifetime brackets the child's, and the `net_denials` this
+/// function reports come from FROZEN evidence, not a live snapshot that could
+/// still be mutating.
 fn run_with_egress_proxy(
     stages: &[Command],
     cwd: Option<&str>,
-    fenced: &Caveats,
     env: &BTreeMap<String, String>,
     allow_hosts: Vec<String>,
+    launch: &ConfinedLaunch,
     cfg: &SpawnCfg,
 ) -> ToolResult<Captured> {
-    // (1) Fence prefix first (pure, cheap) — fail-closed if the wrapper is gone.
-    let prefix = best_available_sandbox(&cfg.sandbox).command_prefix(fenced)?;
-    // (2) Start the proxy — fail-closed if it cannot bind loopback (never spawn
+    // (1) Start the proxy — fail-closed if it cannot bind loopback (never spawn
     //     an unfenced child that would then egress freely). Audit is opt-in via the
     //     configured audit sink (observability only; off = zero overhead).
-    let proxy = net_proxy::start(
+    let proxy = net_proxy::start_with_private_hosts(
         allow_hosts,
+        cfg.private_hosts.iter().cloned(),
         Arc::new(net_proxy::StdResolver),
         net_audit_sink(cfg.audit_sink.as_deref()),
     )
     .map_err(ToolError::Exec)?;
-    // (3) Point the child at the proxy via the env seam (a clone — never mutate
+    // (2) Point the child at the proxy via the env seam (a clone — never mutate
     //     the caller's map).
     let mut env = env.clone();
     for (k, v) in proxy.proxy_env() {
@@ -230,37 +233,38 @@ fn run_with_egress_proxy(
 
     let stages = stages.to_vec();
     let cwd = cwd.map(str::to_string);
-    let fenced = fenced.clone();
     let max_output = cfg.max_output;
     let output = cfg.output.clone();
-    let sandbox = cfg.sandbox.clone();
-    let timeout = cfg.timeout;
-    let captured = std::thread::Builder::new()
-        .name("agent-bridle-confined".to_string())
-        .spawn(move || {
-            best_available_sandbox(&sandbox).apply(&fenced)?;
-            run_pipeline(
-                &stages,
-                cwd.as_deref(),
-                &prefix,
-                &env,
-                max_output,
-                output,
-                timeout,
-            )
-        })
-        .map_err(ToolError::Exec)?
-        .join()
-        .map_err(|_| {
-            ToolError::Exec(std::io::Error::other("confined execution thread panicked"))
-        })?;
-    // #196: the child is reaped, so every proxy connection is complete — read the
-    // hosts the proxy refused (out of the allow-list) BEFORE tearing it down, and
-    // surface each as a structured `net` denial on the capture.
-    let refused = proxy.refused_hosts();
-    drop(proxy); // hold the proxy until the child is reaped, then tear it down
-    let mut captured = captured?;
-    captured.net_denials = refused
+    let deadline = cfg.deadline.clone();
+    let captured = launch.run(move |fence| {
+        run_pipeline(
+            &stages,
+            cwd.as_deref(),
+            fence,
+            &env,
+            max_output,
+            output,
+            &deadline,
+        )
+    });
+    // #372: the child is reaped, but that does NOT mean every proxy connection
+    // is complete — a connection worker can still be finishing (or, for an idle
+    // tunnel, blocked until force-closed). Finalize explicitly: this blocks
+    // until every proxy worker is joined and returns FROZEN evidence, never a
+    // live snapshot that could race a worker still recording its decision.
+    // Finalize regardless of the child's own outcome (never leak the proxy on a
+    // child failure), but let a child failure take precedence over a
+    // finalization failure when surfacing the error.
+    let finalized = proxy.shutdown_and_join();
+    // A host allow-list is never `net: none`, so no build isolation applies.
+    let (mut captured, _) = captured?;
+    let evidence = finalized.map_err(|e| {
+        ToolError::Exec(std::io::Error::other(format!(
+            "egress proxy finalization failed: {e}"
+        )))
+    })?;
+    captured.net_denials = evidence
+        .refused_hosts
         .into_iter()
         .map(|host| Denial {
             kind: DenialKind::Net,
@@ -291,61 +295,6 @@ fn net_audit_sink(configured: Option<&str>) -> Arc<dyn net_proxy::AuditSink> {
     }
 }
 
-/// The L3 `SandboxKind` that will actually be enforced for these caveats in this
-/// build, on this host — the value reported in the result envelope (I9 / ADR
-/// 0006 D3). [`effective_sandbox_kind`] is the shared honesty rule: the strongest
-/// available backend's kind when these caveats engage one of its governed axis
-/// shapes, else `None`. The same rule backs the subprocess primitive in core.
-fn intended_sandbox_kind(caveats: &Caveats, sandbox: &Arc<SandboxPolicy>) -> SandboxKind {
-    effective_sandbox_kind(best_available_sandbox(sandbox).kind(), caveats)
-}
-
-/// Run the pipeline on a dedicated thread that first applies the OS sandbox.
-///
-/// Two confinement mechanisms, honored uniformly (ADR 0006): a thread-confining
-/// backend (Landlock) restricts this very thread in `apply` — per-thread,
-/// irreversible, inherited across `fork`/`execve`, so it must run on a throwaway
-/// thread (never the shared blocking pool) immediately before spawning the
-/// children. Wrapper backends (Seatbelt/AppContainer) return an argv prefix from
-/// `command_prefix`, prepended to every stage so the child is
-/// spawned already confined. Both are fail-closed (ADR 0006 D4): if confinement
-/// cannot be established the run errors rather than proceeding unconfined.
-fn run_confined(
-    stages: &[Command],
-    cwd: Option<&str>,
-    caveats: &Caveats,
-    env: &BTreeMap<String, String>,
-    cfg: &SpawnCfg,
-) -> ToolResult<Captured> {
-    // Computed before the spawn so a fail-closed wrapper error aborts the run.
-    let prefix = best_available_sandbox(&cfg.sandbox).command_prefix(caveats)?;
-    let stages = stages.to_vec();
-    let cwd = cwd.map(str::to_string);
-    let caveats = caveats.clone();
-    let env = env.clone();
-    let max_output = cfg.max_output;
-    let output = cfg.output.clone();
-    let sandbox = cfg.sandbox.clone();
-    let timeout = cfg.timeout;
-    std::thread::Builder::new()
-        .name("agent-bridle-confined".to_string())
-        .spawn(move || {
-            best_available_sandbox(&sandbox).apply(&caveats)?;
-            run_pipeline(
-                &stages,
-                cwd.as_deref(),
-                &prefix,
-                &env,
-                max_output,
-                output,
-                timeout,
-            )
-        })
-        .map_err(ToolError::Exec)?
-        .join()
-        .map_err(|_| ToolError::Exec(std::io::Error::other("confined execution thread panicked")))?
-}
-
 /// The tool's input schema, parsed once from the embedded `shell_tool.schema.json`
 /// data file — the schema is *knowledge*, so it lives in plain-text data, not an
 /// inline `json!` literal (three-Cs: knowledge in data, not logic). `include_str!`
@@ -365,6 +314,7 @@ static SHELL_SCHEMA: LazyLock<serde_json::Value> = LazyLock::new(|| {
 /// denied envelope** (`denied: true`), not a hard error.
 #[derive(Clone)]
 pub struct ShellTool {
+    git_commit_guard: bool,
     spawner: Arc<dyn Spawner>,
     env: Arc<dyn EnvProvider>,
     lister: Arc<dyn DirLister>,
@@ -372,7 +322,10 @@ pub struct ShellTool {
     /// Sandbox mechanism policy (read/exec allow-lists, ABI floors) the L3 backend
     /// enforces (I5-B, #144). Rides the tool, not the `ToolContext`.
     sandbox: Arc<SandboxPolicy>,
+    private_hosts: HashSet<String>,
     output_observer: Option<Arc<dyn crate::ShellOutputObserver>>,
+    execution_lease: Option<crate::ExecutionLease>,
+    held_read_roots: Vec<agent_bridle_core::HeldReadRoot>,
 }
 
 impl std::fmt::Debug for ShellTool {
@@ -399,8 +352,20 @@ impl ShellTool {
             lister: Arc::new(RealDirLister),
             limits,
             sandbox: Arc::new(SandboxPolicy::default()),
+            git_commit_guard: false,
+            private_hosts: HashSet::new(),
             output_observer: None,
+            execution_lease: None,
+            held_read_roots: Vec::new(),
         }
+    }
+
+    /// Refuse Git commit creation before the first stage. Safe-subset
+    /// has no native commit broker. Standalone recovery remains available.
+    #[must_use]
+    pub fn with_git_commit_guard(mut self) -> Self {
+        self.git_commit_guard = true;
+        self
     }
 
     /// Attach a presentation-only observer for bounded stdout/stderr chunks.
@@ -415,12 +380,47 @@ impl ShellTool {
         self
     }
 
+    /// Retain resources until the blocking execution owner finishes. Dropping
+    /// the async waiter does not release the lease early; the safe-subset
+    /// engine's existing execution deadline still governs worker shutdown.
+    #[must_use]
+    pub fn with_execution_lease(mut self, lease: crate::ExecutionLease) -> Self {
+        self.execution_lease = Some(lease);
+        self
+    }
+
+    /// Carry already admitted read roots to the kernel fence by descriptor
+    /// (#494). This changes the mechanism, never the tool's filesystem
+    /// authority: core refuses a root that is not in the admitted `fs_read`
+    /// scope, and a backend that cannot anchor on a descriptor.
+    #[must_use]
+    pub fn with_held_read_roots(mut self, roots: Vec<agent_bridle_core::HeldReadRoot>) -> Self {
+        self.held_read_roots = roots;
+        self
+    }
+
     /// Set the sandbox mechanism policy (read/exec allow-lists, ABI floors) the L3
     /// backend enforces (I5-B, #144). The default is today's built-in allow-lists.
     #[must_use]
     pub fn with_sandbox_policy(mut self, sandbox: SandboxPolicy) -> Self {
         self.sandbox = Arc::new(sandbox);
         self
+    }
+
+    /// Approve exact names for RFC1918/ULA resolution by the existing fenced
+    /// egress proxy (#385/#386, forward-ported from the 0.7 line). The owning
+    /// harness supplies explicit operator approvals; command text and remote
+    /// metadata are not authority. The invocation's ordinary network scope must
+    /// independently allow every requested host.
+    ///
+    /// Empty by default. This does not start a proxy where no kernel fence
+    /// exists, permit forbidden address ranges, or change filesystem/exec scope.
+    pub fn with_private_hosts(
+        mut self,
+        hosts: impl IntoIterator<Item = String>,
+    ) -> std::io::Result<Self> {
+        self.private_hosts = net_proxy::canonical_private_hosts(hosts)?;
+        Ok(self)
     }
 
     /// Construct with an injected spawner; real environment + dir lister (tests).
@@ -432,7 +432,11 @@ impl ShellTool {
             lister: Arc::new(RealDirLister),
             limits: LimitsPolicy::default(),
             sandbox: Arc::new(SandboxPolicy::default()),
+            git_commit_guard: false,
+            private_hosts: HashSet::new(),
             output_observer: None,
+            execution_lease: None,
+            held_read_roots: Vec::new(),
         }
     }
 
@@ -447,7 +451,11 @@ impl ShellTool {
             lister: Arc::new(RealDirLister),
             limits: LimitsPolicy::default(),
             sandbox: Arc::new(SandboxPolicy::default()),
+            git_commit_guard: false,
+            private_hosts: HashSet::new(),
             output_observer: None,
+            execution_lease: None,
+            held_read_roots: Vec::new(),
         }
     }
 
@@ -466,7 +474,11 @@ impl ShellTool {
             lister,
             limits: LimitsPolicy::default(),
             sandbox: Arc::new(SandboxPolicy::default()),
+            git_commit_guard: false,
+            private_hosts: HashSet::new(),
             output_observer: None,
+            execution_lease: None,
+            held_read_roots: Vec::new(),
         }
     }
 }
@@ -517,42 +529,56 @@ impl Tool for ShellTool {
         cx: &ToolContext,
     ) -> ToolResult<Invocation> {
         let parsed = ShellArgs::parse(&args, &self.limits)?;
-        // Unbridled (ADR 0018): the operator dropped the L3 mechanism. Report
-        // `None` (no OS sandbox) — the per-axis report then honestly shows the
-        // remaining L2/interceptor or advisory strength, never `kernel`.
-        // Authority is unchanged; only the mechanism is off. Every envelope
-        // discloses `unbridled` (D5).
-        let unbridled = is_unbridled();
-        // Honest reporting (ADR 0005 D1 / I9 / ADR 0006 D3): report the L3 kind
-        // that will actually be enforced for these caveats on this host and
-        // backend. `OsSpawner` applies exactly this decision, fail-closed.
+        // Unbridled (ADR 0018): the operator dropped the L3 mechanism. The plan
+        // then reports `None` (no OS sandbox) — the per-axis report honestly
+        // shows the remaining L2/interceptor or advisory strength, never
+        // `kernel`. Authority is unchanged; only the mechanism is off. Every
+        // envelope discloses `unbridled` (D5).
         //
-        // On the egress-proxy path (#124, ADR 0016) the run is governed by the
-        // loopback-`fenced` caveats — a real Seatbelt kernel boundary — so the
-        // coarse kind is reported from those, derived from the SAME
-        // `egress_proxy_plan` helper `OsSpawner::run` routes on (they cannot
-        // disagree). The per-axis `net` stays Advisory below (the report is
-        // computed from the ORIGINAL grant, whose remote host SBPL cannot confine)
-        // — the proxy over-delivers above that floor, it does not raise the claim.
-        let sandbox_kind = if unbridled {
-            SandboxKind::None
-        } else {
-            match egress_proxy_plan(cx.caveats(), &self.sandbox) {
-                Some((_, fenced)) => intended_sandbox_kind(&fenced, &self.sandbox),
-                None => intended_sandbox_kind(cx.caveats(), &self.sandbox),
-            }
-        };
+        // Honest reporting (ADR 0005 D1 / I9 / ADR 0006 D3): core's launch plan
+        // decides the mechanism once (#493) — the L3 kind that will actually be
+        // enforced for these caveats on this host and backend — and admission
+        // and apply below reuse that same plan, so they cannot disagree.
+        //
+        // For a remote-host allow-list on a profile-capable host, the plan's
+        // backend caveats are the loopback-fenced candidate. Profile emission is
+        // not authority evidence: the ruleset-grain admission below projects
+        // these exact caveats and rejects an Unknown net axis before anything
+        // runs. The candidate kind/report are retained for the structured
+        // refusal. If a future backend establishes a faithful bounded
+        // projection, this same derivation becomes the executable route.
+        //
         // Axis-granular honesty (ADR 0004 D1 / #30): every envelope this run
-        // returns carries the per-axis report alongside the coarse sandbox_kind.
-        let enforcement = enforcement_report(cx.caveats(), sandbox_kind);
+        // returns carries the per-axis report alongside the coarse sandbox_kind,
+        // both computed from this mechanism, so neither over-claims the net axis
+        // (a Landlock `net:none` is Kernel only under `DenyDirect`).
+        let plan = LaunchPlan::new(cx, &self.sandbox).held_read_roots(self.held_read_roots.clone());
+        let mechanism = plan.mechanism();
+        let sandbox_kind = mechanism.kind();
+
+        // An explicit host-device grant is not advisory: reject before parsing,
+        // egress-proxy setup, or spawning if this route cannot reach the
+        // AppContainer launcher. Mock spawners execute no process and remain
+        // available to exercise ordinary parser/admission tests.
+        if self.spawner.requires_backend_admission() {
+            if let Err(refusal) = plan.require_device_aces() {
+                return Ok(deny(
+                    cx,
+                    mechanism,
+                    refusal.kind,
+                    &refusal.target,
+                    &refusal.error,
+                ));
+            }
+        }
 
         // Resolve to a script (sequence of pipelines), or surface a refusal.
         let mut script = match parsed.script() {
             Ok(s) => s,
             Err(refusal) => {
                 return Ok(refused_envelope(
-                    sandbox_kind,
-                    enforcement,
+                    cx,
+                    mechanism,
                     &refusal,
                     parsed.cmd.as_deref(),
                 ))
@@ -583,8 +609,8 @@ impl Tool for ShellTool {
                                     Ok(p) => Some(p),
                                     Err((target, e)) => {
                                         return Ok(deny(
-                                            sandbox_kind,
-                                            enforcement,
+                                            cx,
+                                            mechanism,
                                             DenialKind::Exec,
                                             &target,
                                             &e,
@@ -607,15 +633,7 @@ impl Tool for ShellTool {
                                 self.limits.max_glob_matches,
                             ) {
                                 Ok(ms) => new_argv.extend(ms.into_iter().map(Arg::Lit)),
-                                Err(e) => {
-                                    return Ok(deny(
-                                        sandbox_kind,
-                                        enforcement,
-                                        DenialKind::Open,
-                                        &p,
-                                        &e,
-                                    ))
-                                }
+                                Err(e) => return Ok(deny(cx, mechanism, DenialKind::Open, &p, &e)),
                             }
                         }
                         None => new_argv.push(arg),
@@ -632,13 +650,7 @@ impl Tool for ShellTool {
                     match expand_redirect_target(segs, &*self.env, &self.limits.var_allowlist) {
                         Ok(resolved) => *segs = vec![Seg::Lit(resolved)],
                         Err((target, e)) => {
-                            return Ok(deny(
-                                sandbox_kind,
-                                enforcement,
-                                DenialKind::Open,
-                                &target,
-                                &e,
-                            ))
+                            return Ok(deny(cx, mechanism, DenialKind::Open, &target, &e))
                         }
                     }
                 }
@@ -655,19 +667,13 @@ impl Tool for ShellTool {
                 match stage.argv.first() {
                     Some(Arg::Lit(program)) => {
                         if let Err(e) = cx.check_exec(program) {
-                            return Ok(deny(
-                                sandbox_kind,
-                                enforcement,
-                                DenialKind::Exec,
-                                program,
-                                &e,
-                            ));
+                            return Ok(deny(cx, mechanism, DenialKind::Exec, program, &e));
                         }
                     }
                     Some(Arg::Glob(pattern)) => {
                         return Ok(deny(
-                            sandbox_kind,
-                            enforcement,
+                            cx,
+                            mechanism,
                             DenialKind::Exec,
                             pattern,
                             &ToolError::denied("a glob pattern is not allowed as a program name"),
@@ -675,8 +681,8 @@ impl Tool for ShellTool {
                     }
                     Some(Arg::Var(_segs)) => {
                         return Ok(deny(
-                            sandbox_kind,
-                            enforcement,
+                            cx,
+                            mechanism,
                             DenialKind::Exec,
                             "$VAR",
                             &ToolError::denied("a variable is not allowed as a program name"),
@@ -686,8 +692,8 @@ impl Tool for ShellTool {
                     // exhaustiveness and mirrors the glob-program refusal.
                     Some(Arg::VarGlob(_)) => {
                         return Ok(deny(
-                            sandbox_kind,
-                            enforcement,
+                            cx,
+                            mechanism,
                             DenialKind::Exec,
                             "$VAR/glob",
                             &ToolError::denied("a glob pattern is not allowed as a program name"),
@@ -704,8 +710,8 @@ impl Tool for ShellTool {
                                 if let Seg::Var(name) = seg {
                                     if !is_allowed_var(name, &self.limits.var_allowlist) {
                                         return Ok(deny(
-                                            sandbox_kind,
-                                            enforcement,
+                                            cx,
+                                            mechanism,
                                             DenialKind::Exec,
                                             &format!("${name}"),
                                             &ToolError::denied(format!(
@@ -739,7 +745,7 @@ impl Tool for ShellTool {
                         Redirect::StderrToStdout => continue,
                     };
                     if let Err(e) = checked {
-                        return Ok(deny(sandbox_kind, enforcement, DenialKind::Open, path, &e));
+                        return Ok(deny(cx, mechanism, DenialKind::Open, path, &e));
                     }
                 }
             }
@@ -747,120 +753,161 @@ impl Tool for ShellTool {
         // Leash: a provided cwd must be within fs_read scope.
         if let Some(cwd) = &parsed.cwd {
             if let Err(e) = cx.check_path_read(Path::new(cwd)) {
-                return Ok(deny(sandbox_kind, enforcement, DenialKind::Open, cwd, &e));
+                return Ok(deny(cx, mechanism, DenialKind::Open, cwd, &e));
+            }
+        }
+
+        if self.git_commit_guard {
+            // All variable names and glob roots passed the checks above.
+            // Keep exactly these expanded arguments through to the spawn.
+            for item in &mut script {
+                for stage in &mut item.pipeline {
+                    let argv = expand_stage_argv(stage, None);
+                    if let Err(reason) =
+                        crate::git_commit::check(Path::new(&argv[0]), &argv[1..], false)
+                    {
+                        return Ok(deny(
+                            cx,
+                            mechanism,
+                            DenialKind::Exec,
+                            &argv[0],
+                            &ToolError::denied(reason),
+                        ));
+                    }
+                    stage.argv = argv.into_iter().map(Arg::Lit).collect();
+                }
             }
         }
 
         // Fail closed (ADR 0012 D4) — AFTER L2 admission (so a specific
         // out-of-scope glob/redirect/exec denial is reported first) but before any
-        // spawn: refuse when a restricted axis cannot be enforced on this host at
-        // the principal's strength floor. Decided against `sandbox_kind` — the kind
-        // that ACTUALLY governs the spawn (`effective_sandbox_kind`, what
-        // `OsSpawner` routes through), NOT the raw probe: a backend the run path
-        // does not route through collapses to `None` here, so an fs-restricted
-        // run on it fails closed instead of executing unconfined via
-        // `run_pipeline` (the adversarial-review fix — the check and the routing
-        // must agree). The filesystem axes always
-        // fail closed when restricted-but-unenforceable (closing the run-unconfined
-        // gap the shell shared with ConfinedCommand); exec/net fail closed only for
-        // a strong principal (the default floor is permissive).
-        // Unbridled skips this fail-closed guard by consent: dropping the L3
-        // mechanism is *exactly* what the operator acknowledged (ADR 0018 D1). The
-        // L2 grant checks above still ran (advisory), and every axis reports
-        // advisory + `disclosure.unbridled` — honest, not silent.
-        if !unbridled && confinement_unenforceable(sandbox_kind, cx.caveats(), cx.strength_floor())
-        {
-            return Ok(deny(
-                sandbox_kind,
-                enforcement,
-                DenialKind::Exec,
-                "confinement",
-                &ToolError::denied(format!(
-                    "a restricted filesystem/exec/net axis cannot be enforced on this host \
-                     at the required strength floor ({:?}); refusing to run unconfined",
-                    cx.strength_floor()
-                )),
-            ));
-        }
+        // spawn: require the same ruleset-grain authority admission used by
+        // `ConfinedCommand`. Strength reporting alone is insufficient: a backend
+        // may honestly report Advisory while its conservative authority projection
+        // is Unknown, which must refuse independently of the principal's floor.
+        // Core admits the exact caveats the plan decided (including the egress
+        // proxy's loopback fence) and later applies that same fence, so the
+        // admission and wrapper cannot equivocate (#493).
+        // Unbridled skips the fence by consent: dropping the L3 mechanism is
+        // *exactly* what the operator acknowledged (ADR 0018 D1). The L2 grant
+        // checks above still ran (advisory), and every axis reports advisory +
+        // `disclosure.unbridled` — honest, not silent.
+        //
+        // Production spawners must pass backend admission even when no native
+        // sandbox engages. The no-op backend projects unbounded authority, so a
+        // restricted grant is refused here instead of spawning fail-open. A
+        // mock spawner starts no process; it still owes the strength floor.
+        let launch = if self.spawner.requires_backend_admission() {
+            let programs = script
+                .iter()
+                .flat_map(|item| &item.pipeline)
+                .filter_map(|stage| match stage.argv.first() {
+                    Some(Arg::Lit(program)) => Some(program.clone()),
+                    _ => None,
+                });
+            match ConfinedLaunch::admit(&plan, cx, programs) {
+                Ok(launch) => Some(launch),
+                Err(refusal) => {
+                    return Ok(deny(
+                        cx,
+                        mechanism,
+                        refusal.kind,
+                        &refusal.target,
+                        &refusal.error,
+                    ));
+                }
+            }
+        } else {
+            if let Err(refusal) = plan.check_strength(cx) {
+                return Ok(deny(
+                    cx,
+                    mechanism,
+                    refusal.kind,
+                    &refusal.target,
+                    &refusal.error,
+                ));
+            }
+            None
+        };
 
-        // Run on a blocking thread, bounded by the timeout. On timeout the
-        // blocking task is detached and a timeout envelope is returned.
+        // All pipelines share one clock, including time queued before the
+        // blocking owner starts. Timeout cancels and joins that owner.
         let spawner = Arc::clone(&self.spawner);
         let cwd = parsed.cwd.clone();
         let timeout = parsed.timeout;
+        let deadline = crate::supervisor::Deadline::new(timeout);
         let (output_guard, output) =
             output_session(self.output_observer.clone(), self.limits.max_output_bytes);
         let cfg = SpawnCfg {
             max_output: self.limits.max_output_bytes,
             audit_sink: self.limits.audit_sink.clone(),
-            sandbox: Arc::clone(&self.sandbox),
-            unbridled,
+            private_hosts: self.private_hosts.clone(),
+            launch,
             output,
-            timeout,
+            deadline: deadline.clone(),
         };
         // Disclosed on every envelope this run returns (ADR 0018 D5/D11 / I11).
-        let disclosure = Disclosure {
-            unbridled,
-            human_gate: human_gate(),
-            ..Disclosure::default()
-        };
+        // `mach_services` (agent-bridle#405): the zero-floor posture of a
+        // network-denied Seatbelt run — granted services by name, withheld
+        // candidates — so a host can offer an operator grant for a child that
+        // failed on a denied service. Computed from the SAME backend caveats the
+        // fence installs; a malformed `mach:` token refuses here, before spawn.
+        let mach_services =
+            agent_bridle_core::mach_service_disclosure(plan.backend_caveats(), sandbox_kind)?;
         // Host/operator-supplied environment (the env seam, newt #783): carried
         // through to the child processes. Empty when the dispatch omits `env`.
-        // AB-004: strip loader/interpreter/hook vars (LD_PRELOAD, PYTHONPATH,
-        // GIT_SSH_COMMAND, BASH_ENV, …) before they reach ANY engine — they
-        // hijack what an allowed program actually executes, regardless of the
-        // exec leash. Fenced once here so all three engines get a clean env.
-        let (env, _dropped_env) =
-            agent_bridle_core::fence_env(&parsed.env, &self.limits.env_denylist);
+        // AB-004: loader/interpreter/hook vars (LD_PRELOAD, PYTHONPATH,
+        // GIT_SSH_COMMAND, BASH_ENV, …) were already dropped by
+        // `ShellRequest::env`, which every engine reads (#490). An `export` or
+        // `VAR=value` prefix inside `cmd` is not fenced here (#476).
+        let env = parsed.env.clone();
         let caveats = cx.caveats().clone();
-        let run = tokio::task::spawn_blocking(move || {
+        let execution_lease = self.execution_lease.clone();
+        let mut run = tokio::task::spawn_blocking(move || {
+            let _execution_lease = execution_lease;
             run_script(&*spawner, &script, cwd.as_deref(), &caveats, &env, &cfg)
         });
-        // This outer timeout bounds when `invoke` RETURNS. The kill+reap of a
-        // timed-out child is done by `run_pipeline` itself, which enforces the
-        // same deadline internally (AB-006, #269): even if this timeout fires and
-        // detaches the blocking worker, that worker keeps running `run_pipeline`,
-        // which reaches its own deadline and SIGKILLs + reaps the stage process
-        // groups — so nothing runs to completion past the deadline. (Before the
-        // fix `run_pipeline` blocked in `wait()` and the detached child ran on.)
-        match tokio::time::timeout(timeout, run).await {
-            Ok(joined) => {
-                let captured = joined
-                    .map_err(|e| ToolError::Other(anyhow::anyhow!("shell task panicked: {e}")))??;
-                // #196: a run that reached an out-of-allow-list host was refused
-                // by the egress proxy — surface those as structured `net` denials
-                // (sets `denied: true`; empty is a no-op on the common path).
-                // This is a `Ran` outcome even when `net_denials` set `denied:
-                // true`: the child DID spawn, so the call is charged — the typed
-                // outcome is what keeps that distinct from a pre-run refusal.
-                let envelope = ToolEnvelope::new(sandbox_kind)
-                    .with_enforcement(enforcement)
-                    .with_disclosure(disclosure)
-                    .with_exit_code(captured.exit_code)
-                    .with_truncation(captured.stdout_truncated, captured.stderr_truncated)
-                    .with_stdout(captured.stdout)
-                    .with_stderr(captured.stderr)
-                    .with_denials(captured.net_denials)
-                    .with_timed_out(captured.timed_out)
-                    .into_json();
-                output_guard.finish();
-                Ok(Invocation::Ran(envelope))
+        let mut output_guard = Some(output_guard);
+        let (joined, outer_timeout) = match tokio::time::timeout(timeout, &mut run).await {
+            Ok(joined) => (joined, false),
+            Err(_) => {
+                deadline.cancel();
+                drop(output_guard.take());
+                // Do not report termination while the blocking script can still
+                // spawn. Its shared deadline kills/reaps active groups first.
+                (run.await, true)
             }
-            Err(_elapsed) => {
-                // Stop accepting presentation events at the timeout boundary;
-                // the detached blocking worker may still be unwinding. A timeout
-                // is a `Ran` outcome — the child launched — so it is charged.
-                drop(output_guard);
-                Ok(Invocation::Ran(
-                    ToolEnvelope::new(sandbox_kind)
-                        .with_enforcement(enforcement)
-                        .with_disclosure(disclosure)
-                        .with_stderr(format!("command timed out after {}s", timeout.as_secs()))
-                        .with_timed_out(true)
-                        .into_json(),
-                ))
+        };
+        let mut captured =
+            joined.map_err(|e| ToolError::Other(anyhow::anyhow!("shell task panicked: {e}")))??;
+        captured.timed_out |= outer_timeout;
+        if captured.timed_out {
+            captured.exit_code = 124;
+            captured.stderr = cap_string(
+                format!(
+                    "command timed out after {}s\n{}",
+                    timeout.as_secs(),
+                    captured.stderr
+                ),
+                self.limits.max_output_bytes,
+            );
+        }
+        let mut envelope = ToolEnvelope::new(ENGINE_NAME, cx, mechanism);
+        envelope.disclosure.mach_services = mach_services;
+        let envelope = envelope
+            .with_exit_code(captured.exit_code)
+            .with_truncation(captured.stdout_truncated, captured.stderr_truncated)
+            .with_stdout(captured.stdout)
+            .with_stderr(captured.stderr)
+            .with_denials(captured.net_denials)
+            .with_timed_out(captured.timed_out)
+            .into_json();
+        if !captured.timed_out {
+            if let Some(guard) = output_guard {
+                guard.finish();
             }
         }
+        Ok(Invocation::Ran(envelope))
     }
 }
 
@@ -885,6 +932,11 @@ fn run_script(
     let mut timed_out = false;
 
     for item in script {
+        if cfg.deadline.remaining().is_zero() {
+            timed_out = true;
+            status = 124;
+            break;
+        }
         let run_it = match item.sep {
             Sep::Seq => true,
             Sep::And => status == 0,
@@ -900,7 +952,8 @@ fn run_script(
             status = captured.exit_code;
             // A pipeline that hit its deadline was killed + reaped; stop the
             // script there rather than starting further work past the deadline.
-            if captured.timed_out {
+            if captured.timed_out || cfg.deadline.remaining().is_zero() {
+                status = 124;
                 timed_out = true;
                 break;
             }
@@ -927,16 +980,14 @@ fn run_script(
 /// the registry charges zero calls even though the envelope surfaces to the
 /// caller as an ordinary `Ok` value.
 fn deny(
-    sandbox_kind: SandboxKind,
-    enforcement: EnforcementReport,
+    cx: &ToolContext,
+    mechanism: ConfinementMechanism,
     kind: DenialKind,
     target: &str,
     err: &ToolError,
 ) -> Invocation {
     Invocation::Denied(
-        ToolEnvelope::new(sandbox_kind)
-            .with_enforcement(enforcement)
-            .with_disclosure(unbridle_disclosure())
+        ToolEnvelope::new(ENGINE_NAME, cx, mechanism)
             .with_denials(vec![Denial {
                 kind,
                 target: target.to_string(),
@@ -946,29 +997,16 @@ fn deny(
     )
 }
 
-/// The disclosure block stamped on **every** envelope (ADR 0018 D5): reads the
-/// process-level unbridle marker so a denied/refused result is as honest about
-/// the posture as a successful one.
-fn unbridle_disclosure() -> Disclosure {
-    Disclosure {
-        unbridled: is_unbridled(),
-        human_gate: human_gate(),
-        ..Disclosure::default()
-    }
-}
-
 /// Build a structured `denied` envelope for a parser [`Refusal`]. Like
 /// [`deny`], this is a **pre-execution** refusal, so it is returned as an
 /// [`Invocation::Denied`] (charges zero calls).
 fn refused_envelope(
-    sandbox_kind: SandboxKind,
-    enforcement: EnforcementReport,
+    cx: &ToolContext,
+    mechanism: ConfinementMechanism,
     refusal: &Refusal,
     cmd: Option<&str>,
 ) -> Invocation {
-    let envelope = ToolEnvelope::new(sandbox_kind)
-        .with_enforcement(enforcement)
-        .with_disclosure(unbridle_disclosure())
+    let envelope = ToolEnvelope::new(ENGINE_NAME, cx, mechanism)
         .with_denials(vec![Denial {
             kind: DenialKind::Exec,
             target: refusal.construct(),
@@ -1018,42 +1056,18 @@ struct ShellArgs {
 
 impl ShellArgs {
     fn parse(v: &serde_json::Value, limits: &LimitsPolicy) -> ToolResult<Self> {
-        let obj = v
-            .as_object()
-            .ok_or_else(|| ToolError::denied("shell args must be a JSON object"))?;
-
-        let program = obj
-            .get("program")
-            .and_then(|x| x.as_str())
-            .map(String::from);
-        let cmd = obj.get("cmd").and_then(|x| x.as_str()).map(String::from);
-        let args = obj
-            .get("args")
-            .and_then(|x| x.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let cwd = obj.get("cwd").and_then(|x| x.as_str()).map(String::from);
-        // The env seam (newt #783): a `"env": { "KEY": "VALUE", … }` object whose
-        // string values are set on the spawned child(ren). Absent → empty map
-        // (back-compat). Non-string values are dropped (the schema is string-only).
-        let env = obj
-            .get("env")
-            .and_then(|x| x.as_object())
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect::<BTreeMap<String, String>>()
-            })
-            .unwrap_or_default();
-        let timeout_secs = obj
-            .get("timeout_secs")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(limits.default_timeout_secs)
-            .clamp(1, limits.max_timeout_secs);
+        // One request shape for every engine (#490): `env` comes back fenced
+        // (AB-004) and `timeout_secs` clamped to the configured ceiling.
+        let req = crate::request::ShellRequest::parse(v)?;
+        let env = req.env(limits);
+        let timeout = req.timeout(limits, Duration::from_secs(limits.default_timeout_secs));
+        let crate::request::ShellRequest {
+            program,
+            args,
+            cmd,
+            cwd,
+            ..
+        } = req;
 
         match (&program, &cmd) {
             (Some(_), Some(_)) => {
@@ -1076,7 +1090,7 @@ impl ShellArgs {
             cmd,
             cwd,
             env,
-            timeout: Duration::from_secs(timeout_secs),
+            timeout,
         })
     }
 
@@ -1436,32 +1450,11 @@ fn match_class(p: &[char], c: char) -> Option<(bool, &[char])> {
 
 // ── process execution ───────────────────────────────────────────────────────
 
-/// Open a file for an `fs_write` redirect target (`>` truncates, `>>` appends).
-fn open_for_write(path: &str, append: bool) -> std::io::Result<std::fs::File> {
-    #[cfg(windows)]
-    if append {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        file.seek(SeekFrom::End(0))?;
-        return Ok(file);
-    }
-
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(!append)
-        .append(append)
-        .open(path)
-}
-
 /// Kill (and reap) any stages already spawned, so a mid-pipeline error does not
 /// orphan processes.
 fn kill_all(children: &mut [Child]) {
     for child in children.iter_mut() {
-        let _ = child.kill();
+        crate::kill_child_tree(child);
         let _ = child.wait();
     }
 }
@@ -1506,33 +1499,23 @@ fn expand_stage_argv(stage: &Command, _cwd: Option<&str>) -> Vec<String> {
 /// Deadlock-free: every stage's stderr and the last stage's stdout are drained by
 /// their own threads, so no pipe can fill while we `wait()` the children.
 ///
-/// `wrap` is the OS-sandbox command prefix (macOS Seatbelt's `sandbox-exec -p
-/// <profile>`), prepended to **every** stage so each spawned program is confined;
-/// it is empty for thread-confining (Landlock) and unconfined runs.
-/// Kill a pipeline stage and everything it spawned. Each stage is its own
-/// process-group leader (`process_group(0)` at spawn), so SIGKILL to the group
-/// takes the stage plus any descendants — the child cannot outlive the deadline
-/// by forking. Mirrors `brush_shell::kill_worker_tree`.
-fn kill_pipeline_stage(child: &mut Child) {
-    // The stage was spawned with `process_group(0)`, so it leads a group; killing
-    // the GROUP takes the stage plus every descendant it forked — not just the
-    // direct child. Safe wrapper (the crate is `#![forbid(unsafe_code)]`).
-    #[cfg(unix)]
-    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-    }
-    let _ = child.kill();
-}
-
+/// Every stage is built and started through `fence` (#493): core prepends the
+/// backend's wrapper prefix, fixes the process group and the environment
+/// baseline, and refuses a program it did not admit. `fence` also carries the
+/// fs scopes that bound the redirect opens below (#351): `open_scoped_*`
+/// resolves-and-opens beneath the granted roots in one kernel-checked step, so
+/// a component swapped for a symlink after the leash check cannot steer the
+/// open (the check→open TOCTOU).
 fn run_pipeline(
     stages: &[Command],
     cwd: Option<&str>,
-    wrap: &[String],
+    fence: &AppliedFence,
     env: &BTreeMap<String, String>,
     max_output: usize,
     output: OutputEmitter,
-    timeout: Duration,
+    deadline: &crate::supervisor::Deadline,
 ) -> ToolResult<Captured> {
+    let (fs_read, fs_write) = (fence.fs_read(), fence.fs_write());
     debug_assert!(!stages.is_empty(), "the parser guarantees ≥1 stage");
     let n = stages.len();
     let last = n - 1;
@@ -1547,52 +1530,38 @@ fn run_pipeline(
     let mut stderr_threads: Vec<std::thread::JoinHandle<(Vec<u8>, bool)>> = Vec::new();
 
     for (i, stage) in stages.iter().enumerate() {
+        if deadline.remaining().is_zero() {
+            break;
+        }
         let is_last = i == last;
         let stage_argv = expand_stage_argv(stage, cwd);
-        // Prepend the sandbox wrapper (Seatbelt) so the program is spawned
-        // confined: `sandbox-exec -p <profile> <program> <args…>`. Empty wrap is
-        // the identity. `sandbox-exec` forwards stdio + cwd to the child, so the
-        // pipe/redirect plumbing below is unchanged.
-        let argv: Vec<String> = if wrap.is_empty() {
-            stage_argv
-        } else {
-            wrap.iter().cloned().chain(stage_argv).collect()
-        };
-        let mut cmd = std::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..]);
-        // Each stage leads its own process group so a timeout can SIGKILL the
-        // whole group — stage plus any descendants (AB-006, #269).
-        #[cfg(unix)]
-        cmd.process_group(0);
+        // Core builds the command (#493): the sandbox wrapper prefix (Seatbelt's
+        // `sandbox-exec -p <profile> <program> <args…>`, which forwards stdio,
+        // cwd and its own environment to the child), the stage's own process
+        // group so a timeout can stop the whole group (AB-006, #269), and no
+        // ambient environment — a fixed minimal baseline only (AB-016 / #323).
+        let mut cmd = ok_or_kill_tool(
+            fence.command(&stage_argv[0], &stage_argv[1..]),
+            &mut children,
+        )?;
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        // Host/operator-supplied environment (the env seam, newt #783): set the
-        // provided vars on the child, additive over the inherited ambient env.
-        // The values are structured host input (never model-authored command
-        // text), so they grant no new authority — the exec/fs leash that already
-        // admitted this stage checked the *real* program (argv[0]), not env. When
-        // a Seatbelt `wrap` prefix is present, `sandbox-exec` forwards its own
-        // environment to the wrapped program, so setting it here still reaches the
-        // confined child.
-        // AB-016: do not inherit the parent's ambient environment — start empty
-        // with a fixed, minimal baseline, then apply only the (already
-        // loader-fenced) caller env. Brings this engine to the env_clear posture
-        // the Brush (`do_not_inherit_env`) and Host (`ConfinedCommand`) engines
-        // already have. Unix-only; the Windows child-env contract is left intact.
-        #[cfg(unix)]
-        {
-            cmd.env_clear();
-            cmd.env("PATH", agent_bridle_core::default_exec_path());
-            cmd.env("LC_ALL", "C");
-        }
+        // Host/operator-supplied environment (the env seam, newt #783), already
+        // loader-fenced: structured host input, never model-authored command
+        // text, so it grants no new authority — the exec/fs leash that admitted
+        // this stage checked the *real* program (argv[0]), not env.
         for (k, v) in env {
             cmd.env(k, v);
         }
 
         // ── stdin: a `< file` redirect wins over the incoming pipe ──────────
         if let Some(path) = stage.stdin_path() {
-            let file = ok_or_kill(std::fs::File::open(path), &mut children)?;
+            // #351: bounded open beneath the granted fs_read roots.
+            let file = ok_or_kill_tool(
+                agent_bridle_core::open_scoped_read(fs_read, Path::new(path)),
+                &mut children,
+            )?;
             cmd.stdin(Stdio::from(file));
             prev_stdin = None;
         } else {
@@ -1607,7 +1576,11 @@ fn run_pipeline(
         // used so its writer can be cloned for `2>&1` in any position.
         let dup_source: DupSource;
         if let Some((path, append)) = stage.stdout_redirect() {
-            let file = ok_or_kill(open_for_write(path, append), &mut children)?;
+            // #351: bounded open beneath the granted fs_write roots.
+            let file = ok_or_kill_tool(
+                agent_bridle_core::open_scoped_write(fs_write, Path::new(path), append),
+                &mut children,
+            )?;
             let clone = ok_or_kill(file.try_clone(), &mut children)?;
             cmd.stdout(Stdio::from(file));
             dup_source = DupSource::File(clone);
@@ -1637,7 +1610,11 @@ fn run_pipeline(
             },
             // `2> file`: stderr to its own file.
             StderrTo::File { path, append } => {
-                let file = ok_or_kill(open_for_write(&path, append), &mut children)?;
+                // #351: bounded open beneath the granted fs_write roots.
+                let file = ok_or_kill_tool(
+                    agent_bridle_core::open_scoped_write(fs_write, Path::new(&path), append),
+                    &mut children,
+                )?;
                 cmd.stderr(Stdio::from(file));
                 // `dup_source` is dropped here (unused) — never retain a writer.
             }
@@ -1647,7 +1624,12 @@ fn run_pipeline(
             }
         }
 
-        let mut child = ok_or_kill(cmd.spawn(), &mut children)?;
+        if deadline.remaining().is_zero() {
+            break;
+        }
+        // `launch` closes ambient descriptors first (#319), whatever stdio was
+        // chosen above.
+        let mut child = Child::from(ok_or_kill(cmd.launch(), &mut children)?);
 
         if matches!(stage.stderr_disposition(), StderrTo::Capture) {
             let err = child.stderr.take().expect("stderr is piped");
@@ -1678,41 +1660,12 @@ fn run_pipeline(
     // buffer); on the deadline, SIGKILL each stage's process group and reap, so
     // nothing — child or descendant — outlives the timeout. The pipeline's exit
     // code is the last stage's.
-    let deadline = std::time::Instant::now() + timeout;
-    let mut exit_code = -1;
-    let mut timed_out = false;
-    let mut done = vec![false; children.len()];
-    loop {
-        let mut all_done = true;
-        for (i, child) in children.iter_mut().enumerate() {
-            if done[i] {
-                continue;
-            }
-            match child.try_wait().map_err(ToolError::Exec)? {
-                Some(status) => {
-                    done[i] = true;
-                    if i == last {
-                        exit_code = status.code().unwrap_or(-1);
-                    }
-                }
-                None => all_done = false,
-            }
-        }
-        if all_done {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            timed_out = true;
-            for child in children.iter_mut() {
-                kill_pipeline_stage(child);
-            }
-            // Reap every stage so no zombie/child survives the call.
-            for child in children.iter_mut() {
-                let _ = child.wait();
-            }
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
+    let (exit_code, timed_out) = crate::supervisor::supervise_until(&mut children, deadline)?;
+    // A completed stage can leave descendants holding its output pipes.
+    // End owned groups before reader joins, as in the host engine. Escaped
+    // pipe holders remain outside this mechanism (agent-bridle#420).
+    for child in &mut children {
+        crate::kill_child_tree(child);
     }
 
     let (stdout, stdout_truncated) =
@@ -1754,6 +1707,12 @@ fn ok_or_kill<T>(result: std::io::Result<T>, children: &mut [Child]) -> ToolResu
         kill_all(children);
         ToolError::Exec(e)
     })
+}
+
+/// [`ok_or_kill`] for results that already carry a [`ToolError`] (the mediated
+/// redirect opens, #351): kill spawned stages, keep the denial/error as-is.
+fn ok_or_kill_tool<T>(result: ToolResult<T>, children: &mut [Child]) -> ToolResult<T> {
+    result.inspect_err(|_| kill_all(children))
 }
 
 /// Read **at most** `max_output` bytes from `reader` into memory, then probe one
@@ -1922,6 +1881,26 @@ mod tests {
             "arithmetic inspection must not execute any stage: {arithmetic}"
         );
 
+        let heredoc_cmd = "git commit -m \"$(cat <<'EOF'\nsubject\nEOF\n)\"";
+        let heredoc = ShellTool::with_spawner(mock.clone())
+            .invoke(
+                serde_json::json!({"cmd": heredoc_cmd}),
+                &ctx(Caveats::top()),
+            )
+            .await
+            .expect("structured here-document refusal");
+        assert_eq!(heredoc["denied"], true);
+        assert_eq!(heredoc["shell_inspection"]["source"], heredoc_cmd);
+        assert_eq!(
+            heredoc["shell_inspection"]["constructs"][0]["inspection"]["commands"][0]["redirects"]
+                [0]["operation"],
+            "literal_here_document"
+        );
+        assert!(
+            calls(&mock).is_empty(),
+            "here-document inspection must not execute any stage: {heredoc}"
+        );
+
         let runtime_arithmetic = ShellTool::with_spawner(mock.clone())
             .invoke(
                 serde_json::json!({"cmd": "echo $((runtime_value))"}),
@@ -1951,6 +1930,11 @@ mod tests {
         /// The env map handed to each `run` call (parallel to `calls`), so the env
         /// seam (newt #783) is verified without a real process.
         envs: Mutex<Vec<BTreeMap<String, String>>>,
+        /// #385/#386: private-host approvals forwarded to each `run` call, and the
+        /// granted `net` scope alongside them — so a test can assert the two travel
+        /// independently rather than one being inferred from the other.
+        private_hosts: Mutex<Vec<Vec<String>>>,
+        net_scopes: Mutex<Vec<Scope<String>>>,
         exit_by_program: HashMap<String, i32>,
         block_ms: u64,
         /// #196: net denials the spawner reports back — the shape
@@ -1986,16 +1970,24 @@ mod tests {
     }
 
     impl Spawner for MockSpawner {
+        fn requires_backend_admission(&self) -> bool {
+            false
+        }
+
         fn run(
             &self,
             stages: &[Command],
             _cwd: Option<&str>,
-            _caveats: &Caveats,
+            caveats: &Caveats,
             env: &BTreeMap<String, String>,
-            _cfg: &SpawnCfg,
+            cfg: &SpawnCfg,
         ) -> ToolResult<Captured> {
             self.calls.lock().unwrap().push(stages.to_vec());
             self.envs.lock().unwrap().push(env.clone());
+            let mut hosts: Vec<_> = cfg.private_hosts.iter().cloned().collect();
+            hosts.sort();
+            self.private_hosts.lock().unwrap().push(hosts);
+            self.net_scopes.lock().unwrap().push(caveats.net.clone());
             if self.block_ms > 0 {
                 std::thread::sleep(Duration::from_millis(self.block_ms));
             }
@@ -2013,12 +2005,73 @@ mod tests {
         }
     }
 
+    /// #2732 round 2: short pipelines share one invocation deadline. A later
+    /// side-effect sentinel must never start after the cumulative budget expires.
+    #[test]
+    fn round2_successive_stages_share_one_deadline() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct ClockSpawner {
+            ticks: Arc<AtomicU64>,
+            calls: Mutex<Vec<String>>,
+        }
+        impl Spawner for ClockSpawner {
+            fn requires_backend_admission(&self) -> bool {
+                false
+            }
+            fn run(
+                &self,
+                stages: &[Command],
+                _: Option<&str>,
+                _: &Caveats,
+                _: &BTreeMap<String, String>,
+                _: &SpawnCfg,
+            ) -> ToolResult<Captured> {
+                self.calls.lock().unwrap().push(prog(&stages[0]).to_owned());
+                self.ticks.fetch_add(30, Ordering::SeqCst);
+                Ok(Captured::default())
+            }
+        }
+        let ticks = Arc::new(AtomicU64::new(0));
+        let clock = ticks.clone();
+        let spawner = ClockSpawner {
+            ticks,
+            calls: Mutex::new(Vec::new()),
+        };
+        let cfg = SpawnCfg {
+            max_output: 100,
+            audit_sink: None,
+            private_hosts: HashSet::new(),
+            launch: None,
+            output: OutputEmitter::default(),
+            deadline: crate::supervisor::Deadline::with_clock(Duration::from_secs(60), move || {
+                Duration::from_secs(clock.load(Ordering::SeqCst))
+            }),
+        };
+        let script = classify("first; second; sentinel").unwrap();
+        let captured = run_script(
+            &spawner,
+            &script,
+            None,
+            &Caveats::top(),
+            &BTreeMap::new(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(*spawner.calls.lock().unwrap(), ["first", "second"]);
+        assert!(captured.timed_out);
+        assert_eq!(captured.exit_code, 124);
+    }
+
     struct CoordinatedSpawner {
         proceed: Mutex<mpsc::Receiver<()>>,
         finished: mpsc::Sender<()>,
     }
 
     impl Spawner for CoordinatedSpawner {
+        fn requires_backend_admission(&self) -> bool {
+            false
+        }
+
         fn run(
             &self,
             _stages: &[Command],
@@ -2028,11 +2081,11 @@ mod tests {
             cfg: &SpawnCfg,
         ) -> ToolResult<Captured> {
             cfg.output.emit(crate::ShellOutputStream::Stdout, b"first");
-            self.proceed
+            let _ = self
+                .proceed
                 .lock()
                 .expect("proceed lock")
-                .recv()
-                .expect("test releases spawner");
+                .recv_timeout(cfg.deadline.remaining());
             cfg.output.emit(crate::ShellOutputStream::Stdout, b"second");
             self.finished.send(()).expect("test observes completion");
             Ok(Captured {
@@ -2089,6 +2142,10 @@ mod tests {
     struct TemporalPipelineSpawner;
 
     impl Spawner for TemporalPipelineSpawner {
+        fn requires_backend_admission(&self) -> bool {
+            false
+        }
+
         fn run(
             &self,
             stages: &[Command],
@@ -2241,6 +2298,48 @@ mod tests {
         );
     }
 
+    /// #489: dropping the async waiter must not free the caller's execution
+    /// lease while the blocking owner (here a blocked mock spawner) still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_call_keeps_its_lease_until_the_spawner_returns() {
+        let (spawner, proceed, finished) = coordinated_spawner();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(entered_tx);
+        let observer = Arc::new(move |_, _, _: &[u8]| {
+            let _ = entered_tx.lock().expect("entered lock").send(());
+        });
+        let lease: crate::ExecutionLease = Arc::new(());
+        let held = Arc::downgrade(&lease);
+        let tool = ShellTool::with_spawner(spawner)
+            .with_output_observer(observer)
+            .with_execution_lease(lease);
+        let context = ctx(exec_only(&["anything"]));
+        let invoke = tokio::spawn(async move {
+            tool.invoke(serde_json::json!({"program": "anything"}), &context)
+                .await
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("spawner is running");
+        invoke.abort();
+        assert!(invoke.await.expect_err("aborted").is_cancelled());
+        assert!(
+            held.upgrade().is_some(),
+            "the lease must outlive the dropped waiter while the spawner runs"
+        );
+        proceed.send(()).expect("release spawner");
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("spawner returned");
+        for _ in 0..200 {
+            if held.upgrade().is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the lease must be released once the blocking owner finishes");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancellation_does_not_wait_for_a_blocked_observer_or_deliver_late_output() {
         let (spawner, proceed, finished) = coordinated_spawner();
@@ -2277,7 +2376,7 @@ mod tests {
 
         invoke.abort();
         let cancelled = tokio::time::timeout(Duration::from_millis(500), &mut invoke).await;
-        proceed.send(()).expect("release detached worker");
+        let _ = proceed.send(());
         release_observer_tx
             .send(())
             .expect("release presentation callback");
@@ -2324,7 +2423,7 @@ mod tests {
         if result.is_err() {
             invoke.abort();
         }
-        proceed.send(()).expect("release detached worker");
+        let _ = proceed.send(());
         release_tx.send(()).expect("release presentation callback");
         worker_finished
             .recv_timeout(Duration::from_secs(2))
@@ -2372,6 +2471,70 @@ mod tests {
         mock.envs.lock().unwrap().clone()
     }
 
+    /// #385/#386: forward-port of `66960bb`'s `ShellTool` builder tests — the
+    /// approval set is empty by default and rejects anything that is not an
+    /// exact host (wildcard, URL, port, path/socket form).
+    #[test]
+    fn private_hosts_are_empty_by_default_and_reject_nonexact_names() {
+        assert!(ShellTool::new().private_hosts.is_empty());
+        assert!(ShellTool::default().private_hosts.is_empty());
+        for invalid in [
+            "*",
+            "*.example.test",
+            "https://service.test",
+            "service.test:443",
+            "unix:/tmp/service.sock",
+        ] {
+            let error = ShellTool::new()
+                .with_private_hosts([invalid.to_string()])
+                .expect_err("private-host approval must be an exact host");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    /// The approved set is canonicalized (lowercased, trailing-dot stripped,
+    /// deduped) and reaches the spawner via `SpawnCfg::private_hosts`, without
+    /// widening or narrowing the invocation's own `net` scope.
+    #[tokio::test]
+    async fn private_hosts_reach_spawner_without_changing_net_authority() {
+        let mock = Arc::new(MockSpawner::default());
+        let granted = Caveats {
+            net: Scope::only(["other.test".to_string()]),
+            ..Caveats::top()
+        };
+        let out = ShellTool::with_spawner(mock.clone())
+            .with_private_hosts(["Service.Test.".to_string(), "service.test".to_string()])
+            .expect("canonical exact approval")
+            .invoke(serde_json::json!({"cmd": "echo hi"}), &ctx(granted.clone()))
+            .await
+            .expect("invoke");
+        assert_eq!(out["exit_code"], 0);
+        assert_eq!(
+            *mock.private_hosts.lock().unwrap(),
+            vec![vec!["service.test".to_string()]]
+        );
+        assert_eq!(*mock.net_scopes.lock().unwrap(), vec![granted.net]);
+    }
+
+    /// Granting ordinary `net` scope for a host does NOT itself approve it as a
+    /// private-host target — the two grants are independent (#385/#386).
+    #[tokio::test]
+    async fn private_hosts_are_not_inferred_from_net_authority() {
+        let mock = Arc::new(MockSpawner::default());
+        let granted = Caveats {
+            net: Scope::only(["service.test".to_string()]),
+            ..Caveats::top()
+        };
+        ShellTool::with_spawner(mock.clone())
+            .invoke(serde_json::json!({"cmd": "echo hi"}), &ctx(granted))
+            .await
+            .expect("invoke");
+        assert_eq!(
+            *mock.private_hosts.lock().unwrap(),
+            vec![Vec::<String>::new()]
+        );
+    }
+
     /// ADR 0012 D4/D8 + ADR 0014: a STRONG principal (floor = `Kernel`) refuses to
     /// run unconfined when a restricted axis cannot be kernel-confined on this host.
     ///
@@ -2383,19 +2546,20 @@ mod tests {
     /// (permissive, Advisory-floor) principal runs in either case. This closes the
     /// shell's run-unconfined gap and matches `ConfinedCommand`'s fail-closed
     /// posture. The test's expectation is derived from the *same* honesty rule the
-    /// production path uses (`intended_sandbox_kind` + `enforcement_report`), so the
+    /// production path uses (`LaunchPlan` + `enforcement_report`), so the
     /// two cannot disagree across platforms/features.
     #[tokio::test]
     async fn strong_principal_fails_closed_on_unenforceable_exec() {
         let granted = exec_only(&["echo"]);
         // Does the backend that will actually govern this run kernel-confine `exec`?
         // Seatbelt does (`process-exec*`, ADR 0014); Landlock/Noop do not (#31/#57).
-        let exec_is_kernel_confined = enforcement_report(
-            &granted,
-            intended_sandbox_kind(&granted, &Arc::new(SandboxPolicy::default())),
-        )
-        .exec
-            == Some(agent_bridle_core::AxisEnforcement::Kernel);
+        let plan = LaunchPlan::new(
+            &ctx_strong(granted.clone()),
+            &Arc::new(SandboxPolicy::default()),
+        );
+        let exec_is_kernel_confined =
+            agent_bridle_core::enforcement_report(&granted, plan.mechanism()).exec
+                == Some(agent_bridle_core::AxisEnforcement::Kernel);
 
         let mock = Arc::new(MockSpawner::default());
         let out = ShellTool::with_spawner(mock.clone())
@@ -2993,6 +3157,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_recovery_only_allows_a_standalone_flag_before_redirection() {
+        let mock = Arc::new(MockSpawner::default());
+        let tool = ShellTool::with_spawner(mock.clone()).with_git_commit_guard();
+        let run = |cmd: &str| serde_json::json!({"cmd":cmd});
+        let denied = tool
+            .invoke(
+                run("echo ok && git merge -m '--abort' topic"),
+                &ctx(Caveats::top()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied["denied"], true);
+        assert!(ran_programs(&mock).is_empty());
+        let allowed = tool
+            .invoke(run("git merge --abort 2>&1"), &ctx(Caveats::top()))
+            .await
+            .unwrap();
+        assert_ne!(allowed["denied"], true, "{allowed}");
+        assert_eq!(ran_programs(&mock), ["git"]);
+    }
+
+    #[tokio::test]
     async fn both_program_and_cmd_is_a_hard_error() {
         let res = ShellTool::new()
             .invoke(
@@ -3253,8 +3439,13 @@ mod tests {
         net_audit_sink(None).record(&ev);
 
         // Some(path) → JSONL sink appends the event to that exact path.
-        let path = std::env::temp_dir().join(format!("ab-audit-{}.jsonl", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ab-audit-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create isolated audit test directory");
+        let path = dir.join("audit.jsonl");
         let sink = net_audit_sink(path.to_str());
         sink.record(&ev);
         drop(sink);
@@ -3263,7 +3454,7 @@ mod tests {
             contents.contains("example.test"),
             "the configured sink must write the event: {contents}"
         );
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #138 (audit robustness): a *bad* audit path must degrade to the null sink so

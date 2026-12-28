@@ -7,8 +7,9 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 Third-party components
 ================================================================================
 
-This product depends on `brush` (brush-core, brush-builtins,
-brush-coreutils-builtins) — a POSIX/bash shell runtime in Rust — used by the
+This product depends on the Brush shell packages (brush-ocap-parser,
+brush-ocap-core, brush-ocap-winnow-args-adapter, brush-ocap-builtins and
+brush-ocap-coreutils-builtins). These provide the POSIX/Bash runtime for the
 `agent-bridle-tool-shell` crate with the `brush` feature. The
 `carried-coreutils` feature adds the focused bundled utility set used as the
 carried, batteries-included shell/coreutils runtime ("the hands").
@@ -98,13 +99,21 @@ Sapin's archived `utf-8` crate:
 --------------------------------------------------------------------------------
 
 The authenticated private-worker transport uses `nix` for safe Unix socket
-credential and descriptor operations, and `libproc` on macOS to resolve a peer
-PID to its live executable image:
+credential and descriptor operations and `libproc` on macOS to resolve a peer
+PID to its live executable image. The staged private Unix endpoint transport
+uses `rustix` for descriptor transfer and `libproc` to inspect the sending
+socket’s buffer on macOS:
 
   nix
   Copyright (c) 2015 Carl Lerche + nix-rust Authors
   Licensed under the MIT License.
   https://github.com/nix-rust/nix
+
+  rustix
+  Copyrights in the rustix project are retained by their contributors.
+  Licensed under Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT.
+  Used under the MIT option.
+  https://github.com/bytecodealliance/rustix
 
   libproc
   Copyright (c) 2010 3scale networks S.L.
@@ -168,3 +177,14 @@ and compatible with Apache-2.0:
 This product depends on `agent-mesh-protocol` for the canonical `Caveats`
 authority lattice ("the leash"). agent-mesh-protocol is part of the Gilamonster
 agent line and is distributed under its own license.
+
+The shell's optional broker codec uses these components from the vendored
+implementation (the serde_bytes dependency is used under Apache-2.0):
+
+  content-addressable  Apache-2.0         https://github.com/hartsock/content-addressable
+  serde_bytes          MIT OR Apache-2.0 https://github.com/serde-rs/bytes
+
+The macOS broker uses mach2 under Apache-2.0 for the Mach IPC bindings.
+  mach2                https://github.com/JohnTitor/mach2
+
+Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:20 EST | Date: 2026-12-27

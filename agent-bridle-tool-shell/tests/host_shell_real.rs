@@ -11,7 +11,7 @@
 //!
 //! Kept out of the unit tests (which mock the spawner) per the workspace norm:
 //! no real subprocesses/fs in unit tests.
-#![cfg(feature = "host-shell")]
+#![cfg(all(feature = "host-shell", unix))]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,11 +123,10 @@ async fn stderr_observer_and_host_envelope_apply_the_output_cap() {
     observer.wait_finished();
     let observed = observer.bytes(ShellOutputStream::Stderr);
     assert_eq!(observed.len(), OUTPUT_CAP);
-    let envelope = out["stderr"].as_str().expect("stderr string");
-    let captured = envelope
-        .strip_suffix("…[truncated]")
-        .expect("host envelope marks truncation");
+    let captured = out["stderr"].as_str().expect("stderr string");
     assert_eq!(captured.as_bytes(), observed);
+    // #491: the flag, not an in-band marker, reports the cut.
+    assert_eq!(out["stderr_truncated"], true, "{out}");
 }
 
 /// **The reality check (ADR 0019 D1/D2).** Full shell semantics run — a `$(...)`
@@ -179,8 +178,10 @@ async fn dynamic_construct_runs_but_out_of_scope_write_is_kernel_denied() {
         out["sandbox_kind"], "landlock",
         "engine must report real kernel enforcement: {out}"
     );
+    // #492: the host engine carries the per-axis report (ADR 0004 D1).
+    assert_eq!(out["enforcement"]["fs_write"], "kernel", "{out}");
     assert_eq!(
-        out["disclosure"]["engine"], "sandbox-host",
+        out["disclosure"]["engine"], "host",
         "engine identity must be disclosed (ADR 0019 D4): {out}"
     );
     // `denied` is omitted from JSON when false (skip_serializing_if), so it
@@ -290,7 +291,7 @@ async fn restricted_exec_is_refused_not_run() {
         "the denial must name the exec axis: {out}"
     );
     assert_eq!(
-        out["disclosure"]["engine"], "sandbox-host",
+        out["disclosure"]["engine"], "host",
         "engine identity disclosed even on refusal: {out}"
     );
     assert!(
@@ -407,4 +408,217 @@ async fn bare_name_resolves_when_path_includes_its_dir() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+fn skip_stdio_control_without_seatbelt() -> bool {
+    if agent_bridle_core::seatbelt_is_supported() {
+        return false;
+    }
+    let required = std::env::var("BRIDLE_REQUIRE_SEATBELT")
+        .is_ok_and(|value| !value.is_empty() && value != "0");
+    assert!(
+        !required,
+        "BRIDLE_REQUIRE_SEATBELT is set but /usr/bin/sandbox-exec is unavailable"
+    );
+    eprintln!("skipping stdio control: /usr/bin/sandbox-exec unavailable");
+    true
+}
+
+/// Caller-shape coverage from newt#2673/#2680 (upstream #416/#417).
+/// HostShellTool::invoke refuses restricted net before building a spawn, so
+/// exercise its /bin/sh -c + default-policy + Null/Piped/Piped builder shape
+/// directly. This complements core's generic stdio controls; the production
+/// fix is already upstream. Requires an unprivileged macOS caller.
+#[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+#[test]
+fn host_shell_confined_command_admits_net_none_with_named_stdio() {
+    use agent_bridle_core::{ConfinedCommand, ConfinedStdio, SandboxKind, SandboxPolicy};
+
+    if skip_stdio_control_without_seatbelt() {
+        return;
+    }
+
+    let cx = ctx(Caveats {
+        net: Scope::none(),
+        ..Caveats::top()
+    });
+
+    let child = ConfinedCommand::new("/bin/sh")
+        .arg("-c")
+        .arg("echo host-shell-ran")
+        .sandbox_policy(Arc::new(SandboxPolicy::default()))
+        .stdin(ConfinedStdio::Null)
+        .stdout(ConfinedStdio::Piped)
+        .stderr(ConfinedStdio::Piped)
+        .spawn(&cx)
+        .expect("net:none with the host-shell's own named stdio shape must be admitted");
+
+    assert_eq!(child.sandbox_kind, SandboxKind::Seatbelt);
+    let output = child.child.wait_with_output().expect("wait");
+    assert!(
+        output.status.success(),
+        "the admitted shell command must run: {output:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "host-shell-ran",
+        "the shell command must actually have executed"
+    );
+}
+
+/// The negative control for the test above: the SAME host-shell invocation
+/// shape with a raw, un-named `std::process::Stdio` — what `host_shell.rs`
+/// passed before the upstream stdio fix — refuses `net: none` admission. "A caller
+/// that wants Piped/Null credit must say so by name" (`ConfinedStdio`'s own
+/// doc comment); converting a raw `Stdio` in, even a freshly made pipe, is
+/// `ConfinedStdio::Other`.
+#[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+#[test]
+fn host_shell_confined_command_refuses_net_none_with_raw_other_stdio() {
+    use agent_bridle_core::{ConfinedCommand, SandboxPolicy, ToolError};
+
+    if skip_stdio_control_without_seatbelt() {
+        return;
+    }
+
+    let cx = ctx(Caveats {
+        net: Scope::none(),
+        ..Caveats::top()
+    });
+
+    let res = ConfinedCommand::new("/bin/sh")
+        .arg("-c")
+        .arg("echo host-shell-ran")
+        .sandbox_policy(Arc::new(SandboxPolicy::default()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn(&cx);
+
+    assert!(
+        matches!(res, Err(ToolError::Denied { .. })),
+        "the raw-Stdio shape must refuse net:none admission, got {res:?}"
+    );
+}
+
+/// #489 (newt #2732): the host engine honors its timeout. An injected zero
+/// budget terminates a non-finishing shell without sleeping to a deadline.
+#[tokio::test]
+async fn issue_2732_host_shell_zero_budget_returns_timeout() {
+    let tool = HostShellTool::new().with_timeout(Duration::ZERO);
+    let out = tool
+        .invoke(
+            serde_json::json!({"cmd": "while :; do :; done"}),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("timeout envelope");
+    assert_eq!(out["timed_out"], true);
+    assert_eq!(out["exit_code"], 124);
+    assert!(out["stderr"].as_str().unwrap().contains("0s"));
+    assert!(out["stdout"].as_str().unwrap().len() <= OUTPUT_CAP);
+}
+
+/// #490: Host fences loader/hook names out of the caller `env`, like safe-subset.
+#[tokio::test]
+async fn host_loader_hook_env_vars_are_fenced_out() {
+    let out = HostShellTool::new()
+        .invoke(
+            serde_json::json!({
+                "cmd": "env",
+                "env": {"LD_PRELOAD": "/evil.so", "BASH_ENV": "/evil", "SAFE_VAR": "keep"},
+            }),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("invoke");
+    let stdout = out["stdout"].as_str().unwrap_or_default();
+    assert!(!stdout.contains("LD_PRELOAD"), "{stdout}");
+    assert!(!stdout.contains("BASH_ENV"), "{stdout}");
+    assert!(stdout.contains("SAFE_VAR=keep"), "{stdout}");
+}
+
+/// #490: Host honors a per-call `timeout_secs`.
+#[tokio::test]
+async fn host_honors_timeout_secs() {
+    // The engine is configured for 3s; the call asks for 1s.
+    let out = HostShellTool::new()
+        .with_timeout(std::time::Duration::from_secs(3))
+        .invoke(
+            serde_json::json!({"cmd": "while :; do :; done", "timeout_secs": 1}),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("timeout envelope");
+    assert_eq!(out["timed_out"], true, "{out}");
+    assert_eq!(out["exit_code"], 124, "{out}");
+    assert!(
+        out["stderr"].as_str().unwrap().contains("after 1s"),
+        "{out}"
+    );
+}
+
+#[path = "support/posix_discovery.rs"]
+mod posix_discovery;
+
+#[tokio::test]
+async fn posix_command_discovery() {
+    posix_discovery::exercise(&HostShellTool::new()).await;
+}
+
+// Use identical shell, source, environment and stdio for the raw baseline and
+// the Host engine. Shell versions differ in LINENO support and error formatting.
+async fn assert_host_matches_unwrapped(shell: &str, command: &str, success: bool) {
+    let path = agent_bridle_core::default_exec_path();
+    let baseline = std::process::Command::new(shell)
+        .arg("-c")
+        .arg(command)
+        .env_clear()
+        .env("PATH", &path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(baseline.status.success(), success, "{shell}: {command}");
+    let stdout = String::from_utf8(baseline.stdout).unwrap();
+    let stderr = String::from_utf8(baseline.stderr).unwrap();
+    let out = HostShellTool::new()
+        .with_shell(shell)
+        .invoke(
+            serde_json::json!({"cmd": command, "env": {"PATH": path}}),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .unwrap();
+    eprintln!("Host baseline {shell}: source={command:?}; stdout={stdout:?}; stderr={stderr:?}");
+    assert_eq!(
+        out["exit_code"],
+        baseline.status.code().unwrap(),
+        "{shell}: {command}: {out}"
+    );
+    assert_eq!(out["stdout"], stdout, "{shell}: {command}: {out}");
+    assert_eq!(out["stderr"], stderr, "{shell}: {command}: {out}");
+}
+
+#[tokio::test]
+async fn posix_discovery_preserves_line_numbers() {
+    for shell in ["/bin/sh", "/bin/bash"] {
+        for (command, _) in posix_discovery::line_number_cases() {
+            assert_host_matches_unwrapped(shell, command, true).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn posix_discovery_preserves_error_line_numbers() {
+    for shell in ["/bin/sh", "/bin/bash"] {
+        for command in [
+            "bridle-command-that-does-not-exist",
+            "printf 'ok\\n'\n:\nbridle-command-that-does-not-exist",
+            "echo 'unterminated",
+            "printf 'ok\\n'\n:\necho 'unterminated",
+        ] {
+            assert_host_matches_unwrapped(shell, command, false).await;
+        }
+    }
 }

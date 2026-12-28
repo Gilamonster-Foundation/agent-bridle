@@ -1,0 +1,36 @@
+[package]
+name = "agent-bridle-fdguard"
+description = "Close ambient file descriptors on confined spawn (agent-bridle#319). The one unsafe-permitting seam that keeps agent-bridle-core `forbid(unsafe_code)`."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+# crates.io metadata — this crate is a published dependency of agent-bridle-core
+# (ADR 0008). See ADR 0026 for the original fd-hygiene boundary.
+keywords = ["capability", "sandbox", "file-descriptor", "cloexec", "agent"]
+categories = ["development-tools", "os::unix-apis"]
+
+# Keep platform calls, including macOS Mach audit trailers, behind safe APIs
+# so core and the shell can continue to forbid unsafe code.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = { version = "0.2" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.8.1"
+
+# Linux private build isolation: the seccomp network filter and the Landlock
+# access constants used in the single-threaded fork child.
+[target.'cfg(target_os = "linux")'.dependencies]
+seccompiler = "0.5"
+linux-raw-sys = { version = "0.12", features = ["landlock"] }
+
+# The hostile-inheritance suite (tests/hostile_fds.rs) builds ambient descriptors
+# of every shape (file / socket / pipe / dup / high-numbered) and clears
+# FD_CLOEXEC on them, which needs the same libc the guard uses. Integration tests
+# do not inherit a crate's ordinary dependencies, hence the explicit dev-dep.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+libc = { version = "0.2" }

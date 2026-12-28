@@ -1,8 +1,16 @@
 # Ceremony Suite formal proof gate.
 #
-# HOOK PARITY: `just check-formal` and `.githooks/pre-push` run the same
-# `lake build` plus `lake exe formalGate` locally. Keep all three in sync when
-# the proof command changes.
+# HOOK PARITY: .githooks/pre-push skips deletion-only pushes. For other pushes
+# it runs `just check-formal` (lake build and lake exe formalGate) and
+# `just check-tla` (TLC and assurance validation). Keep these recipes in sync
+# with the corresponding jobs here.
+#
+# TRIGGER COVERAGE IS MACHINE-CHECKED (#356). The `paths:` lists below are not
+# advisory: `formal/assurance/validate.sh` fails if any evidence path cited by
+# the assurance manifest is not covered by one of these patterns, or if the
+# `push` and `pull_request` lists disagree. Deleting a path here to "quiet" the
+# gate makes the gate fail instead — an evidence file that cannot trigger this
+# workflow can be renamed or deleted while its claim keeps its status.
 #
 # `lake build` also elaborates AxiomAudit (F-233-06): a `Lean.collectAxioms`
 # sweep that fails the build if any security theorem depends on a postulate
@@ -15,12 +23,46 @@ on:
   push:
     paths:
       - "formal/**"
+      # These implementation and native-evidence surfaces are described by the
+      # assurance manifest/refinement matrix, so changing them must run the gate.
+      - "agent-bridle-core/src/sandbox.rs"
+      - "agent-bridle-core/src/spawn.rs"
+      - "agent-bridle-core/src/report.rs"
+      - "agent-bridle-core/src/net_proxy.rs"
+      - "agent-bridle-core/src/admitted.rs"
+      - "agent-bridle-core/tests/authority_lattice_correspondence.rs"
+      - "agent-bridle-tool-shell/src/shell_tool.rs"
+      - "agent-bridle-tool-shell/tests/real_spawn.rs"
+      - "agent-bridle-tool-shell/tests/seatbelt_floor_evidence.rs"
+      - "agent-bridle-tool-shell/tests/seatbelt_net_evidence.rs"
+      - "agent-bridle-tool-shell/tests/child_network_seccomp_real.rs"
+      - "agent-bridle-tool-shell/tests/windows_env_isolation.rs"
+      - "agent-bridle-tool-shell/tests/windows_appcontainer_env.rs"
+      - "agent-bridle-aclaunch/tests/kernel_proofs.rs"
+      # ASM-POSIX-DESCRIPTOR's premise rests on this crate's seam (#319/#351).
+      - "agent-bridle-fdguard/**"
       - ".github/workflows/formal.yml"
       - ".githooks/pre-push"
       - "justfile"
   pull_request:
     paths:
       - "formal/**"
+      - "agent-bridle-core/src/sandbox.rs"
+      - "agent-bridle-core/src/spawn.rs"
+      - "agent-bridle-core/src/report.rs"
+      - "agent-bridle-core/src/net_proxy.rs"
+      - "agent-bridle-core/src/admitted.rs"
+      - "agent-bridle-core/tests/authority_lattice_correspondence.rs"
+      - "agent-bridle-tool-shell/src/shell_tool.rs"
+      - "agent-bridle-tool-shell/tests/real_spawn.rs"
+      - "agent-bridle-tool-shell/tests/seatbelt_floor_evidence.rs"
+      - "agent-bridle-tool-shell/tests/seatbelt_net_evidence.rs"
+      - "agent-bridle-tool-shell/tests/child_network_seccomp_real.rs"
+      - "agent-bridle-tool-shell/tests/windows_env_isolation.rs"
+      - "agent-bridle-tool-shell/tests/windows_appcontainer_env.rs"
+      - "agent-bridle-aclaunch/tests/kernel_proofs.rs"
+      # ASM-POSIX-DESCRIPTOR's premise rests on this crate's seam (#319/#351).
+      - "agent-bridle-fdguard/**"
       - ".github/workflows/formal.yml"
       - ".githooks/pre-push"
       - "justfile"
@@ -52,3 +94,41 @@ jobs:
         shell: bash
         run: |
           "$HOME/.elan/bin/lake" exe formalGate
+
+  tla:
+    name: TLA+ authority lifecycle + assurance manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      # Pinned tooling only (see formal/tla/tla2tools-pin.txt). Download the exact
+      # release, then VERIFY the sha256 before executing — security CI must not run
+      # unpinned formal tooling.
+      - name: Fetch + verify tla2tools (pinned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WANT="$(grep -oE 'sha256 = [0-9a-f]+' formal/tla/tla2tools-pin.txt | awk '{print $3}')"
+          curl -fsSL -o /tmp/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          GOT="$(sha256sum /tmp/tla2tools.jar | cut -d' ' -f1)"
+          if [ "$WANT" != "$GOT" ]; then
+            echo "tla2tools checksum mismatch: want $WANT got $GOT"; exit 1
+          fi
+          echo "TLA2TOOLS_JAR=/tmp/tla2tools.jar" >> "$GITHUB_ENV"
+      - name: Model-check T1..T7 (faithful holds; every bug cfg is a counterexample)
+        shell: bash
+        run: ./formal/tla/run-authority-lifecycle.sh
+      - name: Model-check POSIX projection P1..P4 (faithful holds; every bug cfg is a counterexample)
+        shell: bash
+        run: ./formal/tla/run-posix-authority.sh
+      - name: Validate the assurance manifest references resolve
+        shell: bash
+        run: ./formal/assurance/validate.sh
+      - name: Certification gate self-test (rejects false certification)
+        shell: bash
+        run: ./formal/assurance/validate_selftest.sh

@@ -7,14 +7,15 @@
 //! `agent-mesh-protocol` so every host and tool speaks one lattice.
 //!
 //! The non-bypassable invariant (DESIGN §2): a [`Tool`] can only act through a
-//! [`ToolContext`], and a `ToolContext` can only be minted inside
-//! [`Gate::authorize`]. So the only path to running a tool runs through the
-//! leash, and the tool receives the *meet* of granted-and-required authority —
-//! least authority by construction.
+//! [`ToolContext`], and a `ToolContext` can only be minted inside the
+//! [`Gate`]: by [`Gate::authorize`], [`Gate::evaluate`] or
+//! [`Gate::authorize_with_discharge`]. So the only path to running a tool runs
+//! through the leash, and the tool receives the *meet* of granted-and-required
+//! authority — least authority by construction.
 //!
 //! Dependency budget is deliberately tiny — `anyhow`, `serde`, `serde_json`,
 //! `async-trait`, `agent-mesh-protocol`. No tokio. No brush. Heavy runtimes
-//! live in leaf tool crates only. The [`step_up`] module's content-addressing
+//! live in leaf tool crates only. The `step_up` module's content-addressing
 //! reuses `agent-mesh-protocol`'s BLAKE3 primitive (no new runtime dep); its
 //! production `Ed25519Verifier` is gated behind the off-by-default
 //! `verifier-ed25519` feature (pulls `ed25519-dalek`), so the default build
@@ -26,10 +27,21 @@
 // ── The leash: canonical authority lattice (re-exported, single source) ──────
 pub use agent_mesh_protocol::{Caveats, CountBound, Scope};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod delegated_control;
+#[cfg(target_os = "linux")]
+pub use delegated_control::receive_process_handle;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use delegated_control::{
+    receive_bytes_refusing_rights, receive_control_endpoint, send_control_endpoint,
+    send_descriptor, ControlSocket,
+};
+
 mod config;
 mod context;
 mod envelope;
 mod error;
+mod execution;
 mod gate;
 // The loopback egress proxy (#124/#257, ADR 0016) — moved here from
 // agent-bridle-tool-shell so BOTH the shell engine and external long-lived
@@ -40,8 +52,10 @@ pub mod net_proxy;
 // The operator-authz contract (newt-agent #1354): HumanPrincipal /
 // PrincipalBinding / PermissionChallenge / OperatorDecision. Public like
 // `policy` so consumers reach it as `agent_bridle::operator::…`.
+mod admitted;
 pub mod operator;
 pub mod policy;
+mod provenance;
 mod registry;
 mod report;
 #[cfg(target_os = "linux")]
@@ -51,24 +65,47 @@ mod spawn;
 mod step_up;
 mod tool;
 mod unbridle;
+mod xcselect;
 
+pub use admitted::{
+    AdmittedFence, AdmittedFenceBody, AdmittedFenceId, BackendProjection, RuntimeClosure,
+};
 pub use config::{
     default_env_denylist, default_exec_path, fence_env, BackendToggles, BridleConfig, BridleMode,
     ChildNetworkPolicy, GatePolicy, HostMatch, LimitsPolicy, NetDefault, NetPolicy, NetRule,
-    NormalizationPolicy, PathList, RootfsPolicy, SandboxPolicy, VmPolicy, WebPolicy,
+    NormalizationPolicy, PathList, RootfsPolicy, SandboxPolicy, ShellPolicy, VmPolicy, WebPolicy,
 };
-pub use context::ToolContext;
+pub use context::{open_scoped_read, open_scoped_write, ToolContext};
 pub use envelope::{Denial, DenialKind, Disclosure, ToolEnvelope};
 pub use error::{ToolError, ToolResult};
+pub use execution::{
+    execution_stream, local_tree_containment, DroppedEvidence, ExecutionControl, ExecutionEmit,
+    ExecutionEvent, ExecutionEventKind, ExecutionEventSink, ExecutionHandle, ExecutionId,
+    ExecutionLimits, ExecutionRequest, ExecutionStdin, ExecutionTerminal, ExitDisposition,
+    ExitEvidence, FenceEvidence, LocalExecutionBackend, LocalTreeContainment, OutputStream,
+    MAX_ARGV_ENTRIES, MAX_ARG_BYTES, MAX_ENV_ENTRIES, MAX_OUTPUT_CHUNK_BYTES_CEILING,
+    MAX_QUEUED_EVENTS_CEILING, MAX_QUEUED_OUTPUT_BYTES_CEILING, MAX_STDIN_BYTES_CEILING,
+};
 pub use gate::Gate;
-pub use net_proxy::{start_egress_proxy, ProxyHandle};
-pub use registry::{Grant, GrantId, Registry, RegistryBuilder};
-pub use report::{enforcement_report, fence_strength, AxisEnforcement, EnforcementReport};
+pub use net_proxy::{start_egress_proxy, ProxyFinalEvidence, ProxyFinalizeError, ProxyHandle};
+pub use provenance::{
+    admit, empty_closure, relate, AdmissionDecision, AdmissionReject, ConfinedAxis,
+    ResolvedAuthority, ResolvedScope, ScopeRelation,
+};
+pub use registry::{ChargeGuard, Grant, Registry, RegistryBuilder};
+pub use report::{
+    enforcement_report, fence_strength, unenforceable_axis, AxisEnforcement, ConfinementMechanism,
+    EnforcementFloor, EnforcementReport, EnforcementWidening, ExecBoundary, StdioPosture,
+    UnenforceableAxis,
+};
 #[cfg(target_os = "linux")]
 pub use rootfs::{build_rootfs_plan, materialize_copy, RootfsCache, RootfsEntry, RootfsPlan};
 pub use sandbox::{
-    best_available_sandbox, effective_sandbox_kind, egress_proxy_plan, loopback_fenced_caveats,
-    net_egress_proxy_hosts, NoopSandbox, Sandbox, SandboxKind,
+    best_available_sandbox, effective_sandbox_kind, effective_sandbox_kind_with_policy,
+    egress_proxy_plan, loopback_fenced_caveats, mach_service_disclosure, mach_service_grants,
+    net_egress_proxy_hosts, seatbelt_mach_service_class, ApplyToken, HeldReadRoot,
+    MachServiceDisclosure, NoopSandbox, Sandbox, SandboxKind, MACH_GRANT_PREFIX,
+    MACH_SERVICE_CANDIDATES,
 };
 #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
 pub use sandbox::{landlock_is_supported, landlock_net_is_supported, LandlockSandbox};
@@ -77,11 +114,18 @@ pub use sandbox::{seatbelt_is_supported, SeatbeltSandbox};
 pub use spawn::{
     confinement_unenforceable, decode_trusted_worker_frame_header, decode_trusted_worker_hello,
     decode_trusted_worker_request, encode_trusted_worker_frame_header, encode_trusted_worker_hello,
-    spawn_confined_subprocess, trusted_worker_frame_digest, ConfinedChild, ConfinedCommand,
-    SandboxedWorker, SandboxedWorkerChild, TrustedWorkerKind, TrustedWorkerRequest,
+    spawn_confined_subprocess, trusted_worker_frame_digest, AppliedFence, BuildIsolation,
+    ConfinedChild, ConfinedCommand, ConfinedLaunch, ConfinedProcess, ConfinedStdio, FencedCommand,
+    IsolatedSession, IsolationEvidence, LaunchPlan, LaunchRefusal, ManagedSpawn, SandboxedWorker,
+    SandboxedWorkerChild, TrustedWorkerKind, TrustedWorkerRequest, WorkerAuthority,
     TRUSTED_WORKER_ACK, TRUSTED_WORKER_BOOTSTRAP, TRUSTED_WORKER_FRAME_HEADER_LEN,
     TRUSTED_WORKER_HELLO_LEN, TRUSTED_WORKER_MAX_BODY, TRUSTED_WORKER_PROTOCOL_VERSION,
 };
+#[cfg(target_os = "linux")]
+pub use spawn::{
+    nspid_innermost, process_handle_pid, BuildNamespace, PrivateRelay, BUILD_TEARDOWN_BOUND,
+};
+pub use xcselect::is_xcselect_stub;
 // The async-host confined spawn (tokio pipe handles). Unix-only, feature-gated,
 // so it re-exports only when built — mirroring the OS-sandbox re-exports above.
 #[cfg(all(unix, feature = "spawn-tokio"))]
@@ -94,7 +138,8 @@ pub use step_up::WebAuthnEs256Verifier;
 pub use step_up::WebAuthnVerifier;
 pub use step_up::{
     AttestRequirement, Attestation, CallRequest, Challenge, ContentId, Decision, Discharge,
-    DischargeAttempt, DischargeProvider, DischargeVerifier, Presence, Rule, StepUpPolicy,
+    DischargeAttempt, DischargeProvider, DischargeVerifier, Presence, Rule, SessionId,
+    StepUpPolicy,
 };
 pub use tool::{Invocation, Tool};
 pub use unbridle::{human_gate, is_unbridled, set_human_gate, set_unbridled, HumanGate};
@@ -125,7 +170,8 @@ mod tests {
     /// The mint-token is un-constructible outside this crate.
     ///
     /// `ToolContext` exposes no public constructor and no public fields. The
-    /// `compile_fail` doctest below proves a downstream crate cannot forge one;
+    /// `compile_fail` doctests on `ToolContext` prove a downstream crate cannot
+    /// forge one;
     /// here we assert the *only* way to get one is through the gate, and that
     /// what it carries is the meet (≤ granted).
     #[test]
@@ -142,27 +188,6 @@ mod tests {
         // The default `required()` is top, so effective == granted here.
         assert_eq!(*cx.caveats(), granted);
     }
-
-    /// `ToolContext` cannot be constructed outside `agent-bridle-core`: it has
-    /// no public constructor and no public fields, so a downstream caller has
-    /// no syntax to make one. (Doctest crates are treated as external, so this
-    /// proves the cross-crate boundary.)
-    ///
-    /// ```compile_fail
-    /// use agent_bridle_core::{AxisEnforcement, ToolContext};
-    /// // No public constructor:
-    /// let _ = ToolContext::mint(agent_bridle_core::Caveats::top(),
-    ///     agent_bridle_core::SandboxKind::None, AxisEnforcement::Advisory);
-    /// ```
-    ///
-    /// ```compile_fail
-    /// use agent_bridle_core::{AxisEnforcement, Caveats, SandboxKind, ToolContext};
-    /// // No public fields, no struct literal possible:
-    /// let _ = ToolContext {
-    ///     effective: Caveats::top(),
-    ///     sandbox_kind: SandboxKind::None,
-    ///     strength_floor: AxisEnforcement::Advisory,
-    /// };
-    /// ```
-    fn _mint_token_is_unconstructible_doctests() {}
 }
+
+// Model: gpt-6-astra | Harness: Codex 0.153.4 | Operator: Shawn Hartsock | Time: 22:29 UTC | Date: 2026-09-12

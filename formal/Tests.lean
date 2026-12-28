@@ -1,3 +1,5 @@
 import Tests.SignedObjectContracts
 import Tests.P1Counterexamples
 import Tests.PreimageCodecContracts
+import Tests.AuthorityLatticeContracts
+import Tests.PosixContracts

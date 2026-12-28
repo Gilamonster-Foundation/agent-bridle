@@ -1,18 +1,11 @@
 //! The [`Gate`] — the single mint site for [`ToolContext`].
 //!
-//! `authorize` is the choke point of the whole design (DESIGN §2). It:
+//! The gate is the choke point of the whole design (DESIGN §2). [`Gate::authorize`]
+//! lists its four steps.
 //!
-//! 1. confines the grant to the tool's declared need:
-//!    `effective = granted.meet(tool.required())` — least authority, provably
-//!    non-amplifying (the `meet` law is property-tested in agent-mesh-protocol);
-//! 2. enforces the `max_calls` budget (charges one call, denies when exhausted);
-//! 3. enforces `valid_for_generation` (denies if the gate's **generation
-//!    counter** — a causal, NOT wall-clock, coordinate — is not in the grant's
-//!    permitted set);
-//! 4. mints a [`ToolContext`] from the effective caveats and the sandbox kind.
-//!
-//! Because `ToolContext` has no other constructor, step 4 is the only way a
-//! tool can ever obtain the proof it needs to run.
+//! Because `ToolContext::mint` is its only constructor, a tool can obtain the
+//! proof it needs to run only from a gate method that mints one: `authorize`
+//! (step 4), `evaluate` or `authorize_with_discharge`.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,11 +13,11 @@ use std::sync::Mutex;
 
 use crate::step_up::{
     Attestation, CallRequest, Challenge, Decision, DischargeAttempt, DischargeProvider,
-    DischargeVerifier, StepUpPolicy,
+    DischargeVerifier, SessionId, StepUpPolicy,
 };
 use crate::{
-    AxisEnforcement, Caveats, CountBound, Sandbox, SandboxKind, Scope, Tool, ToolContext,
-    ToolError, ToolResult,
+    AxisEnforcement, Caveats, CountBound, EnforcementFloor, Sandbox, SandboxKind, Scope, Tool,
+    ToolContext, ToolError, ToolResult,
 };
 
 /// The fence-strength floor a gate stamps into every context it mints when the
@@ -59,14 +52,26 @@ pub struct Gate {
     generation: u64,
     /// The OS-level sandbox stamped into every context this gate mints.
     sandbox_kind: SandboxKind,
-    /// The required fence-strength floor stamped into every context (ADR 0012 D3):
-    /// the weakest per-axis enforcement this principal accepts before a
-    /// confinement site fails closed. Defaults to [`DEFAULT_STRENGTH_FLOOR`].
-    strength_floor: AxisEnforcement,
+    /// The required **per-axis** fence-strength floor stamped into every context
+    /// (ADR 0012 D3): the weakest enforcement this principal accepts on each
+    /// authority axis before a confinement site fails closed. Defaults to
+    /// [`EnforcementFloor::DEFAULT`] (filesystem kernel, exec/net permissive).
+    strength_floor: EnforcementFloor,
+    /// The session identity every step-up challenge this gate issues is
+    /// domain-separated by (see [`SessionId`]). `None` ⇒ no session is bound, and
+    /// the gate **fails closed**: it refuses every discharge, because it cannot
+    /// prove a gesture belongs to *this* session rather than a replayed one. A
+    /// host that uses step-up MUST bind a lifetime-unique session via
+    /// [`Gate::with_session`]. The in-memory `consumed` set below only enforces
+    /// single-use *within* a lifetime; the session identity is what prevents a
+    /// discharge from crossing into a second (or recreated) gate.
+    session: Option<SessionId>,
     /// Bound challenges already consumed by an accepted [`crate::Discharge`].
     /// Makes every verified human gesture **single-use** (replay-proof): a
     /// discharge re-presented after it first succeeded is denied. Interior-mutable
     /// like the budget so `authorize_with_discharge` keeps `&self`. ADR 0007 D4.
+    /// This guard is per-lifetime (it resets when the gate is recreated); the
+    /// [`SessionId`] is what closes replay *across* lifetimes.
     consumed: Mutex<HashSet<[u8; 32]>>,
 }
 
@@ -80,7 +85,8 @@ impl Gate {
             remaining: None,
             generation,
             sandbox_kind: SandboxKind::None,
-            strength_floor: DEFAULT_STRENGTH_FLOOR,
+            strength_floor: EnforcementFloor::DEFAULT,
+            session: None,
             consumed: Mutex::new(HashSet::new()),
         }
     }
@@ -98,9 +104,29 @@ impl Gate {
             remaining,
             generation,
             sandbox_kind: SandboxKind::None,
-            strength_floor: DEFAULT_STRENGTH_FLOOR,
+            strength_floor: EnforcementFloor::DEFAULT,
+            session: None,
             consumed: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Bind the [`SessionId`] that domain-separates every step-up challenge this
+    /// gate issues. **Required for any step-up path** — an unbound gate refuses
+    /// every discharge (fail-closed). The host MUST pass a lifetime-unique
+    /// identity (see [`SessionId`]); reusing one across gate lifetimes re-opens
+    /// the cross-lifetime replay window.
+    #[must_use]
+    pub fn with_session(mut self, session: SessionId) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    /// The session identity this gate binds challenges to, if any. A host uses it
+    /// to construct the *same* challenge the gate will recompute — the human signs
+    /// `Challenge::bind(session, action, generation, nonce)`.
+    #[must_use]
+    pub fn session(&self) -> Option<SessionId> {
+        self.session
     }
 
     /// Record the OS-level sandbox this gate's contexts run under. A tool reads
@@ -112,17 +138,49 @@ impl Gate {
         self
     }
 
-    /// Set the required fence-strength floor for every context this gate mints
-    /// (ADR 0012 D3) — the weakest per-axis enforcement the principal accepts
-    /// before a confinement site refuses to spawn. A **strong** principal raises
-    /// it to [`AxisEnforcement::Kernel`] (fail closed on any restricted axis the
-    /// real backend cannot kernel-confine); the default is the permissive
-    /// [`AxisEnforcement::Advisory`]. The floor only ever *raises* on delegation
-    /// (it cannot be lowered from inside a running tool — it has no setter on the
-    /// minted [`ToolContext`]).
+    /// Record the sandbox kind proven by a spawn's fence evidence. Crate-private:
+    /// only core's trusted-worker re-mint (#499) stamps a kind it captured.
+    #[must_use]
+    pub(crate) fn with_sandbox_kind(mut self, kind: SandboxKind) -> Self {
+        self.sandbox_kind = kind;
+        self
+    }
+
+    /// Set the required fence-strength floor from a **scalar** enforcement (the
+    /// historic API), bridged to the per-axis form via
+    /// [`EnforcementFloor::from_scalar`]: the filesystem axes always require
+    /// Kernel while exec/net take `floor`. A strong principal raising this to
+    /// [`AxisEnforcement::Kernel`] gets Kernel on *every* axis — which over-
+    /// strictly rejects the exec axis on interceptor-exec backends; a confined
+    /// executor should prefer [`Self::with_enforcement_floor`] with
+    /// [`EnforcementFloor::CONFINED`].
+    ///
+    /// **Monotonic:** the requested scalar is *joined* (pointwise max) onto the
+    /// gate's current floor, so it can only ever RAISE an axis — a later, weaker
+    /// scalar can never downgrade a strength a stronger principal already required.
     #[must_use]
     pub fn with_strength_floor(mut self, floor: AxisEnforcement) -> Self {
-        self.strength_floor = floor;
+        self.strength_floor = self
+            .strength_floor
+            .join(EnforcementFloor::from_scalar(floor));
+        self
+    }
+
+    /// Set the required **per-axis** fence-strength floor for every context this
+    /// gate mints (ADR 0012 D3). This is the precise form: a confined executor
+    /// passes [`EnforcementFloor::CONFINED`] (`fs`/`net` = Kernel, `exec` =
+    /// Interceptor) so a restricted filesystem or network axis that the governing
+    /// backend cannot kernel-confine fails closed, while the exec axis is
+    /// accepted at the interceptor tier.
+    ///
+    /// **Monotonic:** `floor` is *joined* (pointwise max) onto the gate's current
+    /// floor — once an axis requires strength S, this can only keep it at S or
+    /// raise it, never lower it. There is deliberately no delegation API that
+    /// *replaces* (and thus could downgrade) a floor; the minted [`ToolContext`]
+    /// has no setter at all.
+    #[must_use]
+    pub fn with_enforcement_floor(mut self, floor: EnforcementFloor) -> Self {
+        self.strength_floor = self.strength_floor.join(floor);
         self
     }
 
@@ -132,11 +190,23 @@ impl Gate {
         self.generation
     }
 
-    /// The **only** path to a [`ToolContext`].
+    /// One of the three methods that mint a [`ToolContext`], with
+    /// [`Gate::evaluate`] and [`Gate::authorize_with_discharge`].
     ///
-    /// See the module docs for the four enforcement steps. Order matters: we
-    /// deny on authority/generation *before* charging the budget, so a denied
-    /// request does not consume a call.
+    /// It takes four steps:
+    ///
+    /// 1. confines the grant to the tool's declared need:
+    ///    `effective = granted.meet(tool.required())` — least authority, provably
+    ///    non-amplifying (the `meet` law is property-tested in agent-mesh-protocol);
+    /// 2. enforces `valid_for_generation` (denies if the gate's **generation
+    ///    counter** — a causal, NOT wall-clock, coordinate — is not in the grant's
+    ///    permitted set);
+    /// 3. enforces the `max_calls` budget (charges one call, denies when exhausted);
+    /// 4. mints a [`ToolContext`] from the effective caveats, the sandbox kind
+    ///    and the strength floor.
+    ///
+    /// Order matters: we deny on generation *before* charging the budget, so a
+    /// denied request does not consume a call.
     pub fn authorize(&self, tool: &dyn Tool, granted: &Caveats) -> ToolResult<ToolContext> {
         // (1) Least-authority confinement. `required()` is a *ceiling the tool
         // promises to stay under*, defaulting to `top` ("confine me entirely by
@@ -158,7 +228,7 @@ impl Gate {
         // carries no independent budget.
         self.charge_one(granted)?;
 
-        // (4) The single mint site.
+        // (4) Mint the context, as `evaluate` and `authorize_with_discharge` also do.
         Ok(ToolContext::mint(
             effective,
             self.sandbox_kind,
@@ -213,7 +283,7 @@ impl Gate {
     }
 }
 
-/// Step-up admission (human-presence capabilities) — see [`crate::step_up`].
+/// Step-up admission (human-presence capabilities) — see [`StepUpPolicy`].
 ///
 /// [`Gate::evaluate`] is the pure entry point; when a step-up is owed it returns
 /// [`Decision::NeedsDischarge`] without minting or charging. The caller obtains a
@@ -251,7 +321,8 @@ impl Gate {
         }
     }
 
-    /// Admit a call that owes a step-up by verifying a [`Discharge`].
+    /// Admit a call that owes a step-up by verifying a
+    /// [`Discharge`](crate::Discharge).
     ///
     /// Recomputes the bound [`Challenge`] from `request`, the gate's generation,
     /// and `nonce`, then asks `verifier` to check the proof. On success mints the
@@ -280,6 +351,18 @@ impl Gate {
             ));
         }
 
+        // Fail closed on an unbound session (v0.8 cross-lifetime replay defense).
+        // A gesture is only meaningful relative to the session that challenged
+        // for it; with no `SessionId` bound we cannot domain-separate this gate's
+        // challenges from any other's, so we refuse rather than verify against an
+        // ambiguous challenge. Checked before verification/charging, so it costs
+        // no call. A host that gates actions MUST call `Gate::with_session`.
+        let Some(session) = self.session else {
+            return Err(ToolError::denied(
+                "step-up requires a bound session identity; call Gate::with_session",
+            ));
+        };
+
         // Freshness window (ADR 0007 D4): accept a discharge bound to any
         // generation in `[generation - freshness_generations, generation]`.
         // Recompute the bound challenge across the window (newest first) and use
@@ -294,9 +377,11 @@ impl Gate {
         let oldest = self.generation.saturating_sub(window);
         let expected = (oldest..=self.generation)
             .rev()
-            .map(|g| Challenge::bind(&content_id, g, &attempt.nonce))
+            .map(|g| Challenge::bind(&session, &content_id, g, &attempt.nonce))
             .find(|c| c.as_bytes() == &attempt.discharge.challenge)
-            .unwrap_or_else(|| Challenge::bind(&content_id, self.generation, &attempt.nonce));
+            .unwrap_or_else(|| {
+                Challenge::bind(&session, &content_id, self.generation, &attempt.nonce)
+            });
 
         if let Err(reason) = attempt
             .verifier
@@ -368,10 +453,19 @@ impl Gate {
             // No step-up owed: the base authorize is the whole story.
             return self.authorize(tool, granted).map(|cx| (cx, None));
         }
+        // Fail closed on an unbound session before running any ceremony — the
+        // provider needs the session to bind a challenge the gate will accept,
+        // and a gate that cannot domain-separate its challenges must not gate at
+        // all (see `authorize_with_discharge`).
+        let Some(session) = self.session else {
+            return Err(ToolError::denied(
+                "step-up requires a bound session identity; call Gate::with_session",
+            ));
+        };
         // Run the host ceremony. A failure is fail-closed — nothing minted or
         // charged, because we have not reached the mint path yet.
         let discharge = provider
-            .obtain(request, &required, self.generation, &nonce)
+            .obtain(&session, request, &required, self.generation, &nonce)
             .map_err(ToolError::denied)?;
         let attempt = DischargeAttempt {
             nonce,
@@ -418,21 +512,76 @@ mod tests {
         }
     }
 
-    /// ADR 0012 D3: the fence-strength floor defaults to the permissive
-    /// `Advisory` (non-breaking) and is stamped, immutable, into every context;
-    /// a strong principal raises it via `with_strength_floor`.
+    /// ADR 0012 D3: the per-axis fence-strength floor defaults to
+    /// [`EnforcementFloor::DEFAULT`] (filesystem kernel, exec/net permissive)
+    /// and is stamped, immutable, into every context. The scalar
+    /// `with_strength_floor` bridges to the per-axis form; a confined executor
+    /// raises it via `with_enforcement_floor(EnforcementFloor::CONFINED)`.
     #[test]
-    fn strength_floor_defaults_advisory_and_rides_into_the_context() {
+    fn strength_floor_defaults_and_rides_into_the_context() {
         let cx = Gate::new(0)
             .authorize(&top_tool(), &Caveats::top())
             .expect("authorize");
-        assert_eq!(cx.strength_floor(), AxisEnforcement::Advisory);
+        assert_eq!(cx.strength_floor(), EnforcementFloor::DEFAULT);
 
+        // Scalar Kernel bridges to Kernel on every axis (the old over-strict form).
         let strong = Gate::new(0)
             .with_strength_floor(AxisEnforcement::Kernel)
             .authorize(&top_tool(), &Caveats::top())
             .expect("authorize");
-        assert_eq!(strong.strength_floor(), AxisEnforcement::Kernel);
+        assert_eq!(
+            strong.strength_floor(),
+            EnforcementFloor::from_scalar(AxisEnforcement::Kernel)
+        );
+
+        // The precise confined floor accepts exec at the interceptor tier.
+        let confined = Gate::new(0)
+            .with_enforcement_floor(EnforcementFloor::CONFINED)
+            .authorize(&top_tool(), &Caveats::top())
+            .expect("authorize");
+        assert_eq!(confined.strength_floor(), EnforcementFloor::CONFINED);
+        assert_eq!(
+            confined.strength_floor().exec(),
+            AxisEnforcement::Interceptor
+        );
+    }
+
+    /// Monotonicity (OCAP): a floor only ever RAISES. Layering
+    /// `DEFAULT -> CONFINED -> Advisory-scalar` must stay **at least** CONFINED on
+    /// every axis — a later, weaker floor cannot downgrade a strength a stronger
+    /// principal already required. The ordinary delegation builders JOIN
+    /// (pointwise max); there is no downgrade path.
+    #[test]
+    fn enforcement_floor_layering_is_monotonic() {
+        use AxisEnforcement::{Advisory, Interceptor, Kernel};
+        let cx = Gate::new(0) // starts at DEFAULT {fs:Kernel, exec/net:Advisory}
+            .with_enforcement_floor(EnforcementFloor::CONFINED)
+            .with_strength_floor(Advisory) // from_scalar(Advisory) == DEFAULT — must NOT lower
+            .authorize(&top_tool(), &Caveats::top())
+            .expect("authorize");
+        let floor = cx.strength_floor();
+        assert_eq!(floor.fs_read(), Kernel);
+        assert_eq!(floor.fs_write(), Kernel);
+        assert_eq!(
+            floor.net(),
+            Kernel,
+            "net must stay at the CONFINED Kernel floor"
+        );
+        assert_eq!(
+            floor.exec(),
+            Interceptor,
+            "exec must stay at least the CONFINED Interceptor floor"
+        );
+        assert_eq!(floor, EnforcementFloor::CONFINED);
+
+        // And raising exec further (scalar Kernel) after CONFINED joins upward.
+        let raised = Gate::new(0)
+            .with_enforcement_floor(EnforcementFloor::CONFINED)
+            .with_strength_floor(Kernel) // exec Interceptor -> Kernel (raise)
+            .authorize(&top_tool(), &Caveats::top())
+            .expect("authorize");
+        assert_eq!(raised.strength_floor().exec(), Kernel);
+        assert_eq!(raised.strength_floor().net(), Kernel);
     }
 
     #[test]

@@ -41,8 +41,10 @@ threading model honest.
 
 ### D2 — The mint chokepoint and the honesty lattice are not modified
 
-`Gate::authorize` stays the only `ToolContext::mint` caller; there is **no**
-`bypass_checks` / `UnsafeToolContext` / second mint site. `enforcement_report` /
+The `Gate` stays the only `ToolContext::mint` caller (through `authorize`, and
+step-up's `evaluate` and `authorize_with_discharge`, which predate this ADR);
+there is **no** `bypass_checks` / `UnsafeToolContext` / second mint site.
+`enforcement_report` /
 `fence_strength` / `confinement_unenforceable` keep deriving the **achieved**
 confinement from `(Caveats, SandboxKind)`. `gate.rs`/`context.rs`/`report.rs` stay
 essentially untouched: config reaches mechanism via the *existing* gate stamps

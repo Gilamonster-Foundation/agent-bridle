@@ -9,11 +9,15 @@ use std::sync::Arc;
 
 use agent_bridle_core::{
     set_unbridled, AttestRequirement, CallRequest, Caveats, Challenge, Discharge,
-    DischargeProvider, DischargeVerifier, Gate, Registry, Rule, Scope, StepUpPolicy, Tool,
-    ToolContext, ToolError,
+    DischargeProvider, DischargeVerifier, Registry, Rule, Scope, SessionId, StepUpPolicy,
+    ToolError,
 };
 use agent_bridle_tool_shell::ShellTool;
 
+#[cfg(any(unix, all(target_os = "windows", feature = "windows-appcontainer")))]
+use agent_bridle_core::{Gate, Tool, ToolContext};
+
+#[cfg(any(unix, all(target_os = "windows", feature = "windows-appcontainer")))]
 fn ctx(granted: Caveats) -> ToolContext {
     Gate::new(0)
         .authorize(&ShellTool::new(), &granted)
@@ -26,6 +30,7 @@ struct FailingProvider;
 impl DischargeProvider for FailingProvider {
     fn obtain(
         &self,
+        _s: &SessionId,
         _r: &CallRequest,
         _req: &AttestRequirement,
         _g: u64,
@@ -175,7 +180,12 @@ async fn unbridled_still_owes_step_up_supervised_free() {
     );
     let registry = Registry::builder()
         .tool(Arc::new(ShellTool::new()))
-        .step_up(policy, Arc::new(FailingProvider), Arc::new(StubVerifier))
+        .step_up(
+            SessionId::new([5u8; 32]),
+            policy,
+            Arc::new(FailingProvider),
+            Arc::new(StubVerifier),
+        )
         .build();
 
     let granted = Caveats {
@@ -264,4 +274,23 @@ async fn unbridled_never_overclaims_kernel_appcontainer() {
         );
     }
     assert_eq!(out["disclosure"]["unbridled"], true, "{out}");
+}
+
+/// #492: the host engine discloses the unbridled posture like the others
+/// (ADR 0018 D5). Before the shared envelope constructor it never did.
+#[cfg(all(unix, feature = "host-shell"))]
+#[tokio::test]
+async fn unbridled_host_engine_discloses_unbridled() {
+    use agent_bridle_tool_shell::HostShellTool;
+    set_unbridled(); // this binary runs unbridled (dedicated, isolated marker)
+    let tool = HostShellTool::new();
+    let cx = Gate::new(0)
+        .authorize(&tool, &Caveats::top())
+        .expect("authorize");
+    let out = tool
+        .invoke(serde_json::json!({"cmd": "echo hi"}), &cx)
+        .await
+        .expect("invoke");
+    assert_eq!(out["disclosure"]["unbridled"], true, "{out}");
+    assert_eq!(out["disclosure"]["engine"], "host", "{out}");
 }

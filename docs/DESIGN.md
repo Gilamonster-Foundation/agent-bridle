@@ -25,12 +25,15 @@ unless `required ⊑ granted` under the meet-semilattice. The confused-deputy ga
 Two grafted ideas make the leash structural rather than conventional:
 
 1. **`ToolContext` is a mint-token.** Its fields are private and it is
-   constructible **only** inside `bridle-core`'s `Gate::authorize()`. A `Tool`
-   receives a `ToolContext` to do anything. Therefore the only path to running a
-   tool is `dispatch → gate.authorize → ToolContext`; a tool *cannot* run
-   without having passed the leash. Enforcement by construction.
+   constructible **only** inside `bridle-core`'s `Gate`: by `Gate::authorize()`,
+   or on the step-up path by `Gate::evaluate()` and
+   `Gate::authorize_with_discharge()` (ADR 0007). A `Tool` receives a
+   `ToolContext` to do anything. Therefore every path to running a tool passes
+   the gate (for example `dispatch → gate.authorize → ToolContext`, or step-up's
+   `evaluate → obtain → authorize_with_discharge`); a tool *cannot* run without
+   having passed the leash. Enforcement by construction.
 
-2. **Effective authority = `granted.meet(declared.required)`.** `authorize()`
+2. **Effective authority = `granted.meet(declared.required)`.** The gate
    hands the tool the *meet* of what the session was granted and what the tool
    declared it needs — least-authority by construction. `meet` is a
    property-tested law (`meet_never_amplifies`), so this is provably safe.
@@ -53,9 +56,10 @@ impl Gate {
         -> Result<ToolContext, ToolError> {
         if !tool.required().leq(granted) { return Err(ToolError::Denied(/*…*/)); }
         let effective = granted.meet(&tool.required());      // least authority
-        self.budget.charge_one()?;                           // max_calls
         self.check_generation(granted)?;                     // valid_for_generation
-        Ok(ToolContext::mint(effective, self.sandbox_kind))  // ONLY mint site
+        self.budget.charge_one()?;                           // max_calls
+        // Mint, as step-up's `evaluate` and `authorize_with_discharge` also do.
+        Ok(ToolContext::mint(effective, self.sandbox_kind))
     }
 }
 ```
@@ -143,10 +147,11 @@ The judges verified against brush 0.5 source that the naive in-process leash is
    worker plus descendants inherit it. An unrestricted run may honestly report
    `SandboxKind::None`; a restricted filesystem axis fails closed without a
    kernel backend.
-2. **Carry the published `brush-ocap-*` fork's exec/open hook.** Its
-   `CommandInterceptor` asks bridle before Brush-originated external spawns and
-   `Shell::open_file` operations. This is the worker-local L2 leash and denial
-   telemetry. It does not observe a permitted external program's own syscalls:
+2. **Gate Brush with the `brush-ocap-*` static filters.** `CaveatInterceptor`
+   implements them: `authorize_external_cmd` checks the final launch state of
+   every Brush-originated external spawn and carried utility, and
+   `pre_open_file` every `Shell::open_file`. This is the worker-local L2 leash
+   and denial telemetry. It does not observe a permitted external program's own syscalls:
    carried-uutils file opens and delegated descendants such as `find -exec`
    rely on the inherited L3 boundary.
 
@@ -155,8 +160,19 @@ Native L3 coverage is deliberately scope-shaped and reported per axis:
 - Linux Landlock confines both filesystem axes, narrows direct `execve`
   (`exec` remains `Interceptor` because of the loader trampoline), and can
   kernel-deny all TCP on ABI-v4 kernels.
-- macOS Seatbelt confines both filesystem axes, restricted exec, and empty or
-  loopback-only network scopes.
+- macOS Seatbelt confines both filesystem axes and restricted exec. For a
+  restricted network scope it emits direct-network restrictions and, for the
+  network-denied shapes (`net:none`, `unix:`/`mach:` entries only), a **zero**
+  Mach-lookup floor: every named Mach service is denied unless the operator
+  granted it by name (`mach:<service>`, agent-bridle#405) — nothing ambient, so
+  with no grant the demonstrated NSURLSession/`nsurlsessiond` deputy and every
+  other named Mach lookup is closed. That is defense in depth, not a faithful
+  network-authority projection: other ambient IPC routes are not
+  comprehensively certified, so every restricted macOS `net` shape remains
+  `Unknown` and admission refuses it. There is no current `net:none`, loopback,
+  or loopback-proxy support promotion; the post-audit projection names a grant
+  as the class `seatbelt-mach-service:<name>` (scope bound only; the strength
+  report and floor are a separate, evidence-backed promotion).
 - Windows AppContainer confines filesystem paths, empty or loopback-only
   network scopes, and exec deny-all; non-empty exec allowlists remain
   `Interceptor`.
@@ -166,26 +182,25 @@ Native L3 coverage is deliberately scope-shaped and reported per axis:
   matching — with the active L3 backend as backstop. Closes the
   `@repo`/`../../etc` traversal.
 
-**Second-layer hardening — the hook is necessary but not sufficient (verified
-against the fork at rev 4e65a06):** wiring `before_exec`/`before_open` is not the
-whole story, because not every brush *builtin* routes through those funnels.
+**Second-layer hardening — the filters are necessary but not sufficient:** a
+builtin can replace or start a process, so the builtin set matters too.
 
-- **The `exec` builtin bypasses `before_exec`.** Its non-subshell branch
-  (`brush-builtins/src/exec.rs`) calls `compose_std_command(...)` then
-  `cmd.exec()` (replace-process) **directly**, never consulting the hook. Proven:
-  under `exec=only{echo}`, `exec /usr/bin/touch MARKER` ran `touch` and replaced
-  the host process image — the leash never fired. So the confined shell is built
-  with a **curated builtin set** that omits `exec` (`brush_shell::confined_builtins`
-  / `REMOVED_BUILTINS`). `default_builtins` hands back a plain owned map and the
-  shell builder seeds an empty one, so omission is robust-by-construction; nothing
-  re-registers it (`enable -f` is `unimp`, `enable`/`builtin exec` only act on
-  already-present entries). A confined shell has nothing to replace into, so
-  losing `exec` costs nothing. *Every other* program/file path was audited and
-  funnels through a hook and is kept: `command`, `eval`, `.`/`source`, `fc`,
-  `coproc`, background `&`, `<(...)`/`>(...)`, and ordinary externals all reach
-  `execute_external_command` (→ `before_exec`); `mapfile`/`read` consume only
-  already-open fds; redirections and `source` open via `Shell::open_file`
-  (→ `before_open`).
+- **The `exec` builtin stays out of the confined builtin set.** In
+  brush-ocap-builtins 0.3.0-rc.1, which ships it, `exec` passes
+  `authorize_external_cmd`; the fork before it did not
+  (under `exec=only{echo}`, `exec /usr/bin/touch MARKER` ran `touch` and
+  replaced the host process image). It stays omitted because replacing the
+  worker process would break the worker's framed response protocol. The
+  confined shell is built with a **curated builtin set** that omits `exec`
+  (`brush_shell::confined_builtins` / `REMOVED_BUILTINS`). `default_builtins`
+  hands back a plain owned map and the shell builder seeds an empty one, so
+  omission is robust-by-construction; nothing re-registers it (`enable -f` is
+  `unimp`, `enable`/`builtin exec` only act on already-present entries).
+  *Every other* program/file path was audited and reaches a filter: `command`,
+  `eval`, `.`/`source`, `fc`, `coproc`, background `&`, `<(...)`/`>(...)`,
+  carried coreutils and ordinary externals all reach `authorize_external_cmd`;
+  `mapfile`/`read` consume only already-open fds; redirections and `source`
+  open via `Shell::open_file` (→ `pre_open_file`).
 - **The confined runtime must enable IO, not just time.** `$(...)` command
   substitution sets up real pipes via tokio's IO driver; a time-only runtime
   panics ("IO is disabled") and surfaces from `invoke` as an opaque `Err` instead
@@ -193,9 +208,7 @@ whole story, because not every brush *builtin* routes through those funnels.
   `enable_all()` so substitution flows through the funnel and an out-of-scope
   inner command yields a clean recorded denial (fail-closed and legible).
 
-A complementary upstream follow-up is to teach Brush's `exec` builtin to consult
-`before_exec` itself. Until then, omitting that builtin closes the worker-local
-L2 bypass; the process-tree guarantee remains the job of L3.
+The process-tree guarantee remains the job of L3.
 
 ## 7. Web tools = the `net` enforcer
 
@@ -257,9 +270,9 @@ Downloads to a file are gated by `fs_write`.
    PR #18 (Python `Caveats`) is NOT in 0.6.0 → it ships in **0.6.1**, which gates
    only the Python pillars (§8), not P0. Decision: publish agent-mesh **0.6.1**
    (merge #18 → bump → tag `v0.6.1` → release.yml publishes wheels+crates).
-2. **brush exec/open hook — CARRIED.** The published `brush-ocap-*` fork provides
-   the `CommandInterceptor` API used inside the dedicated worker. Contribute the
-   hook upstream and retire the temporary fork when an upstream release carries
+2. **brush static filters — CARRIED.** The published `brush-ocap-*` prereleases
+   provide the static-filter API (proposed upstream in reubeno/brush#1314) used
+   inside the dedicated worker. Retire them when an upstream release carries
    it; L3 availability and per-axis strength remain independent of that merge.
 3. **Registry default — explicit.** `Registry::builder()` explicit registration
    is the default (safe under newt's `strip+lto`); `inventory` is opt-in sugar
@@ -291,6 +304,6 @@ lock-step workspace version.
   native-L3 hardening.
 - **P4** `agent-bridle-mcp` + PyPI wheel (Pillars A & B); web tools.
 - **P5** mesh-delegation demo (Desk mints attenuated AgentKey → worker enforces).
-- **Upstream** merge the carried Brush `CommandInterceptor` hook.
+- **Upstream** land the Brush static-filter API (reubeno/brush#1314).
 
 Prereq (done): agent-mesh Caveats exposed to Python — PR #18.

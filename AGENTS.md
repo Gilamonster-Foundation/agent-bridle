@@ -11,7 +11,8 @@ Gilamonster agent line. Tools declare the authority they need as
 `required ⊑ granted` under the meet-semilattice, and hands the tool only the
 *meet* of granted-and-required (least authority). The confused-deputy gap is
 closed **structurally** (a `ToolContext` is a mint-token, constructible only
-inside `Gate::authorize`), not by prompt hygiene.
+inside the `Gate`, by `authorize`, `evaluate` or `authorize_with_discharge`),
+not by prompt hygiene.
 
 ## License & attribution
 
@@ -32,8 +33,9 @@ inside `Gate::authorize`), not by prompt hygiene.
 - **Least authority by construction.** `effective = granted.meet(required)`.
   Never widen authority anywhere; `meet` is property-tested as non-amplifying
   upstream in agent-mesh-protocol.
-- **One mint site.** `ToolContext` may be constructed only inside
-  `Gate::authorize`. Do not add public constructors or `pub` fields.
+- **One mint site.** `ToolContext` may be constructed only inside the `Gate`,
+  by `authorize`, `evaluate` or `authorize_with_discharge`. Do not add public
+  constructors or `pub` fields.
 - **Path checks canonicalize, never string-prefix.** `check_path_*` resolves
   realpath and rejects symlink/`..` escapes *before* the membership test.
 - **Heavy deps live in leaf tool crates only.** `agent-bridle-core` depends on

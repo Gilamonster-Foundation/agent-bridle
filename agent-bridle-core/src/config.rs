@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
 use crate::report::AxisEnforcement;
 use crate::HumanGate;
 
@@ -94,8 +95,14 @@ pub enum BridleMode {
 /// ADR 0018 mode lattice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatePolicy {
-    /// The fence-strength floor stamped when none is set (`DEFAULT_STRENGTH_FLOOR`).
-    pub default_strength_floor: AxisEnforcement,
+    /// The per-axis fence-strength floor a host dispatches with (#495): a
+    /// `{ exec, net }` table. The filesystem axes always require the kernel and
+    /// are not configurable, so the floor can only raise confinement. A scalar
+    /// value (the form this field had while nothing read it) is refused at
+    /// load, never widened or guessed at. Defaults to
+    /// [`EnforcementFloor::DEFAULT`](crate::EnforcementFloor::DEFAULT), the
+    /// historic `DEFAULT_STRENGTH_FLOOR`.
+    pub default_strength_floor: crate::EnforcementFloor,
     /// Cap on the discharge freshness-window scan (`MAX_FRESHNESS_WINDOW`).
     pub max_freshness_window: u64,
     /// The **step-up floor** — the human-gate posture the host enforces for a
@@ -115,7 +122,9 @@ pub struct GatePolicy {
 impl Default for GatePolicy {
     fn default() -> Self {
         Self {
-            default_strength_floor: AxisEnforcement::Advisory,
+            default_strength_floor: crate::EnforcementFloor::from_scalar(
+                crate::gate::DEFAULT_STRENGTH_FLOOR,
+            ),
             max_freshness_window: 4096,
             step_up: HumanGate::Passkey,
         }
@@ -131,13 +140,15 @@ pub struct BackendToggles {
     /// Require Seatbelt (fail closed if unavailable).
     #[serde(default)]
     pub require_seatbelt: bool,
-    /// Backends to force off by name (e.g. `["seatbelt"]`).
+    /// Backends to force off by name (e.g. `["seatbelt"]`). Not read yet: a
+    /// downgrade-only override is #149.
     #[serde(default)]
     pub disable: Vec<String>,
 }
 
-/// How a confined child's *direct* network-socket authority is enforced, beyond
-/// the caveat-driven Landlock TCP rule. A **mechanism** knob (it rides
+/// How a confined child is isolated beyond the caveat-driven Landlock rules:
+/// its *direct* network-socket authority and, under `PrivateBuild`, private
+/// build namespaces. A **mechanism** knob (it rides
 /// [`SandboxPolicy`]), never authority (`Caveats`): the caller states the
 /// required floor and the backend owns the enforcement (ADR 0017).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -154,19 +165,71 @@ pub enum ChildNetworkPolicy {
     /// / AF_PACKET → `EACCES`) on the confining thread immediately before spawn,
     /// so the child and every fork/exec descendant cannot create ANY off-box
     /// socket regardless of protocol — closing the UDP/DNS/raw leg Landlock
-    /// misses. `AF_UNIX` is deliberately still allowed (a path-named unix socket
-    /// is already governed by the fs fence; abstract-namespace unix sockets are a
-    /// bounded residual). Takes effect only when the `net` caveat is already
+    /// misses. Both pathname and abstract Unix sockets remain available.
+    /// Takes effect only when the `net` caveat is already
     /// deny-all (`net: none`); a granted net scope leaves it inert (the caller
     /// asked for egress). Requires the `linux-landlock` backend (which pulls the
     /// safe `seccompiler` install path); on other platforms it is inert, so a
     /// caller that *requires* it must fail closed via `backends.require_landlock`.
     DenyDirect,
+    /// Build-only isolation: private user/network/mount namespaces, loopback,
+    /// bounded private temporary filesystems, a private PTY instance, private
+    /// account files, and a private PID namespace with a read-only `/proc` that
+    /// shows only the build's processes. Where the system Git keeps a distinct,
+    /// root-owned, byte-identical copy of itself as its exec-path alias,
+    /// private mode also binds Git's own object over that alias, read-only, so
+    /// Git can re-execute itself there; the bind is a grant.
+    /// Any setup failure retains the
+    /// existing DenyDirect floor without adding host temporary write or
+    /// terminal authority. Host terminals and non-AF_UNIX sockets on stdio
+    /// refuse exec in both private and fallback modes. As with `DenyDirect`, it
+    /// takes effect only under `net: none` and needs the `linux-landlock`
+    /// backend; elsewhere it is inert. `ConfinedLaunch::run` fences its thread
+    /// before any child exists, so there its children get only the deny-all
+    /// floors, without the stdio check, and `run` reports the fallback.
+    PrivateBuild,
+    /// Under denied network authority, require Linux Landlock and deny
+    /// socket creation across all families. Retain anonymous Unix streams
+    /// and sequenced pairs for private IPC. This governs socket creation,
+    /// not credentials or application messages on a delegated channel.
+    DenyDirectAndLocal,
+    /// Private builds retain only private loopback and anonymous IPC.
+    /// If private setup is unavailable the full denial above still applies.
+    PrivateBuildNoLocal,
+}
+
+impl ChildNetworkPolicy {
+    /// Whether the caller selected private build namespaces.
+    #[must_use]
+    pub fn is_private_build(self) -> bool {
+        matches!(self, Self::PrivateBuild | Self::PrivateBuildNoLocal)
+    }
+
+    /// Whether a deny-all network grant also forbids host-local sockets.
+    #[must_use]
+    pub fn denies_local_sockets(self) -> bool {
+        matches!(self, Self::DenyDirectAndLocal | Self::PrivateBuildNoLocal)
+    }
+
+    pub(crate) fn denies_direct_sockets(self) -> bool {
+        matches!(
+            self,
+            Self::DenyDirect
+                | Self::PrivateBuild
+                | Self::DenyDirectAndLocal
+                | Self::PrivateBuildNoLocal
+        )
+    }
 }
 
 /// Sandbox path lists + ABI floors (`sandbox.rs` constants).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
+    /// Trusted inventory of private roots which runtime closure additions must
+    /// not expose. Required only for NamedRoot; never inferred from model input.
+    /// This is inventory-relative protection, not discovery of all private state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_root_protected_roots: Option<std::collections::BTreeSet<String>>,
     /// Backend enable/require toggles.
     #[serde(default)]
     pub backends: BackendToggles,
@@ -175,6 +238,36 @@ pub struct SandboxPolicy {
     /// this field existed keep parsing (they get `LandlockOnly`).
     #[serde(default)]
     pub child_network: ChildNetworkPolicy,
+    /// Windows AppContainer launcher provenance: optional absolute path to the
+    /// trusted `agent-bridle-aclaunch.exe` helper. When unset, Windows uses only
+    /// the helper shipped next to the current executable. Ambient `PATH` is never
+    /// a trusted source for this sandbox constructor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appcontainer_launcher_path: Option<String>,
+    /// Explicit operator opt-in for the Windows AppContainer launcher's
+    /// per-container `\\.\NUL` device DACL ACE. This is a host-side mechanism
+    /// widening, not a Caveat: it is default-off and is disclosed in the resolved
+    /// authority and enforcement report whenever it is active.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub appcontainer_nul_device_ace: bool,
+    /// Explicit operator opt-in for the Windows AppContainer launcher's
+    /// per-container `FILE_READ_ATTRIBUTES | SYNCHRONIZE` ACE on the host
+    /// `\\?\GLOBALROOT\Device\MountPointManager` DACL (native Git's working-
+    /// directory lookup, #408). Separate from, and independent of, the NUL
+    /// opt-in; default-off and disclosed like it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub appcontainer_mount_manager_ace: bool,
+    /// macOS Seatbelt only: trust `/Applications/Xcode.app` as a git-exec
+    /// redirect target even though `/Applications` is admin-group-writable
+    /// (agent-bridle#409/#2630 round 3). **Default OFF** — fail closed: an
+    /// admin-group process can replace `/Applications/Xcode.app`, and this
+    /// flag, once set, tells the kernel to trust the replacement's `git`.
+    /// The operator sets it explicitly; see `SECURITY.md` for the known
+    /// issue and `xcode-select -s /Library/Developer/CommandLineTools` for
+    /// the no-exception-needed mitigation. `#[serde(default)]` so configs
+    /// written before this field existed keep parsing (opt-in stays off).
+    #[serde(default)]
+    pub seatbelt_trust_admin_writable_xcode: bool,
     /// Read base when `fs_read` restricted (`BASE_READ_PATHS`).
     pub base_read_paths: PathList,
     /// Executable dirs read-allowed only when `exec` is ambient (`BIN_READ_PATHS`).
@@ -187,6 +280,13 @@ pub struct SandboxPolicy {
     /// before this field existed keep parsing (they get the defaults).
     #[serde(default = "default_device_sink_paths")]
     pub device_sink_paths: PathList,
+    /// Path markers naming harness-private stores (#500): a runtime closure
+    /// entry containing one as a component sequence is refused at declaration,
+    /// at admission, and by the backend's canonical-identity check. An embedder
+    /// adds its own; dropping a default needs `replace = true`.
+    /// `#[serde(default)]` so configs written before this field keep parsing.
+    #[serde(default = "default_harness_private_markers")]
+    pub harness_private_markers: PathList,
     /// Execute allow-list: the dynamic loader files only (`LOADER_PATHS`).
     pub loader_paths: PathList,
     /// Loopback identifiers for the net axis (`LOOPBACK_HOSTS`).
@@ -197,6 +297,26 @@ pub struct SandboxPolicy {
     pub landlock_net_abi_floor: u32,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl SandboxPolicy {
+    /// The launcher flags of every enabled AppContainer host-device ACE opt-in
+    /// (#408), in launcher order. Empty by default.
+    #[must_use]
+    pub fn appcontainer_device_ace_flags(&self) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if self.appcontainer_nul_device_ace {
+            flags.push("--nul-device-ace");
+        }
+        if self.appcontainer_mount_manager_ace {
+            flags.push("--mount-manager-ace");
+        }
+        flags
+    }
+}
+
 /// The `device_sink_paths` default: the null/zero/full discard devices —
 /// every write to them is a no-op (or ENOSPC by contract, for `/dev/full`),
 /// so granting fresh opens carries no authority. Deliberately excludes
@@ -205,6 +325,12 @@ pub struct SandboxPolicy {
 /// resolve to arbitrary files and would widen the grant).
 fn default_device_sink_paths() -> PathList {
     PathList::from_defaults(&["/dev/null", "/dev/zero", "/dev/full"])
+}
+
+/// The `harness_private_markers` default: the harness's OCAP store, key
+/// material, and credential stores.
+pub(crate) fn default_harness_private_markers() -> PathList {
+    PathList::from_defaults(&[".newt", ".ssh", ".gnupg", ".aws", ".config/gh"])
 }
 
 impl Default for SandboxPolicy {
@@ -224,6 +350,9 @@ impl Default for SandboxPolicy {
             "/opt",
             "/private/etc",
             "/private/var/db/dyld",
+            // /etc/localtime and /usr/share/zoneinfo resolve into this
+            // OS-owned database on macOS. TZ never adds arbitrary read roots.
+            "/private/var/db/timezone",
             "/dev",
         ];
         #[cfg(not(target_os = "macos"))]
@@ -254,8 +383,14 @@ impl Default for SandboxPolicy {
         Self {
             backends: BackendToggles::default(),
             child_network: ChildNetworkPolicy::default(),
+            appcontainer_launcher_path: None,
+            appcontainer_nul_device_ace: false,
+            appcontainer_mount_manager_ace: false,
+            seatbelt_trust_admin_writable_xcode: false,
+            named_root_protected_roots: None,
             base_read_paths: PathList::from_defaults(base_read),
             device_sink_paths: default_device_sink_paths(),
+            harness_private_markers: default_harness_private_markers(),
             bin_read_paths: PathList::from_defaults(&[
                 "/usr/bin",
                 "/bin",
@@ -620,6 +755,20 @@ impl Default for VmPolicy {
     }
 }
 
+/// Which shell engine a host builds for its `shell` tool (`[bridle.shell]`,
+/// #495). Mechanism, not authority: every engine runs under the same grant.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellPolicy {
+    /// The engine token: `safe-subset`, `host`, `brush`, or one of their
+    /// aliases. Unset keeps the host's own default rule. Core does not
+    /// interpret it; the shell crate's `ShellEngine` parses it, and a host
+    /// refuses to start on a token it does not know or an engine it was not
+    /// built with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+}
+
 /// The complete, layered bridle configuration (mechanism). Every field defaults to
 /// today's behavior; see the module docs for the authority-vs-mechanism split.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,6 +788,8 @@ pub struct BridleConfig {
     pub net: NetPolicy,
     /// Shell + proxy limits.
     pub limits: LimitsPolicy,
+    /// Shell engine selection.
+    pub shell: ShellPolicy,
     /// Web-fetch limits.
     pub web: WebPolicy,
     /// Micro-VM / jail parameters.
@@ -698,7 +849,9 @@ mod tests {
     #[test]
     fn gate_policy_defaults_match_constants() {
         let g = GatePolicy::default();
-        assert_eq!(g.default_strength_floor, AxisEnforcement::Advisory);
+        assert_eq!(g.default_strength_floor, crate::EnforcementFloor::DEFAULT);
+        assert_eq!(g.default_strength_floor.exec(), AxisEnforcement::Advisory);
+        assert_eq!(g.default_strength_floor.net(), AxisEnforcement::Advisory);
         assert_eq!(g.max_freshness_window, 4096);
         // The human-gesture axis floor (ADR 0018 R6) defaults ON: the human leash
         // is Passkey unless deliberately lowered — Autonomous is never by omission.
@@ -734,10 +887,140 @@ mod tests {
     }
 
     #[test]
+    fn private_build_round_trips_as_its_tag() {
+        let sandbox = SandboxPolicy {
+            child_network: ChildNetworkPolicy::PrivateBuild,
+            ..SandboxPolicy::default()
+        };
+        let json = serde_json::to_value(&sandbox).unwrap();
+        assert_eq!(json["child_network"], "private-build");
+        assert_eq!(
+            serde_json::from_value::<SandboxPolicy>(json).unwrap(),
+            sandbox
+        );
+    }
+
+    #[test]
+    fn appcontainer_launcher_path_is_explicit_mechanism_config() {
+        assert_eq!(SandboxPolicy::default().appcontainer_launcher_path, None);
+        let policy = SandboxPolicy {
+            appcontainer_launcher_path: Some(
+                "C:\\Program Files\\Agent Bridle\\agent-bridle-aclaunch.exe".to_string(),
+            ),
+            ..SandboxPolicy::default()
+        };
+
+        let json = serde_json::to_value(&policy).unwrap();
+        assert_eq!(
+            json["appcontainer_launcher_path"],
+            "C:\\Program Files\\Agent Bridle\\agent-bridle-aclaunch.exe"
+        );
+        let policy: SandboxPolicy = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            policy.appcontainer_launcher_path.as_deref(),
+            Some("C:\\Program Files\\Agent Bridle\\agent-bridle-aclaunch.exe")
+        );
+    }
+
+    #[test]
+    fn appcontainer_nul_device_ace_is_explicit_opt_in_mechanism_config() {
+        assert!(
+            !SandboxPolicy::default().appcontainer_nul_device_ace,
+            "the host NUL-device DACL widening must default off"
+        );
+        let policy = SandboxPolicy {
+            appcontainer_nul_device_ace: true,
+            ..SandboxPolicy::default()
+        };
+
+        let json = serde_json::to_value(&policy).unwrap();
+        assert_eq!(json["appcontainer_nul_device_ace"], true);
+        let policy: SandboxPolicy = serde_json::from_value(json).unwrap();
+        assert!(policy.appcontainer_nul_device_ace);
+    }
+
+    #[test]
+    fn appcontainer_mount_manager_ace_is_a_separate_explicit_opt_in() {
+        let default = SandboxPolicy::default();
+        assert!(!default.appcontainer_mount_manager_ace);
+        assert!(default.appcontainer_device_ace_flags().is_empty());
+        let json = serde_json::to_value(&default).unwrap();
+        assert!(
+            json.get("appcontainer_mount_manager_ace").is_none(),
+            "default-off must not change the serialized policy"
+        );
+
+        let policy = SandboxPolicy {
+            appcontainer_mount_manager_ace: true,
+            ..SandboxPolicy::default()
+        };
+        assert_eq!(
+            policy.appcontainer_device_ace_flags(),
+            ["--mount-manager-ace"],
+            "the mount-manager opt-in must not imply the NUL opt-in"
+        );
+        let json = serde_json::to_value(&policy).unwrap();
+        assert_eq!(json["appcontainer_mount_manager_ace"], true);
+        let policy: SandboxPolicy = serde_json::from_value(json).unwrap();
+        assert!(policy.appcontainer_mount_manager_ace);
+
+        let both = SandboxPolicy {
+            appcontainer_nul_device_ace: true,
+            ..policy
+        };
+        assert_eq!(
+            both.appcontainer_device_ace_flags(),
+            ["--nul-device-ace", "--mount-manager-ace"]
+        );
+    }
+
+    #[test]
     fn net_policy_defaults_to_deny_with_no_rules() {
         let n = NetPolicy::default();
         assert_eq!(n.default, NetDefault::Deny);
         assert!(n.rules.is_empty(), "empty rules ⇒ pure exact-host behavior");
+    }
+
+    /// #495: the gate floor is a per-axis `{exec, net}` table. A scalar (the
+    /// form the field had while nothing read it) and a smuggled filesystem
+    /// axis are both hard errors, never a silent default.
+    #[test]
+    fn gate_floor_is_per_axis_and_a_scalar_is_refused() {
+        let floor = |value: serde_json::Value| {
+            let mut json = serde_json::to_value(GatePolicy::default()).unwrap();
+            json["default_strength_floor"] = value;
+            serde_json::from_value::<GatePolicy>(json)
+        };
+        let raised = floor(serde_json::json!({"exec": "interceptor", "net": "kernel"})).unwrap();
+        assert_eq!(
+            raised.default_strength_floor.exec(),
+            AxisEnforcement::Interceptor
+        );
+        assert_eq!(raised.default_strength_floor.net(), AxisEnforcement::Kernel);
+        assert_eq!(
+            raised.default_strength_floor.fs_write(),
+            AxisEnforcement::Kernel,
+            "the filesystem floor is pinned, not configured"
+        );
+        assert!(
+            floor(serde_json::json!("kernel")).is_err(),
+            "a scalar is refused"
+        );
+        assert!(
+            floor(serde_json::json!({"exec": "kernel", "net": "kernel", "fs_write": "advisory"}))
+                .is_err(),
+            "a filesystem axis is not configurable"
+        );
+    }
+
+    /// #495: `[bridle.shell] engine` is carried as a token and defaults to unset.
+    #[test]
+    fn shell_engine_token_defaults_to_unset_and_round_trips() {
+        assert_eq!(BridleConfig::default().shell.engine, None);
+        let mut json = serde_json::to_value(BridleConfig::default()).unwrap();
+        json["shell"] = serde_json::json!({"engine": "safe-subset"});
+        let cfg: BridleConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.shell.engine.as_deref(), Some("safe-subset"));
     }
 
     // ── Anti-drift: defaults must equal the source constants byte-for-byte, so
@@ -748,7 +1031,7 @@ mod tests {
         let g = GatePolicy::default();
         assert_eq!(
             g.default_strength_floor,
-            crate::gate::DEFAULT_STRENGTH_FLOOR
+            crate::EnforcementFloor::from_scalar(crate::gate::DEFAULT_STRENGTH_FLOOR)
         );
         assert_eq!(g.max_freshness_window, crate::gate::MAX_FRESHNESS_WINDOW);
     }
@@ -759,6 +1042,24 @@ mod tests {
             SandboxPolicy::default().loopback_hosts,
             to_vec(crate::sandbox::LOOPBACK_HOSTS)
         );
+    }
+
+    /// #500: the harness-private marker default pins today's five markers, and
+    /// a config written before the field existed still parses to it.
+    #[test]
+    fn harness_private_markers_default_is_todays_five_and_old_configs_parse() {
+        let d = SandboxPolicy::default();
+        assert_eq!(
+            d.harness_private_markers.resolve(),
+            to_vec(&[".newt", ".ssh", ".gnupg", ".aws", ".config/gh"]),
+            "harness-private marker drift"
+        );
+        let mut old = serde_json::to_value(&d).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("harness_private_markers");
+        let parsed: SandboxPolicy = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.harness_private_markers, d.harness_private_markers);
     }
 
     #[test]
@@ -783,6 +1084,7 @@ mod tests {
             "/opt",
             "/private/etc",
             "/private/var/db/dyld",
+            "/private/var/db/timezone",
             "/dev",
         ]);
         #[cfg(not(target_os = "macos"))]
@@ -861,3 +1163,5 @@ mod tests {
         }
     }
 }
+
+// Model: gpt-6-astra | Harness: Codex 0.153.4 | Operator: Shawn Hartsock | Time: 22:29 UTC | Date: 2026-09-12

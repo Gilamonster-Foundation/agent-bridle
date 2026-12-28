@@ -23,8 +23,9 @@ confused-deputy gap (an LLM picking tool arguments while holding full ambient
 authority) is closed **structurally**, not by prompt hygiene:
 
 - A `ToolContext` is a **mint-token**: its fields are private and it is
-  constructible *only* inside `Gate::authorize`. A `Tool` cannot run without one,
-  so the only path to running a tool runs through the leash.
+  constructible *only* inside the `Gate`: by `Gate::authorize`, `Gate::evaluate`
+  or `Gate::authorize_with_discharge`. A `Tool` cannot run without one, so the
+  only path to running a tool runs through the leash.
 - Effective authority is `granted.meet(tool.required())` — provably
   non-amplifying (the lattice law is property-tested upstream).
 
@@ -102,6 +103,15 @@ construction-time selection. It is a capability probe, not a security override.
 On unsupported targets (currently including Windows), Brush fails closed and
 the facade registry advertises the safe-subset `ShellTool` instead.
 
+On Linux a worker without extra read resources starts from the running image.
+Installing an update while a session is open leaves that session on the same
+version. Restart the host to use the new binary.
+
+A host can configure `BrushShellTool::with_build_profile` to reserve build
+access for selected programs. Both Brush and the safe-subset engine support
+`with_git_commit_guard` for hosts that route commits through a broker. See the
+[shell configuration](agent-bridle-tool-shell/README.md#builds-and-commits).
+
 If a host approves a command based on a prospective enforcement check, it
 should use `Registry::dispatch_with_strength_floor(...)` for the actual call.
 That stamps the approved minimum into the minted context and its trusted-worker
@@ -129,7 +139,9 @@ enable `shell`; that engine accepts `program` + `args` as well as its restricted
 
 | Crate | Purpose | Heavy deps |
 |---|---|---|
-| `agent-bridle-core` | `Tool` trait, `Registry`, `Gate`, `Caveats` re-export, `Sandbox` trait, result envelope | none beyond `anyhow`, `serde`, `serde_json`, `async-trait`, `agent-mesh-protocol` |
+| `agent-bridle-core` | Tools, grants, policy files and sandbox selection | TOML for policy files. Tokio is optional. |
+| `agent-bridle-config` | Load settings from files, the environment and the host API | Shares the TOML parser with core and MCP |
+| `agent-bridle-fdguard` | Native descriptor handling and Linux process supervision | Platform bindings |
 | `agent-bridle-tool-shell` | carried Brush shell + coreutils by default; optional argv + safe-subset and host-shell engines | brush (default facade), tokio |
 | `agent-bridle-tool-web` | confined `web_fetch` (the `net` enforcer), `web` feature | reqwest+rustls, dom_smoothie, htmd, hickory-resolver, url, tokio |
 | `agent-bridle` | facade re-exporting a ready-to-use registry | — |
@@ -143,15 +155,17 @@ speaks newline-delimited JSON-RPC 2.0 and handles `initialize`, `tools/list`,
 `tools/call`, and `shutdown`/`exit`.
 
 ```bash
-# Build the release-equivalent binary: carried Brush/coreutils plus the native
-# Landlock, Seatbelt, or AppContainer backend selected for the target OS.
-cargo build -p agent-bridle-mcp --release --features os-sandbox
+# Build the release binary: carried Brush/coreutils plus the native Landlock,
+# Seatbelt, or AppContainer backend selected for the target OS (the default
+# feature set).
+cargo build -p agent-bridle-mcp --release
 # Binary: target/release/agent-bridle-mcp  (reads/writes JSON-RPC on stdio)
 ```
 
-A plain default build still carries the worker-local L2 shell interceptor, but
-does not compile a native L3 backend. Use `os-sandbox` for production
-confinement, or select one of the per-OS features directly.
+The default build carries the worker-local L2 shell interceptor and compiles
+the native L3 backends (`os-sandbox`). A build without a backend refuses every
+fs-restricted grant. The shell engine and the confinement floor are set in the
+`[bridle]` table of the config file; see the `agent-bridle-mcp` README.
 
 ### Wiring it into an MCP client
 
@@ -326,32 +340,16 @@ The fetch to `example.com` returns markdown; the cloud-metadata SSRF probe to
 `169.254.169.254` is **denied** by the host allowlist (and would be SSRF-blocked
 even under `net: "all"`).
 
-## Status
+## Documents
 
-This is **P0** plus the **MCP frontend** (DESIGN §4 frontend 2): the core leash,
-a confined carried Brush shell (with the argv + safe-subset alternative), and
-an `agent-bridle-mcp` stdio JSON-RPC server, with tests proving the leash
-*denies* out-of-scope exec, exhausted budgets, generation mismatch, and
-path-escape (`..` / symlink) attempts — including a through-MCP integration test
-that drives the real binary over stdio and proves an out-of-scope `tools/call`
-is denied across the protocol boundary.
-
-The **`net` enforcer** (`agent-bridle-tool-web`, `web` feature) is also landed:
-a confined `web_fetch` whose host allowlist, SSRF IP screen, per-redirect
-re-check, and DNS-rebinding IP pin are unit-tested in isolation and exercised
-end-to-end against a localhost mock server (a disallowed host, a private/loopback
-address, and a redirect to a disallowed host are all proven *denied*).
-
-Landlock `fs_write`/`fs_read` kernel enforcement is landed on Linux, along with
-direct-exec narrowing (still honestly reported `Interceptor` because of the
-loader trampoline) and deny-all TCP on ABI-v4 kernels. On macOS, Seatbelt
-kernel-confines both filesystem axes, restricted exec, and deny-all or
-loopback-only network scopes. On Windows, the wired AppContainer launcher
-confines filesystem paths, deny-all or loopback-only network scopes, and exec
-deny-all; non-empty exec allowlists remain `Interceptor`. General remote-host
-network allowlists retain their documented proxy/advisory posture. Stronger
-Linux exec identity, the Python sidecar/tools-dir pillar, browse,
-`web_search`, and scm tools remain later phases (see `docs/DESIGN.md` §12).
+| | |
+|---|---|
+| [`docs/DESIGN.md`](docs/DESIGN.md) | the design blueprint — thesis, invariants, crate layout, phase plan |
+| [`docs/status.md`](docs/status.md) | what has landed on each platform, and what remains |
+| [`AGENTS.md`](AGENTS.md) | operating rules for agents and contributors working in this repo |
+| [`SECURITY.md`](SECURITY.md) | security policy, vulnerability reporting, L3 host hardening |
+| [`docs/security/`](docs/security) | per-platform enforcement evidence and the OCAP deviation register |
+| [`docs/adr/`](docs/adr) | architecture decision records |
 
 ## License
 
@@ -359,3 +357,5 @@ Apache-2.0 (see [`LICENSE`](LICENSE)). The carried Brush dependencies are MIT;
 their notices are carried in [`NOTICE`](NOTICE).
 
 [`agent_mesh_protocol::Caveats`]: https://crates.io/crates/agent-mesh-protocol
+
+Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 11:53 EST | Date: 2026-12-27

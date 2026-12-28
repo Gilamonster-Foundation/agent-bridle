@@ -2,18 +2,18 @@
 //!
 //! Per **ADR 0005** the object-capability *boundary* is L3 (kernel) and this
 //! crate supplies complementary L2 engines. The lean [`ShellTool`] is an
-//! **exec funnel**: it parses each request itself ([`crate::parse`]), accepts
+//! **exec funnel**: it parses each request itself (its own `parse` module), accepts
 //! argv form (`program` + `args`) or a restricted free-form `cmd`, checks the
 //! `exec`/`fs` leash, spawns directly, and refuses dynamic constructs by
 //! design (command substitution `$(...)`, arithmetic expansion `$((...))`,
-//! backticks, and subshells). [`BrushShellTool`] instead carries full Brush
-//! grammar in a dedicated worker; its interceptor gates the worker's own
-//! external spawns and opens. When effective caveats engage an available
-//! Landlock, Seatbelt, or AppContainer backend, the worker/process tree
-//! inherits that L3 boundary; otherwise the run honestly reports
-//! [`agent_bridle_core::SandboxKind::None`] (I9). Coverage is per-axis and
-//! scope-shaped: inspect the result's enforcement report rather than inferring
-//! every guarantee from the coarse sandbox kind.
+//! backticks, and subshells). `BrushShellTool` (behind the `brush` feature)
+//! instead carries full Brush grammar in a dedicated worker; its static
+//! policies gate the worker's own external spawns and opens. When effective
+//! caveats engage an available Landlock, Seatbelt, or AppContainer backend,
+//! the worker/process tree inherits that L3 boundary; otherwise the run
+//! honestly reports [`agent_bridle_core::SandboxKind::None`] (I9). Coverage is
+//! per-axis and scope-shaped: inspect the result's enforcement report rather
+//! than inferring every guarantee from the coarse sandbox kind.
 //!
 //! The engine (agent-bridle#34 Track A + #45): a sequence of pipelines joined by
 //! `&&`/`||`/`;` (short-circuit semantics), each pipeline simple commands with
@@ -25,10 +25,48 @@
 //! The process spawning is behind a `Spawner` seam (mocked in unit tests; real
 //! path in `tests/real_spawn.rs`). Brush is the carried full-grammar alternative
 //! behind the same construction-time registry seam.
+//!
+//! With `brush` enabled, Linux and macOS export `BrokerClient` for helpers
+//! with an explicitly delegated Unix socket. The host callback contracts are
+//! available with `brush`. Linux Brush workers can use a host command broker. The server
+//! accepts process-attributed requests on Linux and refuses them on macOS.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+/// Supply portable `which` without depending on an external utility. Lookup uses
+/// the selected POSIX shell's own `command -v`, including its current PATH.
+/// Apply only at a POSIX interpreter boundary, after inspecting the user command.
+/// The prelude shares the first source line and adds no lines. Each shell keeps
+/// its own line-number conventions. Reported diagnostic columns on the first line
+/// include the prefix (`with_posix_command_discovery("").len()` bytes); columns on
+/// subsequent lines are unchanged.
+pub fn with_posix_command_discovery(command: &str) -> String {
+    format!("which() {{ command -v -- \"$@\"; }}; {command}")
+}
+
+#[cfg(all(feature = "brush", any(test, target_os = "linux", target_os = "macos")))]
+mod broker_codec;
+#[cfg(all(feature = "brush", any(target_os = "linux", target_os = "macos")))]
+mod broker_runtime;
+#[cfg(all(feature = "brush", any(target_os = "linux", target_os = "macos")))]
+mod broker_transport;
+#[cfg(feature = "brush")]
+mod command_broker;
+#[cfg(all(feature = "brush", any(target_os = "linux", target_os = "macos")))]
+pub use broker_transport::BrokerClient;
+#[cfg(feature = "brush")]
+pub use command_broker::{
+    BrokerCommand, BrokerControl, BrokerPeer, BrokerProcess, BrokerSession, CommandBroker,
+    PreparedBrokerCommand,
+};
+
+#[cfg(feature = "brush")]
+mod brush_protocol;
+#[cfg(feature = "brush")]
+mod build_profile;
+#[cfg(feature = "brush")]
+pub use build_profile::BuildProfile;
 #[cfg(feature = "brush")]
 mod brush_shell;
 #[cfg(feature = "brush")]
@@ -37,6 +75,10 @@ mod brush_worker;
 mod caveat_interceptor;
 #[cfg(feature = "brush")]
 mod coreutils_dispatch;
+#[cfg(feature = "brush")]
+mod named_host_root;
+#[cfg(feature = "brush")]
+mod named_host_root_execution;
 #[cfg(all(feature = "brush", any(target_os = "linux", target_os = "macos")))]
 mod private_control;
 #[cfg(all(feature = "brush", not(any(target_os = "linux", target_os = "macos"))))]
@@ -56,6 +98,8 @@ mod private_control {
         Err("authenticated carried dispatch is unavailable on this platform".to_string())
     }
 }
+#[cfg(any(feature = "brush", feature = "shell"))]
+mod git_commit;
 #[cfg(feature = "host-shell")]
 mod host_shell;
 #[cfg(feature = "brush")]
@@ -69,10 +113,52 @@ pub(crate) use agent_bridle_core::net_proxy;
 mod output_observer;
 #[cfg(feature = "shell")]
 mod parse;
+#[cfg(any(feature = "shell", feature = "host-shell", feature = "brush"))]
+mod request;
+mod shell_engine;
+pub use shell_engine::{Cell, Check, Operation, Origin, ShellEngine, ShellOptions};
 #[cfg(feature = "shell")]
 mod shell_tool;
+#[cfg(any(feature = "shell", feature = "host-shell"))]
+mod supervisor;
+
+#[cfg(test)]
+thread_local! {
+    // Test-only: how many times `kill_child_tree` has been called on this
+    // thread, so a test can prove no later cleanup signals by number.
+    static TREE_KILL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Stop the existing stage/worker process group before terminating its members.
+/// Killing a waited-on child first can wake a shell long enough to run its next
+/// command before the group's kill reaches it. Callers retain their wait/reap
+/// handling; this does not reach descendants that leave the process group.
+#[cfg(any(feature = "shell", feature = "brush", feature = "host-shell"))]
+fn kill_child_tree(child: &mut agent_bridle_core::ConfinedProcess) {
+    #[cfg(test)]
+    TREE_KILL_COUNT.with(|count| count.set(count.get() + 1));
+    #[cfg(target_os = "linux")]
+    if child.private_relay().is_some() {
+        let _ = child.kill();
+        return;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::STOP);
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    // Preserve the direct-child fallback even if either group signal fails.
+    let _ = child.kill();
+}
 
 pub use output_observer::{ShellInvocationId, ShellOutputObserver, ShellOutputStream};
+
+/// Caller-owned resources retained by a shell's blocking execution owner.
+///
+/// A lease protects resource lifetime when the async waiter is dropped. It
+/// conveys no authority and does not itself add cancellation support to an
+/// engine; that engine's existing shutdown/timeout policy still applies.
+pub type ExecutionLease = std::sync::Arc<dyn Send + Sync>;
 #[cfg(feature = "shell")]
 pub use shell_tool::ShellTool;
 
@@ -83,14 +169,16 @@ pub use shell_tool::ShellTool;
 pub use host_shell::HostShellTool;
 
 /// The carried **brush** engine (agent-bridle#20 / Track 2): a bash-in-Rust
-/// shell run in a dedicated sandboxed worker. Its `CommandInterceptor` provides
-/// the worker-local L2 leash; when an effective native backend engages, the
+/// shell run in a dedicated sandboxed worker. Its static command and file-open
+/// filters provide the worker-local L2 leash; when a native backend engages, the
 /// worker and descendants inherit that L3 boundary. Opt-in via the `brush`
 /// feature; a construction-time alternative to [`ShellTool`] behind the ADR
-/// 0005 D2 seam, using the temporary `brush-ocap-*` fork
-/// (reubeno/brush#1184).
+/// 0005 D2 seam, using the `brush-ocap-*` fork based on the upstream static-filter
+/// design (reubeno/brush#1314).
 #[cfg(feature = "brush")]
 pub use brush_shell::BrushShellTool;
+#[cfg(feature = "brush")]
+pub use named_host_root::lower_named_host_root_command;
 
 /// Whether this target provides the kernel-authenticated private transport
 /// required by [`BrushShellTool`] and carried-coreutils re-exec.
@@ -105,8 +193,9 @@ pub const fn brush_private_control_supported() -> bool {
 }
 #[cfg(feature = "brush")]
 pub use shell_inspect::{
-    inspect_shell, DescendantExec, InspectedCommand, InspectedConstruct, InspectedRedirect,
-    RedirectOperation, ShellConstructKind, ShellInspection, ShellInspectionError,
+    inspect_shell, literal_shell_word, DescendantExec, InspectedCommand, InspectedConstruct,
+    InspectedRedirect, RedirectOperation, ShellConstructKind, ShellInspection,
+    ShellInspectionError,
 };
 
 /// Private Brush-worker dispatch. An embedder's binary calls
@@ -128,3 +217,5 @@ pub use coreutils_dispatch::{install_default_providers, register_shims};
 /// binary renders the JSON-lines stream as a live monitor.
 #[cfg(feature = "shell")]
 pub use net_proxy::{AuditSink, JsonlSink, NetAuditEvent, NetDecision, NetKind, NullSink};
+
+// Model: gpt-6-astra | Harness: Codex 0.153.4 | Operator: Shawn Hartsock | Time: 22:29 UTC | Date: 2026-09-12

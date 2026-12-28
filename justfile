@@ -4,12 +4,15 @@
 # .github/workflows/ci.yml. When editing the lint/format/test steps here,
 # update the push hook AND the CI workflow to match (HOOK PARITY rule).
 
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]
+
 # Default: list recipes.
 default:
     @just --list
 
 # Full local gate — fmt + clippy (zero warnings) + tests, across the feature
-# matrix. This is what the pre-push hook and CI both run.
+# matrix, plus the pre-push and publish-check regressions. The hook runs this
+# recipe. Linux CI runs its checks as separate steps.
 #
 # Landlock kernel-enforcement proofs (agent-bridle#74): a local run may
 # legitimately SKIP them when the kernel lacks Landlock. CI sets
@@ -23,6 +26,8 @@ default:
 # `seatbelt_impl` module only compiles on macOS, so run `just check` on a Mac to
 # exercise it.
 check:
+    bash scripts/test-pre-push-deletions.sh
+    bash scripts/test-publish-check.sh
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo clippy --workspace --all-targets --no-default-features -- -D warnings
@@ -50,6 +55,32 @@ check-formal:
     set -e
     ( cd formal && "$LAKE" build && "$LAKE" exe formalGate )
 
+# TLA+ authority-lifecycle gate + assurance-manifest validation. Model-checks
+# formal/tla/AuthorityLifecycle.tla (T1..T7): the faithful cfg must hold []Inv and
+# every bug cfg must yield a counterexample; then validates that every reference in
+# formal/assurance/manifest.toml resolves. Skips gracefully if tla2tools is absent.
+# The jar is CHECKSUM-PINNED (formal/tla/tla2tools-pin.txt) — security CI must not
+# run unpinned formal tooling.
+# HOOK PARITY: run by .githooks/pre-push and mirrored by the `tla` job in
+# .github/workflows/formal.yml.
+check-tla:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    JAR="${TLA2TOOLS_JAR:-$HOME/opt/tla2tools/tla2tools.jar}"
+    if [ ! -f "$JAR" ]; then
+        echo "tla2tools.jar not found — skipping TLA gate (see formal/tla/tla2tools-pin.txt)"; exit 0
+    fi
+    WANT="$(grep -oE 'sha256 = [0-9a-f]+' formal/tla/tla2tools-pin.txt | awk '{print $3}')"
+    GOT="$(sha256sum "$JAR" | cut -d' ' -f1)"
+    if [ "$WANT" != "$GOT" ]; then
+        echo "tla2tools.jar checksum mismatch (want $WANT, got $GOT) — refusing unpinned tooling"; exit 1
+    fi
+    set -e
+    ./formal/tla/run-authority-lifecycle.sh
+    ./formal/tla/run-posix-authority.sh
+    ./formal/assurance/validate.sh
+    ./formal/assurance/validate_selftest.sh
+
 # Tier-3 REFINEMENT gate (HEAVY — pulls the Aeneas Lean backend + mathlib).
 # Proves the Charon/Aeneas-EXTRACTED Rust of agent-bridle-ceremony satisfies the
 # Authority.lean laws (formal/refinement/). Deliberately NOT in the mandatory
@@ -69,32 +100,129 @@ check-refinement:
     set -e
     ( cd formal/refinement && ./setup.sh && "$LAKE" build )
 
+# Security-audit gate — the local mirror of .github/workflows/security-audit.yml
+# (#350): the checks that keep secrets and internal/operational specifics out of
+# this public repo. Fast (seconds), so the push hook runs it FIRST.
+#
+# The two bash linters always run — they need nothing but bash, so there is no
+# skip path. `gitleaks` skips when the binary is absent, and says so loudly: a
+# silent skip on a secret scan is exactly the fail-open this repo refuses
+# elsewhere. The hook is a fast pre-flight; the workflow remains the
+# authoritative gate, and it runs gitleaks unconditionally.
+#
+# HOOK PARITY: run by .githooks/pre-push, mirrored by the `security-audit` CI
+# workflow and by .pre-commit-config.yaml. When editing any of the four, update
+# the others.
+check-security:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo ">>> internal-specifics linter"
+    bash scripts/check-internal-specifics.sh
+    echo ">>> docs-accuracy guard"
+    bash scripts/check-docs-accuracy.sh
+    if command -v gitleaks >/dev/null 2>&1; then
+        echo ">>> gitleaks secret scan"
+        # CI runs `gitleaks dir .` on a CLEAN CHECKOUT — tracked files only. A dev
+        # tree also holds gitignored build output (`target/` is >1 GB), and
+        # compiled dependency metadata embeds sample PEM blocks: scanning `.`
+        # here reports ~17 findings in `libpkcs8`/`libhttpmock` .rmeta files that
+        # CI never sees and that can never be committed. Scanning a throwaway
+        # export of HEAD reproduces CI's input exactly instead of muting rules.
+        export_dir="$(mktemp -d)"
+        trap 'rm -rf "$export_dir"' EXIT
+        git archive HEAD | tar -x -C "$export_dir"
+        gitleaks dir "$export_dir" --config "$PWD/.gitleaks.toml" --redact --no-banner --verbose
+    else
+        echo "!! gitleaks NOT INSTALLED — secret scan SKIPPED LOCALLY."
+        echo "!! CI still enforces it and will fail the push if it finds anything."
+        echo "!! Install: https://github.com/gitleaks/gitleaks/releases (CI pins v8.30.1)"
+    fi
+
 # Windows AppContainer L3 backend checks — the local mirror of the `check-windows`
 # job in .github/workflows/ci.yml (and nightly-windows.yml). The `appcontainer_impl`
 # module and the `agent-bridle-aclaunch` launcher only compile on Windows, so this
 # skips gracefully on a non-Windows host (like py-test/cov-ci). BRIDLE_REQUIRE_APPCONTAINER
 # makes the fs/exec/net kernel proofs hard-FAIL if a container cannot be created,
-# matching the CI job (#74 parity).
+# matching the CI job (#74 parity). The #408 NUL-device test also runs here with
+# that boundary guard, but deliberately leaves native Git/elevation optional:
+# CI and nightly arm BRIDLE_REQUIRE_NATIVE_GIT and BRIDLE_REQUIRE_ELEVATED, while
+# a local noninteractive or non-admin Windows session reports its explicit skip.
 #
 # HOOK PARITY: run by .githooks/pre-push and mirrored by the `check-windows` CI job.
+[windows]
 check-windows:
-    #!/usr/bin/env bash
-    set -uo pipefail
-    case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*|Windows_NT) ;;
-        *) echo "not a Windows host — skipping check-windows (AppContainer backend is Windows-only)"; exit 0 ;;
-    esac
-    set -e
-    cargo clippy --workspace --exclude agent-bridle-py --all-targets --all-features -- -D warnings
-    cargo test -p agent-bridle-core --features windows-appcontainer
+    cargo clippy --workspace --exclude agent-bridle-py --all-targets --all-features -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    cargo test -p agent-bridle-core --features windows-appcontainer; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     # Windows has no authenticated Brush private transport in this release:
     # prove the facade selects safe-subset and direct Brush/carried use fails closed.
     # HOOK PARITY: mirrors the Windows private-control step in ci.yml.
-    cargo test -p agent-bridle --all-features default_shell_falls_back_to_safe_subset_when_private_control_is_unsupported
-    cargo test -p agent-bridle-tool-shell --features brush,carried-coreutils --test brush_real --test carried_coreutils
-    cargo test -p agent-bridle-aclaunch --bins
-    BRIDLE_REQUIRE_APPCONTAINER=1 cargo test -p agent-bridle-aclaunch --test kernel_proofs -- --test-threads=1
-    BRIDLE_REQUIRE_APPCONTAINER=1 cargo test -p agent-bridle-aclaunch --test net_proofs -- --test-threads=1
+    cargo test -p agent-bridle --all-features default_shell_falls_back_to_safe_subset_when_private_control_is_unsupported; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    cargo test -p agent-bridle-tool-shell --features brush,carried-coreutils --test brush_real --test carried_coreutils; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    cargo test -p agent-bridle-aclaunch --bins; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:BRIDLE_REQUIRE_APPCONTAINER='1'; cargo test -p agent-bridle-aclaunch --test kernel_proofs -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:BRIDLE_REQUIRE_APPCONTAINER='1'; cargo test -p agent-bridle-aclaunch --test net_proofs -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:BRIDLE_REQUIRE_APPCONTAINER='1'; cargo test -p agent-bridle-aclaunch --test handle_inheritance -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:BRIDLE_REQUIRE_APPCONTAINER='1'; cargo test -p agent-bridle-aclaunch --test fail_closed -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:BRIDLE_REQUIRE_APPCONTAINER='1'; cargo test -p agent-bridle-aclaunch --test fs_adversarial -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:BRIDLE_REQUIRE_APPCONTAINER='1'; cargo test -p agent-bridle-aclaunch --test descendants -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:BRIDLE_REQUIRE_APPCONTAINER='1'; cargo test -p agent-bridle-aclaunch --test local_deputy -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:BRIDLE_REQUIRE_APPCONTAINER='1'; cargo test -p agent-bridle-aclaunch --test nul_device_ace -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    cargo test -p agent-bridle-tool-shell --features windows-appcontainer --test windows_appcontainer_contract -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    cargo test -p agent-bridle-tool-shell --features windows-appcontainer --test unbridle; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+[unix]
+check-windows:
+    @echo "not a Windows host - skipping check-windows (AppContainer backend is Windows-only)"
+
+# Windows cross-COMPILE check (#367). `check-windows` above only does real work
+# ON a Windows host, so a Linux-only local gate is structurally blind to
+# Windows-only compile errors — and CI builds Windows with `-D warnings`, where
+# an orphaned import is a HARD error, not a lint.
+#
+# Not hypothetical: #366 passed the FULL local gate and then failed Windows CI
+# on `unused imports: SeekFrom and Seek`, left behind when the code using them
+# moved to another crate. The gate's silence was about its own coverage, not
+# about the code. (And the imports were load-bearing: had that move dropped the
+# Windows append emulation instead of relocating it, the same red would have
+# been silent `>>` TRUNCATION on Windows — data loss wearing an unused-import
+# costume.)
+#
+# This is NOT a substitute for the real Windows job: no tests run, no
+# AppContainer, and `-gnu` is not `-msvc`, so MSVC-specific breakage still
+# surfaces only in CI. It catches the compile-error class, in seconds, before
+# the push.
+#
+# HOOK PARITY: run by .githooks/pre-push; partial mirror (compile leg only) of
+# the `check-windows` job in .github/workflows/ci.yml.
+[unix]
+check-windows-cross:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    target=x86_64-pc-windows-gnu
+    if ! rustup target list --installed 2>/dev/null | grep -qx "$target"; then
+        echo "!! $target NOT INSTALLED — Windows cross-check SKIPPED locally."
+        echo "!! A Windows-only compile error will not surface until CI."
+        echo "!! Install once with: rustup target add $target"
+        exit 0
+    fi
+    RUSTFLAGS="-D warnings" cargo check --workspace --exclude agent-bridle-py \
+        --all-features --target "$target"
+
+# musl compile check: newt builds its binary for x86_64-unknown-linux-musl, and the
+# libc crate lacks `close_range` there, so fdguard once failed to compile on it.
+# HOOK PARITY: run by .githooks/pre-push; mirrored by the `check-musl` job in
+# .github/workflows/ci.yml.
+[unix]
+check-musl:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    target=x86_64-unknown-linux-musl
+    if ! rustup target list --installed 2>/dev/null | grep -qx "$target"; then
+        echo "!! $target NOT INSTALLED — musl check SKIPPED locally."
+        echo "!! Install once with: rustup target add $target"
+        exit 0
+    fi
+    RUSTFLAGS="-D warnings" cargo check -p agent-bridle-fdguard --target "$target"
 
 # Coverage gate. Uses cargo-llvm-cov if installed; skips gracefully otherwise
 # so the recipe never blocks a machine that lacks the tool. Also skips when
@@ -116,17 +244,39 @@ cov-ci:
     fi
     exit "$status"
 
-# Publishability gate for the externally-consumed crate (ADR 0008). Fails if a
-# change makes `agent-bridle-core` unpublishable — a git dependency, or a
-# path-only required dep with no version — which would silently strand
-# out-of-tree consumers (e.g. newt-agent). `--dry-run` never uploads;
-# `--allow-dirty` so it runs regardless of working-tree state.
-#
-# HOOK PARITY: this recipe is run by .githooks/pre-push AND mirrored by the
-# "Publishability gate" step in .github/workflows/ci.yml. When editing it,
-# update both.
+# Publishability gate for agent-bridle-core (ADR 0008). Keep the registry
+# dry-run and verify that both workspace tarballs compile together.
+# HOOK PARITY: .githooks/pre-push and the Linux step in .github/workflows/ci.yml
+# both run this recipe. The package jobs in ci.yml and release.yml restore a
+# Cargo cache whose default save filters omit fdguard's extracted sources.
+# A developer's persistent Cargo cache can retain them across worktree edits.
 publish-check:
-    cargo publish --dry-run --allow-dirty -p agent-bridle-core
+    #!/usr/bin/env bash
+    set -euo pipefail
+    workspace=$PWD
+    CDPATH='' cd -P -- "${TMPDIR:-/tmp}" >/dev/null
+    export TMPDIR=$PWD
+    run_dir=$(mktemp -d bridle-publish.XXXXXXXXXX)
+    # Stay in the parent so cleanup still addresses our directory if its
+    # caller-supplied path is renamed or a symlink is repointed during Cargo.
+    trap 'rm -rf -- "./$run_dir"' EXIT
+    # Cargo keys the fdguard extraction by the local registry's path. Isolate
+    # that path and the build outputs even if build.build-dir is configured.
+    export CARGO_TARGET_DIR="$TMPDIR/$run_dir/target"
+    export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+    workspace_cargo() (cd -- "$workspace" && cargo "$@")
+    err="$run_dir/publish.stderr"
+    status=0
+    workspace_cargo publish --dry-run --allow-dirty -p agent-bridle-core 2>"$err" || status=$?
+    cat "$err" >&2
+    # A lockstep bump can precede fdguard's release. The local registry
+    # supplies it for verification. Other publish errors still fail the gate.
+    if (( status != 0 )) && ! grep -qiE 'no matching package named|failed to select a version for the requirement' "$err"; then
+        exit "$status"
+    fi
+    # A successful registry dry-run can also use a previously published
+    # fdguard. Core's exact requirement selects the matching local tarball.
+    workspace_cargo package --allow-dirty --locked -p agent-bridle-fdguard -p agent-bridle-core
 
 # Build the PyO3 extension into an isolated throwaway venv and run the Python
 # (Pillar A) tests (#71) — the leash invariant from the language it's published
@@ -171,7 +321,7 @@ fmt:
 #     CARGO_REGISTRY_TOKEN="$(cat /path/to/your/token)" just publish-crates
 #
 # NOT PUBLISHED: `publish = false` internal packages (aclaunch ships inside the
-# Windows binary archive; config/jaild are host/deployment internals;
+# Windows binary archive; jaild is a host/deployment internal;
 # ceremony/gateway are non-public work). agent-bridle-py's PyO3 arm64 linker
 # issues keep it out of this crates.io path; publish its wheel via maturin.
 #
@@ -187,7 +337,7 @@ publish-crates:
     set -euo pipefail
     dry=""
     [ "${DRY_RUN:-0}" != "0" ] && dry="--dry-run"
-    for crate in agent-bridle-core agent-bridle-tool-shell agent-bridle-tool-web agent-bridle agent-bridle-mcp; do
+    for crate in agent-bridle-fdguard agent-bridle-core agent-bridle-config agent-bridle-tool-shell agent-bridle-tool-web agent-bridle agent-bridle-mcp; do
         echo ">>> cargo publish -p ${crate} ${dry}"
         cargo publish -p "${crate}" ${dry}
     done

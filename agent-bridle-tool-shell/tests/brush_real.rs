@@ -3,7 +3,7 @@
 //! Proves the engine's whole thesis: it runs a **dynamic construct the
 //! safe-subset engine refuses** (`$(...)`) inside its dedicated worker, AND —
 //! unlike the sandbox-host engine, which refuses a restricted `exec` grant — it
-//! **confines** a restricted `exec` grant there via the `CommandInterceptor`,
+//! **confines** a restricted `exec` grant there via the static command and file-open filters,
 //! denying an out-of-scope command (structured `denied:true`) while it never
 //! runs.
 //!
@@ -26,6 +26,14 @@ use agent_bridle_tool_shell::{
     BrushShellTool, ShellInvocationId, ShellOutputObserver, ShellOutputStream,
 };
 
+#[cfg(unix)]
+#[path = "support/posix_discovery.rs"]
+mod posix_discovery;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "support/broker_round_trip.rs"]
+mod broker_round_trip;
+
 fn tool() -> BrushShellTool {
     BrushShellTool::new()
 }
@@ -36,6 +44,28 @@ fn selected(name: &str) -> bool {
         .filter(|arg| !arg.starts_with('-'))
         .collect();
     filters.is_empty() || filters.iter().any(|filter| name.contains(filter))
+}
+
+/// Decode the framed brush-worker terminal response from raw worker stdout.
+///
+/// The worker emits an 18-byte header (`ABES` magic, version, frame kind,
+/// little-endian sequence, little-endian payload length) followed by the JSON
+/// payload. Both authentication refusals exercised here are a single TERMINAL
+/// frame (kind 5) at sequence 0 carrying the structured `WorkerResponse`.
+fn decode_worker_terminal(stdout: &[u8]) -> serde_json::Value {
+    const HEADER_LEN: usize = 18;
+    assert!(
+        stdout.len() >= HEADER_LEN,
+        "worker stdout must hold at least one frame header: {stdout:?}"
+    );
+    assert_eq!(&stdout[..4], b"ABES", "frame magic: {stdout:?}");
+    assert_eq!(
+        stdout[5], 5,
+        "a refusal is a single TERMINAL frame: {stdout:?}"
+    );
+    let len = u32::from_le_bytes(stdout[14..18].try_into().expect("length field")) as usize;
+    let payload = &stdout[HEADER_LEN..HEADER_LEN + len];
+    serde_json::from_slice(payload).expect("structured worker terminal response")
 }
 
 fn run_case(name: &str, case: impl FnOnce()) {
@@ -63,12 +93,64 @@ fn main() {
     if let Some(code) = agent_bridle_tool_shell::maybe_dispatch() {
         std::process::exit(code);
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--broker-reply-fixture"))
+    {
+        broker_round_trip::helper();
+        return;
+    }
     run_platform();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_platform() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    run_async_case(
+        &runtime,
+        "broker_prepares_registers_and_replies",
+        broker_round_trip::exercise,
+    );
+    run_async_case(
+        &runtime,
+        "fast_exiting_command_reports_its_exit_code",
+        broker_round_trip::fast_exiting_command_reports_its_exit_code,
+    );
+    #[cfg(target_os = "macos")]
+    run_async_case(
+        &runtime,
+        "timeout_kills_a_suspended_command",
+        broker_round_trip::timeout_kills_a_suspended_command,
+    );
+    #[cfg(target_os = "macos")]
+    run_async_case(
+        &runtime,
+        "sh_launcher_requires_its_expected_image",
+        broker_round_trip::sh_launcher_requires_its_expected_image,
+    );
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    run_async_case(
+        &runtime,
+        "read_only_resources_declared",
+        broker_round_trip::read_only_resources_declared,
+    );
+    run_async_case(&runtime, "posix_command_discovery", || async {
+        posix_discovery::exercise(&tool()).await;
+    });
+    run_async_case(
+        &runtime,
+        "posix_discovery_does_not_authorize_execution",
+        posix_discovery_does_not_authorize_execution,
+    );
+    run_async_case(
+        &runtime,
+        "posix_discovery_preserves_line_numbers",
+        posix_discovery_preserves_line_numbers,
+    );
+    run_async_case(
+        &runtime,
+        "posix_discovery_preserves_error_line_numbers",
+        posix_discovery_preserves_error_line_numbers,
+    );
     #[cfg(not(feature = "carried-coreutils"))]
     run_async_case(
         &runtime,
@@ -89,16 +171,79 @@ fn run_platform() {
         "output_observer_matches_the_brush_envelope",
         output_observer_matches_the_brush_envelope,
     );
+    run_async_case(
+        &runtime,
+        "real_worker_delivers_line_one_before_the_command_can_exit",
+        real_worker_delivers_line_one_before_the_command_can_exit,
+    );
     #[cfg(unix)]
     run_async_case(
         &runtime,
         "stderr_observer_and_brush_envelope_apply_the_output_cap",
         stderr_observer_and_brush_envelope_apply_the_output_cap,
     );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "brush_loader_hook_env_vars_are_fenced_out",
+        brush_loader_hook_env_vars_are_fenced_out,
+    );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "brush_honors_timeout_secs",
+        brush_honors_timeout_secs,
+    );
     run_async_case(
         &runtime,
         "full_access_runs_dynamic_construct_and_captures",
         full_access_runs_dynamic_construct_and_captures,
+    );
+    run_async_case(
+        &runtime,
+        "static_words_match_real_brush_argv",
+        static_words_match_real_brush_argv,
+    );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "delimiter_quotes_keep_the_plain_word_boundary",
+        delimiter_quotes_keep_the_plain_word_boundary,
+    );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "heredoc_projection_matches_real_brush",
+        heredoc_projection_matches_real_brush,
+    );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "quoted_braces_in_a_default_value_remain_literal",
+        quoted_braces_in_a_default_value_remain_literal,
+    );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "brace_reassembly_is_refused_before_brush_runs_it",
+        brace_reassembly_is_refused_before_brush_runs_it,
+    );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "nested_operand_expansion_runs_in_real_brush",
+        nested_operand_expansion_runs_in_real_brush,
+    );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "assignment_index_inspection_survives_worker_updates",
+        assignment_index_inspection_survives_worker_updates,
+    );
+    run_async_case(
+        &runtime,
+        "literal_shell_words_match_real_brush_argv",
+        literal_shell_words_match_real_brush_argv,
     );
     #[cfg(unix)]
     run_async_case(
@@ -111,6 +256,34 @@ fn run_platform() {
         "restricted_exec_denies_out_of_scope_command_in_worker",
         restricted_exec_denies_out_of_scope_command_in_worker,
     );
+    #[cfg(feature = "carried-coreutils")]
+    run_async_case(
+        &runtime,
+        "restricted_exec_refuses_a_carried_utility_in_worker",
+        restricted_exec_refuses_a_carried_utility_in_worker,
+    );
+    #[cfg(feature = "carried-coreutils")]
+    run_async_case(
+        &runtime,
+        "restricted_descriptor_argument_refuses_a_carried_utility_in_worker",
+        restricted_descriptor_argument_refuses_a_carried_utility_in_worker,
+    );
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    run_async_case(
+        &runtime,
+        "restricted_fs_write_denies_a_redirect_in_worker",
+        restricted_fs_write_denies_a_redirect_in_worker,
+    );
+    #[cfg(all(
+        target_os = "linux",
+        feature = "linux-landlock",
+        feature = "carried-coreutils"
+    ))]
+    run_async_case(
+        &runtime,
+        "restricted_cwd_refuses_a_carried_utility_by_name_in_worker",
+        restricted_cwd_refuses_a_carried_utility_by_name_in_worker,
+    );
     // The Brush production path installs the DenyDirect seccomp egress floor via
     // core's ConfinedCommand `Sandbox::apply` (same seam the safe-subset engine
     // uses). Only meaningful with the Landlock backend + a python3 probe.
@@ -119,6 +292,29 @@ fn run_platform() {
         &runtime,
         "brush_deny_direct_denies_a_childs_socket",
         brush_deny_direct_denies_a_childs_socket,
+    );
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    run_async_case(
+        &runtime,
+        "private_build_worker_runs_as_its_namespaces_payload",
+        private_build_worker_runs_as_its_namespaces_payload,
+    );
+    #[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+    run_async_case(
+        &runtime,
+        "fs_restricted_command_runs_under_landlock",
+        fs_restricted_command_runs_under_landlock,
+    );
+    // agent-bridle#416 round-3 / newt#2673 regression: the trusted-worker
+    // control channel is now an audited stdio shape (ADR 0015 E7), so a
+    // `net: none` BrushShellTool spawn resolves a real bound instead of
+    // `Unknown` and admits. (A host-allowlist config stays out of scope —
+    // see the test's own doc comment.)
+    #[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+    run_async_case(
+        &runtime,
+        "trusted_worker_net_none_runs_after_worker_control_audit",
+        trusted_worker_net_none_runs_after_worker_control_audit,
     );
     run_async_case(
         &runtime,
@@ -163,10 +359,26 @@ fn run_platform() {
         "timeout_kills_worker_descendants",
         timeout_kills_worker_descendants,
     );
+    #[cfg(unix)]
+    run_async_case(
+        &runtime,
+        "a_background_descendant_cannot_hang_or_falsify_normal_completion",
+        a_background_descendant_cannot_hang_or_falsify_normal_completion,
+    );
     run_async_case(
         &runtime,
         "env_seam_delivers_home_for_tilde_class_tooling",
         env_seam_delivers_home_for_tilde_class_tooling,
+    );
+    run_async_case(
+        &runtime,
+        "env_seam_vars_reach_a_real_spawned_childs_environment",
+        env_seam_vars_reach_a_real_spawned_childs_environment,
+    );
+    run_async_case(
+        &runtime,
+        "a_child_gets_the_seeded_path_and_the_seam_but_no_ambient_variable",
+        a_child_gets_the_seeded_path_and_the_seam_but_no_ambient_variable,
     );
 }
 
@@ -201,6 +413,7 @@ impl ShellOutputObserver for OutputRecorder {
             .lock()
             .expect("output recorder lock")
             .push((stream, chunk.to_vec()));
+        self.finished_cv.notify_all();
     }
 
     fn on_finish(&self, _invocation: ShellInvocationId) {
@@ -220,13 +433,54 @@ impl OutputRecorder {
             .collect()
     }
 
+    /// Bound the wait for the observer's asynchronous finish notification.
+    ///
+    /// This is a LIVENESS bound, not a latency assertion — the test asserts
+    /// that the observer finishes, never that it finishes quickly. It is
+    /// deliberately generous: output now reaches the observer as a stream of
+    /// per-chunk frames rather than one terminal blob, so a run makes many more
+    /// hops than it used to, and under `cargo llvm-cov` instrumentation on a
+    /// loaded machine the old two-second deadline expired while the run was
+    /// still healthy (agent-bridle#360: wall-clock failures under build
+    /// saturation are artifacts, not defects). A real hang still fails here,
+    /// just after a bound that load cannot cross.
     fn wait_finished(&self) {
+        const OBSERVER_FINISH_BOUND: Duration = Duration::from_secs(60);
         let finished = self.finished.lock().expect("finished lock");
         let (finished, _) = self
             .finished_cv
-            .wait_timeout_while(finished, Duration::from_secs(2), |finished| !*finished)
+            .wait_timeout_while(finished, OBSERVER_FINISH_BOUND, |finished| !*finished)
             .expect("finished condition variable");
-        assert!(*finished, "timed out waiting for observer finish");
+        assert!(
+            *finished,
+            "timed out waiting for observer finish after {OBSERVER_FINISH_BOUND:?}"
+        );
+    }
+
+    fn wait_for_bytes(&self, stream: ShellOutputStream, expected: &[u8], timeout: Duration) {
+        let chunks = self.chunks.lock().expect("output recorder lock");
+        let (chunks, _) = self
+            .finished_cv
+            .wait_timeout_while(chunks, timeout, |chunks| {
+                !chunks
+                    .iter()
+                    .filter(|(seen, _)| *seen == stream)
+                    .flat_map(|(_, chunk)| chunk.iter().copied())
+                    .collect::<Vec<_>>()
+                    .windows(expected.len())
+                    .any(|window| window == expected)
+            })
+            .expect("output condition variable");
+        let seen = chunks
+            .iter()
+            .filter(|(seen, _)| *seen == stream)
+            .flat_map(|(_, chunk)| chunk.iter().copied())
+            .collect::<Vec<_>>();
+        assert!(
+            seen.windows(expected.len())
+                .any(|window| window == expected),
+            "timed out waiting for live bytes {expected:?}; saw {seen:?}"
+        );
     }
 }
 
@@ -246,6 +500,329 @@ fn unique_temp(tag: &str) -> std::path::PathBuf {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+fn static_word_cases() -> [(&'static str, Option<&'static str>); 33] {
+    [
+        ("@(a|b)", None),
+        ("+(x)", None),
+        ("!(x)", None),
+        ("?(x)", None),
+        ("*(x)", None),
+        ("a@(b)", None),
+        ("!()", None),
+        ("{a}{b,c}", None),
+        ("{}{1..2}", None),
+        ("'{a}'{b,c}", None),
+        ("x{a}{,}", None),
+        ("{a}{b,c}{d}", None),
+        ("a=(b c)", None),
+        ("*", None),
+        ("x.*", None),
+        ("[", None),
+        ("{a,b}", None),
+        ("{1..2}", None),
+        ("literal", Some("literal")),
+        ("owner/r", Some("owner/r")),
+        ("done", Some("done")),
+        ("a=~/x", Some("a=~/x")),
+        ("{a}b{c}", Some("{a}b{c}")),
+        ("''", Some("")),
+        ("'two words'", Some("two words")),
+        ("'!(x)'", Some("!(x)")),
+        (r#""@(a|b)""#, Some("@(a|b)")),
+        (r"a\(b", Some("a(b")),
+        (r"@\(a\|b\)", Some("@(a|b)")),
+        ("'a=(b c)'", Some("a=(b c)")),
+        (r"a=\(b\ c\)", Some("a=(b c)")),
+        ("'*.rs'", Some("*.rs")),
+        ("résumé", Some("résumé")),
+    ]
+}
+
+/// Grounds the inspector's static-word promise in the real worker's expansion.
+/// The public find projection resolves each descendant argument through
+/// static_shell_word, so this needs no test-only classification API. The find
+/// source is inspected only; the worker runs a builtin argv-recording function.
+async fn static_words_match_real_brush_argv() {
+    use agent_bridle_tool_shell::inspect_shell;
+
+    let dir = unique_temp("static-words");
+    std::fs::create_dir(&dir).expect("create word-expansion fixture");
+    for name in ["a", "b", "x", "x.rs", "ab"] {
+        std::fs::write(dir.join(name), "").expect("write glob fixture");
+    }
+    let cases = [
+        ("@(a|b)", None),
+        ("+(x)", None),
+        ("!(x)", None),
+        ("?(x)", None),
+        ("*(x)", None),
+        ("a@(b)", None),
+        ("!()", None),
+        ("{a}{b,c}", None),
+        ("{}{1..2}", None),
+        ("'{a}'{b,c}", None),
+        ("x{a}{,}", None),
+        ("{a}{b,c}{d}", None),
+        ("a=(b c)", None),
+        ("*", None),
+        ("x.*", None),
+        ("[", None),
+        ("{a,b}", None),
+        ("{1..2}", None),
+        ("literal", Some("literal")),
+        ("owner/r", Some("owner/r")),
+        ("done", Some("done")),
+        ("a=~/x", Some("a=~/x")),
+        ("{a}b{c}", Some("{a}b{c}")),
+        ("''", Some("")),
+        ("'two words'", Some("two words")),
+        ("'!(x)'", Some("!(x)")),
+        (r#""@(a|b)""#, Some("@(a|b)")),
+        (r"a\(b", Some("a(b")),
+        (r"@\(a\|b\)", Some("@(a|b)")),
+        ("'a=(b c)'", Some("a=(b c)")),
+        (r"a=\(b\ c\)", Some("a=(b c)")),
+        ("'*.rs'", Some("*.rs")),
+        ("résumé", Some("résumé")),
+    ];
+    let mut mismatches = Vec::new();
+    for (source, expected) in cases {
+        let claim = inspect_shell(&format!("find . -exec word-probe {source} \\;"))
+            .ok()
+            .map(|inspection| {
+                let argv = &inspection.commands[0].descendant_execs[0].argv;
+                assert_eq!(argv.len(), 2, "one source word: {source:?}");
+                argv[1].clone()
+            });
+        let cmd =
+            format!("capture_argv() {{ printf '%s\\0' \"$#\" \"$@\"; }}; capture_argv {source}");
+        let out = tool()
+            .invoke(
+                serde_json::json!({ "cmd": cmd, "cwd": dir }),
+                &ctx(Caveats::top()),
+            )
+            .await
+            .expect("invoke word-expansion worker");
+        assert_eq!(out["exit_code"], 0, "word {source:?}: {out}");
+        let mut fields = out["stdout"].as_str().unwrap().split_terminator('\0');
+        let count: usize = fields.next().unwrap().parse().expect("argument count");
+        let actual: Vec<_> = fields.collect();
+        assert_eq!(actual.len(), count, "framed argv: {source:?}");
+        let agrees = claim.as_deref().is_none_or(|literal| actual == [literal]);
+        if !agrees || claim.as_deref() != expected {
+            mismatches.push(format!("{source:?}: static={claim:?}, Brush={actual:?}"));
+        }
+    }
+    std::fs::remove_dir_all(&dir).expect("remove word-expansion fixture");
+    eprintln!(
+        "static word differential: {} cases, {} mismatches",
+        cases.len(),
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Grounds the parameter-operand refusal in the real worker: Brush runs a
+/// prompt expansion nested in a default value, so the inspection, which
+/// returned no construct for it, must refuse it.
+#[cfg(unix)]
+async fn nested_operand_expansion_runs_in_real_brush() {
+    let source = r#"payload='$(printf ran)'; echo "${unset:-${payload@P}}""#;
+    agent_bridle_tool_shell::inspect_shell(source)
+        .expect_err("a prompt expansion nested in an operand must fail closed");
+    let out = tool()
+        .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
+        .await
+        .expect("invoke the nested operand expansion");
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["stdout"], "ran\n", "{out}");
+}
+
+/// The new worker preserves the quoted default literally. Keep the
+/// inspection decision independent of the parser version.
+#[cfg(unix)]
+async fn quoted_braces_in_a_default_value_remain_literal() {
+    let source = r#"echo "${unset:-"{$,}(printf ran)"}""#;
+    agent_bridle_tool_shell::inspect_shell(source)
+        .expect_err("a substitution assembled by brace expansion must fail closed");
+    let out = tool()
+        .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
+        .await
+        .expect("invoke the brace-assembled substitution");
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["stdout"], "{$,}(printf ran)\n", "{out}");
+}
+
+/// Each source runs in Brush only if the inspector approves it, as a caller
+/// that gates on inspection would run it, and none may leave its marker.
+/// Before this fix the inspector approved all eight and Brush ran the first
+/// six payloads. It brace-expands neither an assignment value nor a
+/// here-string, so the inspector approves the last two.
+#[cfg(unix)]
+async fn brace_reassembly_is_refused_before_brush_runs_it() {
+    let dir = unique_temp("brace-reassembly");
+    std::fs::create_dir(&dir).expect("create brace fixture");
+    let mut ran = Vec::new();
+    for source in [
+        "payload='$(touch M)'; echo ${{payload@P,y}}",
+        r#"echo "${unset:-"${(,x}touch M){}"}""#,
+        "payload='$(touch M)'; echo hi > /dev/null${{payload@P,y}}",
+        "payload='$(touch M)'; for v in {$,}{payload@P}; do :; done",
+        "payload='$(touch M)'; a=(${{payload@P,y}})",
+        "payload='$(touch M)'; a[{$,}{payload@P}]=1",
+        "payload='$(touch M)'; x=${{payload@P,y}}; echo \"$x\"",
+        "payload='$(touch M)'; read -r v <<< {$,}{payload@P}",
+    ] {
+        if agent_bridle_tool_shell::inspect_shell(source).is_ok() {
+            tool()
+                .invoke(
+                    serde_json::json!({ "cmd": source, "cwd": dir }),
+                    &ctx(Caveats::top()),
+                )
+                .await
+                .expect("invoke an approved source");
+        }
+        if std::fs::remove_file(dir.join("M")).is_ok() {
+            ran.push(source);
+        }
+    }
+    std::fs::remove_dir_all(&dir).expect("remove brace fixture");
+    assert!(
+        ran.is_empty(),
+        "approved, and Brush ran the payload: {ran:#?}"
+    );
+}
+
+/// The inspector rejects all six assignment indices. Record the pinned
+/// worker's behavior separately so a parser change cannot change that rule.
+#[cfg(unix)]
+async fn assignment_index_inspection_survives_worker_updates() {
+    let dir = unique_temp("assignment-index");
+    std::fs::create_dir(&dir).expect("create index fixture");
+    let (mut approved, mut inert) = (Vec::new(), Vec::new());
+    let literal_braces = [
+        "payload='$(touch M)'; a['{$,}{payload@P}']=1",
+        "x='{$,}(touch M)'; a[$x]=1",
+    ];
+    for source in literal_braces.into_iter().chain([
+        "a['$(touch M)']=1",
+        "x='$(touch M)'; a[$x]=1",
+        "mkdir 'x$(touch M)' && cd 'x$(touch M)' && a[~0]=1",
+        "shopt -s expand_aliases; alias e=; e a['$(touch M)']=1",
+    ]) {
+        if agent_bridle_tool_shell::inspect_shell(source).is_ok() {
+            approved.push(source);
+        }
+        tool()
+            .invoke(
+                serde_json::json!({ "cmd": source, "cwd": dir }),
+                &ctx(Caveats::top()),
+            )
+            .await
+            .expect("invoke the index assignment");
+        // The tilde row runs its payload in the directory it made.
+        let ran =
+            ["M", "x$(touch M)/M"].map(|marker| std::fs::remove_file(dir.join(marker)).is_ok());
+        if !ran.contains(&true) {
+            inert.push(source);
+        }
+    }
+    std::fs::remove_dir_all(&dir).expect("remove index fixture");
+    assert!(approved.is_empty(), "unexpected approval: {approved:#?}");
+    assert_eq!(inert, literal_braces);
+}
+
+/// Grounds the here-document projection in the real worker: a literal body
+/// reaches the command verbatim, and only an expanding body's substitution
+/// runs. The path form runs the external `/bin/cat`, as the stdin test does.
+#[cfg(unix)]
+async fn heredoc_projection_matches_real_brush() {
+    use agent_bridle_tool_shell::{inspect_shell, RedirectOperation};
+
+    for (source, operation, stdout) in [
+        (
+            "/bin/cat <<'EOF'\n$(printf ran)\nEOF\n",
+            RedirectOperation::LiteralHereDocument,
+            "$(printf ran)\n",
+        ),
+        (
+            "/bin/cat <<\"EOF\"\n$(printf ran)\nEOF\n",
+            RedirectOperation::LiteralHereDocument,
+            "$(printf ran)\n",
+        ),
+        (
+            "/bin/cat <<\\EOF\n$(printf ran)\nEOF\n",
+            RedirectOperation::LiteralHereDocument,
+            "$(printf ran)\n",
+        ),
+        (
+            "/bin/cat <<EOF\n$(printf ran)\nEOF\n",
+            RedirectOperation::HereDocument,
+            "ran\n",
+        ),
+        (
+            "/bin/cat <<-EOF\n\t$(printf ran)\n\tEOF\n",
+            RedirectOperation::HereDocument,
+            "ran\n",
+        ),
+    ] {
+        let inspection = inspect_shell(source).expect("inspect here-document");
+        assert_eq!(
+            inspection.commands[0].redirects[0].operation, operation,
+            "{source:?}"
+        );
+        assert_eq!(
+            inspection.constructs.len(),
+            usize::from(operation == RedirectOperation::HereDocument),
+            "{source:?}"
+        );
+        let out = tool()
+            .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
+            .await
+            .expect("invoke here-document worker");
+        assert_eq!(out["exit_code"], 0, "{source:?}: {out}");
+        assert_eq!(out["stdout"], stdout, "{source:?}: {out}");
+    }
+}
+
+/// Brush rc.2 and /bin/sh agree on these four bodies. The inspector
+/// still requires a plain tag independently of either runtime.
+#[cfg(unix)]
+async fn delimiter_quotes_keep_the_plain_word_boundary() {
+    for source in [
+        "/bin/cat <<\"a'b\"\na'b\nprintf hidden\nab\n",
+        "/bin/cat <<\"${EOF}\"\n${EOF}\nprintf hidden\nEOF\n",
+        "/bin/cat <<\r'EOF'\n\rEOF\nprintf hidden\nEOF\n",
+        "/bin/cat <<\"${<<'EOF' }\"\n${<<'EOF' }\nprintf hidden\nEOF\n",
+    ] {
+        let error = agent_bridle_tool_shell::inspect_shell(source).expect_err(source);
+        assert!(
+            error
+                .to_string()
+                .contains("is not a plain word, the only delimiter the inspector accepts"),
+            "{error}"
+        );
+        let posix = std::process::Command::new("/bin/sh")
+            .args(["-c", source])
+            .output()
+            .expect("run /bin/sh");
+        assert_eq!(
+            String::from_utf8_lossy(&posix.stdout),
+            "hidden",
+            "{source:?}"
+        );
+        let out = tool()
+            .invoke(serde_json::json!({ "cmd": source }), &ctx(Caveats::top()))
+            .await
+            .expect("invoke the delimiter");
+        assert_eq!(
+            out["stdout"].as_str(),
+            Some(std::str::from_utf8(&posix.stdout).unwrap()),
+            "{source:?}: {out}"
+        );
+    }
 }
 
 /// The private worker protocol belongs to `brush`, not `carried-coreutils`.
@@ -335,8 +912,7 @@ fn direct_worker_dispatch_cannot_mint_its_own_authority() {
         !stdout.contains("FORGED-WORKER-RAN"),
         "the forged request must not execute: {stdout:?}"
     );
-    let response: serde_json::Value =
-        serde_json::from_slice(&stdout_bytes).expect("structured worker refusal");
+    let response = decode_worker_terminal(&stdout_bytes);
     assert!(
         response["error"]
             .as_str()
@@ -402,8 +978,7 @@ sys.exit(p.returncode)
         "different-image private parent must be refused: stderr={:?}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let response: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("structured image-mismatch refusal");
+    let response = decode_worker_terminal(&out.stdout);
     assert!(
         response["error"]
             .as_str()
@@ -430,6 +1005,48 @@ async fn output_observer_matches_the_brush_envelope() {
     assert_eq!(out["stderr"], "brush-err");
 }
 
+/// Acceptance proof for the private worker transport: line 1 must cross the
+/// worker boundary while the command is still blocked on a gate that only this
+/// test can open. Observing both chunks after completion is insufficient.
+async fn real_worker_delivers_line_one_before_the_command_can_exit() {
+    let gate = unique_temp("live-stream-gate");
+    let _ = std::fs::remove_file(&gate);
+    let observer = Arc::new(OutputRecorder::default());
+    let command = format!(
+        "printf 'line 1\\n'; while [ ! -f '{}' ]; do sleep 0.05; done; printf 'line 2\\n'",
+        gate.display()
+    );
+    let tool = tool()
+        .with_timeout(Duration::from_secs(2))
+        .with_output_observer(observer.clone());
+    let cx = ctx(Caveats::top());
+    let invocation = tokio::spawn(async move {
+        tool.invoke(serde_json::json!({ "cmd": command }), &cx)
+            .await
+    });
+
+    observer.wait_for_bytes(
+        ShellOutputStream::Stdout,
+        b"line 1\n",
+        Duration::from_millis(500),
+    );
+    assert!(
+        !invocation.is_finished(),
+        "the invocation cannot finish while the child is waiting on the unopened gate"
+    );
+    assert!(!gate.exists(), "the command's wait gate is still closed");
+
+    std::fs::write(&gate, b"continue").expect("open command wait gate");
+    let out = invocation
+        .await
+        .expect("join Brush invocation")
+        .expect("complete Brush invocation");
+    let _ = std::fs::remove_file(&gate);
+    observer.wait_finished();
+    assert_eq!(out["exit_code"], 0, "the gated command completes: {out}");
+    assert_eq!(out["stdout"], "line 1\nline 2\n");
+}
+
 #[cfg(unix)]
 async fn stderr_observer_and_brush_envelope_apply_the_output_cap() {
     let observer = Arc::new(OutputRecorder::default());
@@ -451,6 +1068,8 @@ async fn stderr_observer_and_brush_envelope_apply_the_output_cap() {
         out["stderr"].as_str().expect("stderr string").as_bytes(),
         observed
     );
+    // #489: the dropped bytes must surface as a truncation flag.
+    assert_eq!(out["stderr_truncated"], true, "{out}");
 }
 
 /// Full-access: a `$(...)` command substitution — refused by the safe-subset
@@ -513,8 +1132,11 @@ async fn restricted_exec_denies_out_of_scope_command_in_worker() {
     };
     let sentinel = unique_temp("exec-sentinel");
     let _ = std::fs::remove_file(&sentinel);
-    // Path-separator form goes straight to the external-spawn funnel → before_exec.
-    let cmd = format!("/bin/touch {}", sentinel.to_string_lossy());
+    // Path-separator form goes straight to the external-spawn funnel.
+    let cmd = format!(
+        "/bin/touch {}; echo \"status=$?\"",
+        sentinel.to_string_lossy()
+    );
 
     let out = tool()
         .invoke(serde_json::json!({ "cmd": cmd }), &ctx(caveats))
@@ -533,6 +1155,148 @@ async fn restricted_exec_denies_out_of_scope_command_in_worker() {
         !sentinel.exists(),
         "the denied command must not have run: {out}"
     );
+    assert_eq!(
+        out["stdout"], "status=126\n",
+        "a refused exec exits 126: {out}"
+    );
+}
+
+/// A carried utility outside the `exec` grant is refused by the same final
+/// authorization as an external program: one `exec` denial naming it, exit
+/// 126, and none of its output. (A builtin's error inside a pipeline ends the
+/// rest of that line in Brush, so the status is read on the next line.)
+#[cfg(feature = "carried-coreutils")]
+async fn restricted_exec_refuses_a_carried_utility_in_worker() {
+    let caveats = Caveats {
+        exec: Scope::only(["echo".to_string()]),
+        ..Caveats::top()
+    };
+    let out = tool()
+        .invoke(
+            serde_json::json!({ "cmd": "printf 'x\\n' | cat\necho \"status=$?\"" }),
+            &ctx(caveats),
+        )
+        .await
+        .expect("invoke");
+    assert_eq!(out["denied"], true, "{out}");
+    let denials = out["denials"].as_array().expect("denials");
+    assert_eq!(denials.len(), 1, "{out}");
+    assert_eq!(denials[0]["kind"], "exec", "{out}");
+    // The logical name: only the carried shim produces it, not a PATH `cat`.
+    assert_eq!(denials[0]["target"], "cat", "{out}");
+    assert_eq!(out["stdout"], "status=126\n", "{out}");
+}
+
+/// A carried utility handed a raw `/dev/fd` path, as process substitution
+/// does, is refused at the open filter on the utility's behalf: one `open`
+/// denial for the path, and exit 126 naming the utility, as the fork did.
+#[cfg(feature = "carried-coreutils")]
+async fn restricted_descriptor_argument_refuses_a_carried_utility_in_worker() {
+    let out = tool()
+        .invoke(
+            serde_json::json!({ "cmd": "cat <(echo hi)\necho \"status=$?\"" }),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("invoke");
+    let denials = out["denials"].as_array().expect("denials");
+    assert_eq!(denials.len(), 1, "{out}");
+    assert_eq!(denials[0]["kind"], "open", "{out}");
+    assert!(
+        denials[0]["target"]
+            .as_str()
+            .is_some_and(|target| target.starts_with("/dev/fd/")),
+        "{out}"
+    );
+    assert_eq!(out["stdout"], "status=126\n", "{out}");
+    assert!(
+        out["stderr"]
+            .as_str()
+            .is_some_and(|stderr| stderr.contains("'cat'")),
+        "{out}"
+    );
+}
+
+/// A redirect outside the `fs_write` grant is refused at Brush's open filter
+/// as a structured `open` denial, and the file is not created. A restricted
+/// `fs_write` needs the kernel backend, or the tool refuses to spawn at all.
+#[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+async fn restricted_fs_write_denies_a_redirect_in_worker() {
+    if !agent_bridle_core::landlock_is_supported() {
+        assert!(
+            std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none(),
+            "BRIDLE_REQUIRE_LANDLOCK is set, but this kernel lacks Landlock"
+        );
+        eprintln!("skipping: kernel lacks Landlock");
+        return;
+    }
+    let (granted, outside) = (unique_temp("write-granted"), unique_temp("write-outside"));
+    std::fs::create_dir_all(&granted).expect("granted dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let target = outside.join("written");
+    let caveats = Caveats {
+        fs_write: Scope::only([granted.to_string_lossy().into_owned()]),
+        ..Caveats::top()
+    };
+    let cmd = format!("echo hi > {}", target.to_string_lossy());
+    let out = tool()
+        .invoke(serde_json::json!({ "cmd": cmd }), &ctx(caveats))
+        .await
+        .expect("invoke");
+    assert_eq!(out["denied"], true, "{out}");
+    assert_eq!(out["denials"][0]["kind"], "open", "{out}");
+    assert!(
+        !target.exists(),
+        "the refused redirect must not write: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&granted);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// A carried utility whose working directory is outside `fs_read` is refused
+/// by its own name, not the host executable it re-execs: exit 126, `'cat'` on
+/// stderr, and one `open` denial for the directory. A restricted `fs_read`
+/// needs the kernel backend, or the tool refuses to spawn at all.
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-landlock",
+    feature = "carried-coreutils"
+))]
+async fn restricted_cwd_refuses_a_carried_utility_by_name_in_worker() {
+    if !agent_bridle_core::landlock_is_supported() {
+        assert!(
+            std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none(),
+            "BRIDLE_REQUIRE_LANDLOCK is set, but this kernel lacks Landlock"
+        );
+        eprintln!("skipping: kernel lacks Landlock");
+        return;
+    }
+    // Every entry of `/` except `/var`.
+    let fs_read = std::fs::read_dir("/")
+        .expect("list /")
+        .map(|entry| entry.expect("entry of /").path())
+        .filter(|path| path != std::path::Path::new("/var"))
+        .map(|path| path.to_string_lossy().into_owned());
+    let caveats = Caveats {
+        fs_read: Scope::only(fs_read),
+        ..Caveats::top()
+    };
+    let out = tool()
+        .invoke(
+            serde_json::json!({ "cmd": "cd /var\ncat /dev/null\necho \"status=$?\"" }),
+            &ctx(caveats),
+        )
+        .await
+        .expect("invoke");
+    assert_eq!(out["stdout"], "status=126\n", "{out}");
+    let stderr = out["stderr"].as_str().unwrap_or_default();
+    assert!(stderr.contains("'cat'"), "{out}");
+    let executable = std::env::current_exe().expect("test executable");
+    assert!(!stderr.contains(&*executable.to_string_lossy()), "{out}");
+    let denials = out["denials"].as_array().expect("denials");
+    assert_eq!(denials.len(), 1, "{out}");
+    assert_eq!(denials[0]["kind"], "open", "{out}");
+    assert_eq!(denials[0]["target"], "/var", "{out}");
 }
 
 /// The Brush production path (worker → core `ConfinedCommand` → `Sandbox::apply`)
@@ -568,6 +1332,127 @@ async fn brush_deny_direct_denies_a_childs_socket() {
         out["exit_code"], 0,
         "DenyDirect must deny the brush child's AF_INET socket creation: {out}"
     );
+}
+
+/// A private build runs the Brush worker as PID 2 of its own PID namespace,
+/// the payload of the relay this process spawned. Both sides authenticate
+/// across that boundary before the command runs: the worker accepts a launcher
+/// it sees as pid 0, and this process checks the payload the relay reported.
+#[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+async fn private_build_worker_runs_as_its_namespaces_payload() {
+    use agent_bridle_core::{landlock_is_supported, ChildNetworkPolicy, SandboxPolicy};
+    use agent_bridle_fdguard::build_isolation::PRIVATE;
+    let skip = |required: &str, what: &str| {
+        assert!(
+            std::env::var_os(required).is_none(),
+            "{required} is set: {what}"
+        );
+        eprintln!("skipping: {what}");
+    };
+    if !landlock_is_supported() {
+        skip("BRIDLE_REQUIRE_LANDLOCK", "the kernel lacks Landlock");
+        return;
+    }
+    let t = BrushShellTool::new().with_sandbox_policy(Arc::new(SandboxPolicy {
+        child_network: ChildNetworkPolicy::PrivateBuild,
+        ..SandboxPolicy::default()
+    }));
+    let caveats = Caveats {
+        net: Scope::none(),
+        ..Caveats::top()
+    };
+    let cx = Gate::new(0).authorize(&t, &caveats).expect("authorize");
+    let out = t
+        .invoke(serde_json::json!({ "cmd": "echo $$" }), &cx)
+        .await
+        .expect("the private worker authenticates and runs");
+    if !out["stderr"].as_str().unwrap_or("").contains(PRIVATE) {
+        let what = "private mode is unavailable: no user namespaces, or a path under /tmp";
+        skip("BRIDLE_REQUIRE_USERNS", what);
+        return;
+    }
+    assert_eq!(out["stdout"].as_str().unwrap_or("").trim(), "2", "{out}");
+}
+
+/// agent-bridle#416 round-3 / newt#2673 — the exact field-reported refusal
+/// this fix closes, reproduced with `net: none` (the `net_direct_denied`
+/// family this fix actually resolves — see the correction note below).
+/// Before ADR 0015 E7, the trusted-worker stdin control channel was
+/// `ConfinedStdio::Other` (never `Piped`/`Null`), so `stdio_audited` was
+/// false for EVERY `BrushShellTool` spawn; `SeatbeltSandbox::resolved_authority`
+/// (`agent_bridle_core::sandbox`) resolved `Unknown` for `net: none` under an
+/// incomplete deputy audit, and admission refused before the worker ever ran
+/// — even for a command that touches no network at all. Measured RED on
+/// agent-bridle main (`a37e78c`, before this fix): `Denied { reason:
+/// "...backend authority on the Net axis is not decidable..." }`, the exact
+/// field-reported shape. Green after: a purely local pipeline (`sed` piped
+/// to `grep`, no network touched) RUNS under `net: none`, because the
+/// control channel now audits as `ConfinedStdio::WorkerControl`.
+///
+/// **Narrowing (measured on the Mac test runner, 2026-10-02):** Bridle's own
+/// `seatbelt_net_projection` resolves `Unknown` for a RAW `Scope::Only` that
+/// is not `net_direct_denied` (every entry `unix:`/`mach:`-structural,
+/// including the empty set) REGARDLESS of `stdio_audited` — "Loopback and
+/// remote-host shapes stay Unknown under either state" (`sandbox.rs`,
+/// `seatbelt_net_projection`'s own doc comment). Verified empirically: the
+/// same test with `net: Scope::only(["127.0.0.1:65535"])` handed DIRECTLY to
+/// Bridle (no caller-side narrowing) still refuses on THIS fix's branch,
+/// identically to main. That is the pre-existing, separate, documented
+/// `#124` remote-host-allowlist frontier (ADR 0015's original 2026-06-30
+/// scope, predating #416/#405 entirely) — out of scope for this fix, which
+/// only closes the stdio-posture gap for the direct-denied family. **This
+/// is a limit on Bridle taking a raw host list directly, not on the
+/// operator's field config:** newt-agent's own `shell.rs`
+/// (`dispatch_caveats_for_command`/`spawn_net_scope`) narrows the operator's
+/// `[tui.permissions] net = ["host:port"]` allow-list to `net: none` before
+/// it ever reaches Bridle, so Bridle only ever sees the `net: none` shape
+/// this fix resolves — confirmed end-to-end on newt-agent #2680's Mac TUI
+/// probe under the operator's real config, no refusal. Resolving a RAW
+/// host-allowlist handed directly to Bridle still needs the
+/// local-egress-proxy mechanism wired into `TrustedWorker` admission, a
+/// separate, materially larger change (`#124`).
+#[cfg(all(target_os = "macos", feature = "macos-seatbelt"))]
+async fn trusted_worker_net_none_runs_after_worker_control_audit() {
+    use agent_bridle_core::seatbelt_is_supported;
+    if !seatbelt_is_supported() {
+        eprintln!("skipping: /usr/bin/sandbox-exec unavailable");
+        return;
+    }
+    let file = unique_temp("worker-control-net-none.txt");
+    std::fs::write(&file, "one\ntwo\nthree\n").expect("write fixture");
+
+    let caveats = Caveats {
+        exec: Scope::only(["sed".to_string(), "grep".to_string()]),
+        net: Scope::none(),
+        ..Caveats::top()
+    };
+    let out = tool()
+        .invoke(
+            serde_json::json!({ "cmd": format!("sed -n '1,3p' {} | grep two", file.display()) }),
+            &ctx(caveats),
+        )
+        .await
+        .expect("invoke");
+
+    assert_ne!(
+        out["denied"], true,
+        "a net:none spawn must admit once the worker control channel \
+         is audited (ADR 0015 E7): {out}"
+    );
+    assert_eq!(
+        out["exit_code"], 0,
+        "the local pipeline must actually run and succeed: {out}"
+    );
+    assert_eq!(
+        out["stdout"].as_str().unwrap_or_default().trim(),
+        "two",
+        "the piped command must have actually executed, not merely been admitted: {out}"
+    );
+    // #492: the envelope reports the mechanism the funnel admitted, audited
+    // stdio included, so `net: none` is kernel-enforced, not advisory.
+    assert_eq!(out["enforcement"]["net"], "kernel", "{out}");
+
+    let _ = std::fs::remove_file(&file);
 }
 
 /// Syntax consent is not exec consent: even when Brush interprets `$()`, the
@@ -618,6 +1503,64 @@ async fn restricted_exec_allows_in_scope_command() {
 
     assert_ne!(out["denied"], true, "in-scope command must run: {out}");
     assert_eq!(out["stdout"].as_str().unwrap_or("").trim(), "ok", "{out}");
+}
+
+/// #498: a filesystem-restricted Brush command runs under Landlock whether or
+/// not the host allows unprivileged user namespaces. Core refused the worker
+/// on a host that allows them; the `Userns Proofs` lane runs this with them on.
+#[cfg(all(target_os = "linux", feature = "linux-landlock"))]
+async fn fs_restricted_command_runs_under_landlock() {
+    if !agent_bridle_core::landlock_is_supported() {
+        // The `Userns Proofs` lane sets the flag: a runner without Landlock
+        // fails the lane instead of passing it unproven.
+        assert!(
+            std::env::var_os("BRIDLE_REQUIRE_LANDLOCK").is_none(),
+            "BRIDLE_REQUIRE_LANDLOCK is set, but this kernel lacks Landlock"
+        );
+        eprintln!("skipping: kernel lacks Landlock");
+        return;
+    }
+    let dir = unique_temp("fs-restricted");
+    std::fs::create_dir_all(&dir).expect("create the granted directory");
+    let caveats = Caveats {
+        fs_write: Scope::only([dir.to_string_lossy().into_owned()]),
+        ..Caveats::top()
+    };
+    let out = tool()
+        .invoke(
+            serde_json::json!({ "cmd": format!("echo written > '{}/out'", dir.display()) }),
+            &ctx(caveats),
+        )
+        .await
+        .expect("an fs-restricted Brush command must run");
+    assert_ne!(out["denied"], true, "{out}");
+    // The worker ran under the OS fence: the result names Landlock.
+    assert_eq!(out["sandbox_kind"], "landlock", "{out}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out")).expect("the command wrote its file"),
+        "written\n",
+        "{out}"
+    );
+    // A write outside the grant must not land. Brush's own open check (L2) or
+    // the fence (L3) refuses it; the Landlock proof is the `sandbox_kind`
+    // assertion above, not this one.
+    let outside = unique_temp("fs-restricted-outside");
+    std::fs::create_dir_all(&outside).expect("create the directory outside the grant");
+    let _ = tool()
+        .invoke(
+            serde_json::json!({ "cmd": format!("echo escaped > '{}/out'", outside.display()) }),
+            &ctx(Caveats {
+                fs_write: Scope::only([dir.to_string_lossy().into_owned()]),
+                ..Caveats::top()
+            }),
+        )
+        .await;
+    assert!(
+        !outside.join("out").exists(),
+        "a write outside the grant must be refused"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
 }
 
 /// A restricted filesystem grant is never silently downgraded to the L2
@@ -747,6 +1690,74 @@ async fn timeout_kills_worker_descendants() {
     );
 }
 
+/// #373-C: a background descendant that outlives the worker and keeps the
+/// inherited stdout/stderr writers open must not be able to hang the supervisor
+/// or leave a terminal that claims completion while a writer is still alive.
+///
+/// The command exits immediately while a descendant sleeps far longer than this
+/// test would tolerate. The supervisor owns the worker's process group, so it
+/// reaps the tree on the NORMAL completion path — not only on timeout — and the
+/// framed stream reaches end-of-stream instead of blocking on the surviving dup.
+///
+/// Honesty about strength: this is a GUARD, not a proven-failing regression.
+/// With the tree reap disabled it still passes on Linux, because Brush does not
+/// leave this descendant holding the worker's own stdout — so the hazard the
+/// reap closes could not be reproduced through the public tool. The test pins
+/// the properties that must never regress (prompt completion, complete
+/// transcript, no surviving descendant); the reap makes them true by
+/// construction rather than by luck.
+///
+/// The positive control matters regardless: without it, a lane where the marker
+/// simply cannot be written would pass this test for the wrong reason.
+#[cfg(unix)]
+async fn a_background_descendant_cannot_hang_or_falsify_normal_completion() {
+    let tool = tool().with_timeout(Duration::from_secs(30));
+    let cx = ctx(Caveats::top());
+
+    // Positive control: this lane can create a marker from the shell at all.
+    let control = unique_temp("descendant-control");
+    let _ = std::fs::remove_file(&control);
+    tool.invoke(
+        serde_json::json!({"cmd": format!("touch '{}'", control.display())}),
+        &cx,
+    )
+    .await
+    .expect("control invoke");
+    assert!(
+        control.exists(),
+        "positive control failed: this lane cannot write a marker, so the \
+         descendant assertion below would pass vacuously"
+    );
+
+    let marker = unique_temp("normal-descendant");
+    let _ = std::fs::remove_file(&marker);
+    // No `wait`: the command completes at once and leaves the descendant running.
+    let invocation = tool.invoke(
+        serde_json::json!({
+            "cmd": format!("(sleep 5; touch '{}') & echo done", marker.display())
+        }),
+        &cx,
+    );
+    let out = tokio::time::timeout(Duration::from_secs(10), invocation)
+        .await
+        .expect("a surviving descendant must not hang the supervisor")
+        .expect("invoke");
+
+    assert_eq!(out["timed_out"], false, "{out}");
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert!(
+        out["stdout"].as_str().unwrap_or_default().contains("done"),
+        "the transcript must still be complete: {out}"
+    );
+
+    // The terminal was honest: by the time it was reported, the tree was gone.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(
+        !marker.exists(),
+        "a descendant survived a terminal that claimed the execution was complete"
+    );
+}
+
 /// HOME crosses the seam — the concrete #783-class motivation: without it,
 /// `~` expansion and HOME-relative tooling misbehave under the brush engine.
 /// Nothing ambient leaks in (do_not_inherit_env); only the passed value shows.
@@ -768,3 +1779,281 @@ async fn env_seam_delivers_home_for_tilde_class_tooling() {
         "HOME must cross the import surface: {out}"
     );
 }
+
+/// The vacuous-green gap the two tests above shared: `echo "$VAR"` is a brush
+/// BUILTIN, so it reads brush's own internal variable table directly — it
+/// would pass identically whether or not the seeded variable was ever
+/// `.export()`ed, since export only controls what a *spawned child process*
+/// inherits, never brush's own expansion. `ShellVariable::new` defaults
+/// `exported: false`; `set_global` alone never flips it. Found live: a real
+/// confined `run_command` dispatch showed only `PWD`/`SHLVL`/`_` in `env |
+/// sort`'s output — none of PATH/HOME/USER, despite this file's own tests all
+/// passing. `/usr/bin/env` (never a shell builtin) is this test's ground
+/// truth: it can only print what its OWN process actually inherited.
+async fn env_seam_vars_reach_a_real_spawned_childs_environment() {
+    let out = tool()
+        .invoke(
+            serde_json::json!({
+                "cmd": "env",
+                "env": { "NEWT_SEAM_EXPORT_PROBE": "reached-the-child" },
+            }),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("invoke");
+
+    assert_ne!(out["denied"], true, "{out}");
+    let stdout = out["stdout"].as_str().unwrap_or("");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "NEWT_SEAM_EXPORT_PROBE=reached-the-child"),
+        "the caller-provided env var must reach a REAL spawned child's \
+         environment, not just brush's own variable table (a `set_global` \
+         without `.export()` passes `echo \"$VAR\"` yet still fails this): \
+         {out}"
+    );
+}
+
+/// The two halves of the child-environment contract, checked against a REAL
+/// spawned child (`env` is never a shell builtin), so a `set_global` without
+/// `.export()` cannot pass:
+///
+/// * the seeded PATH and the caller's `env` seam ARE in the child's
+///   environment — without PATH a toolchain cannot find its own helpers
+///   (`rustc` reports "linker `cc` not found" from an otherwise fine host);
+/// * a variable that exists only in the AMBIENT process environment and was
+///   NOT passed through the seam is ABSENT: `do_not_inherit_env` still holds,
+///   so exporting the seeded set widened nothing.
+async fn a_child_gets_the_seeded_path_and_the_seam_but_no_ambient_variable() {
+    const AMBIENT: &str = "BRIDLE_AMBIENT_MUST_NOT_LEAK";
+    // SAFETY: this runner executes its cases sequentially on one thread.
+    unsafe { std::env::set_var(AMBIENT, "ambient-secret") };
+    let out = tool()
+        .invoke(
+            serde_json::json!({
+                "cmd": "env",
+                "env": { "BRIDLE_SEAM_PROBE": "passed" },
+            }),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("invoke");
+    unsafe { std::env::remove_var(AMBIENT) };
+
+    assert_ne!(out["denied"], true, "{out}");
+    let stdout = out["stdout"].as_str().unwrap_or("");
+    let has = |name: &str| stdout.lines().any(|l| l.starts_with(&format!("{name}=")));
+    assert!(has("PATH"), "the seeded PATH must reach the child: {out}");
+    assert!(
+        stdout.lines().any(|l| l == "BRIDLE_SEAM_PROBE=passed"),
+        "a seam variable must reach the child: {out}"
+    );
+    assert!(
+        !stdout.contains("ambient-secret") && !has(AMBIENT),
+        "an ambient variable that was not passed must NOT reach the child: {out}"
+    );
+}
+
+/// #490: Brush fences loader/hook names out of the caller `env`, like safe-subset.
+#[cfg(unix)]
+async fn brush_loader_hook_env_vars_are_fenced_out() {
+    let out = tool()
+        .invoke(
+            serde_json::json!({
+                "cmd": "env",
+                "env": {"LD_PRELOAD": "/evil.so", "BASH_ENV": "/evil", "SAFE_VAR": "keep"},
+            }),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("invoke");
+    let stdout = out["stdout"].as_str().unwrap_or_default();
+    assert!(!stdout.contains("LD_PRELOAD"), "{stdout}");
+    assert!(!stdout.contains("BASH_ENV"), "{stdout}");
+    assert!(stdout.contains("SAFE_VAR=keep"), "{stdout}");
+}
+
+/// #490: Brush honors a per-call `timeout_secs`.
+#[cfg(unix)]
+async fn brush_honors_timeout_secs() {
+    // The engine is configured for 3s; the call asks for 1s.
+    let out = tool()
+        .with_timeout(std::time::Duration::from_secs(3))
+        .invoke(
+            serde_json::json!({"cmd": "while :; do :; done", "timeout_secs": 1}),
+            &ctx(Caveats::top()),
+        )
+        .await
+        .expect("timeout envelope");
+    assert_eq!(out["timed_out"], true, "{out}");
+    assert_eq!(out["exit_code"], 124, "{out}");
+    assert!(
+        out["stderr"].as_str().unwrap().contains("after 1s"),
+        "{out}"
+    );
+}
+
+#[cfg(unix)]
+async fn posix_discovery_does_not_authorize_execution() {
+    let out = tool()
+        .invoke(
+            serde_json::json!({
+                "cmd": "which /bin/sh; /bin/sh -c 'printf SHOULD_NOT_RUN'",
+                "env": {"PATH": ""},
+            }),
+            &ctx(Caveats {
+                exec: Scope::none(),
+                ..Caveats::top()
+            }),
+        )
+        .await
+        .unwrap();
+    let seatbelt = out["sandbox_kind"] == "seatbelt";
+    let lookup = if seatbelt { "" } else { "/bin/sh\n" };
+    eprintln!(
+        "posix discovery: sandbox={}; exec={}; lookup={:?}",
+        out["sandbox_kind"].as_str().unwrap(),
+        out["enforcement"]["exec"].as_str().unwrap(),
+        out["stdout"].as_str().unwrap()
+    );
+    // Seatbelt can hide an ungranted executable from command -v's X_OK check.
+    assert_eq!(out["stdout"], lookup, "backend-aware lookup: {out}");
+    assert_eq!(out["denied"], true, "{out}");
+    assert!(
+        !out["stdout"].as_str().unwrap().contains("SHOULD_NOT_RUN"),
+        "{out}"
+    );
+    assert_eq!(
+        out["enforcement"]["exec"],
+        if seatbelt { "kernel" } else { "interceptor" },
+        "{out}"
+    );
+    assert!(
+        out["denials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["kind"] == "exec" && d["target"] == "/bin/sh"),
+        "{out}"
+    );
+}
+
+#[cfg(unix)]
+async fn posix_discovery_preserves_line_numbers() {
+    for (command, expected) in posix_discovery::line_number_cases() {
+        let out = tool()
+            .invoke(serde_json::json!({"cmd": command}), &ctx(Caveats::top()))
+            .await
+            .unwrap();
+        assert_eq!(out["exit_code"], 0, "{command}: {out}");
+        assert_eq!(out["stdout"], expected, "{command}: {out}");
+        assert_eq!(out["stderr"], "", "{command}: {out}");
+    }
+}
+
+#[cfg(unix)]
+async fn posix_discovery_preserves_error_line_numbers() {
+    for (command, line, column) in [
+        (
+            "echo 'unterminated",
+            1,
+            agent_bridle_tool_shell::with_posix_command_discovery("").len() + 6,
+        ),
+        ("echo ok\necho 'unterminated", 2, 6),
+    ] {
+        let out = tool()
+            .invoke(serde_json::json!({"cmd": command}), &ctx(Caveats::top()))
+            .await
+            .unwrap();
+        assert_ne!(out["exit_code"], 0, "{out}");
+        let stderr = out["stderr"].as_str().unwrap();
+        eprintln!("Brush user line {line}, diagnostic column {column}: {stderr:?}");
+        assert!(stderr.contains(&format!("at {line},{column} ")), "{out}");
+    }
+}
+
+async fn literal_shell_words_match_real_brush_argv() {
+    use agent_bridle_tool_shell::literal_shell_word;
+
+    let dir = unique_temp("literal-words");
+    std::fs::create_dir(&dir).unwrap();
+    for name in ["a", "b", "x", "x.rs", "ab"] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    let cases: Vec<_> = static_word_cases()
+        .into_iter()
+        .chain([
+            ("$'x'", None),
+            (r"$'a\tb'", None),
+            (r#"$"x""#, None),
+            ("~", None),
+            ("~/x", None),
+            ("~root", None),
+            ("# comment", None),
+            ("x # comment", None),
+            (" x", None),
+            ("x ", None),
+            ("x\t", None),
+            ("x\n", None),
+            ("a b", None),
+            ("<<<x", None),
+            ("x <<<y", None),
+            ("$HOME", None),
+            ("$(printf x)", None),
+            ("x\\\ny", None),
+            ("x\\", None),
+            ("'unterminated", None),
+            ("o/r", Some("o/r")),
+            ("if", Some("if")),
+            ("sh", Some("sh")),
+            (r#""two words""#, Some("two words")),
+            (r"two\ words", Some("two words")),
+            ("'$(touch file)'", Some("$(touch file)")),
+            (r#""""#, Some("")),
+            (r"\$HOME", Some("$HOME")),
+            (r"\*.rs", Some("*.rs")),
+            (r#""*.rs""#, Some("*.rs")),
+            ("'a'\"b\"c", Some("abc")),
+            (r#""a\qb""#, Some(r"a\qb")),
+            ("'café ü'", Some("café ü")),
+        ])
+        .collect();
+    let mut mismatches = Vec::new();
+    for &(source, expected) in &cases {
+        let claim = literal_shell_word(source).ok();
+        let cmd =
+            format!("capture_argv() {{ printf '%s\\0' \"$#\" \"$@\"; }}; capture_argv {source}");
+        let out = tool()
+            .invoke(
+                serde_json::json!({"cmd": cmd, "cwd": dir, "env": {"HOME": dir}}),
+                &ctx(Caveats::top()),
+            )
+            .await
+            .unwrap();
+        let actual = if out["exit_code"] == 0 {
+            let mut fields = out["stdout"].as_str().unwrap().split_terminator('\0');
+            let count: usize = fields.next().unwrap().parse().expect("argument count");
+            let argv: Vec<_> = fields.collect();
+            assert_eq!(argv.len(), count, "framed argv for {source:?}: {out}");
+            Some(argv)
+        } else {
+            None
+        };
+        let agrees = claim
+            .as_deref()
+            .is_none_or(|literal| actual.as_deref() == Some(&[literal]));
+        if !agrees || claim.as_deref() != expected {
+            mismatches.push(format!("{source:?}: helper={claim:?}, Brush={actual:?}"));
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    eprintln!(
+        "literal helper differential: {} cases, {} mismatches",
+        cases.len(),
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:33 EST | Date: 2026-12-27
