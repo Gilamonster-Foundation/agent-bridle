@@ -541,6 +541,14 @@ impl CmdExecFilter for CaveatInterceptor {
         }))
     }
 
+    /// A brokered command runs nothing until the broker has registered it, so it
+    /// cannot exit, or become another program, before that. Linux registers
+    /// through a pidfd instead, and Brush cannot suspend a start there.
+    #[cfg(target_os = "macos")]
+    fn start_suspended(&self, command: &brush_core::filter::ExternalCommand) -> bool {
+        !command.delegated_fds().is_empty()
+    }
+
     async fn external_cmd_spawned(
         &self,
         command: &brush_core::filter::ExternalCommand,

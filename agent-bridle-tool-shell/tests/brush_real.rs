@@ -118,6 +118,12 @@ fn run_platform() {
     #[cfg(target_os = "macos")]
     run_async_case(
         &runtime,
+        "timeout_kills_a_suspended_command",
+        broker_round_trip::timeout_kills_a_suspended_command,
+    );
+    #[cfg(target_os = "macos")]
+    run_async_case(
+        &runtime,
         "sh_launcher_requires_its_expected_image",
         broker_round_trip::sh_launcher_requires_its_expected_image,
     );

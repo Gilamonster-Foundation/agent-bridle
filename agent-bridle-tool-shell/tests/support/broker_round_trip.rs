@@ -3,7 +3,10 @@ use agent_bridle_tool_shell::{
     BrokerClient, BrokerCommand, BrokerControl, BrokerPeer, BrokerProcess, BrokerSession,
     BrushShellTool, CommandBroker, PreparedBrokerCommand,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
 
 const ENDPOINT: i32 = 7;
 // On macOS /bin/sh execs another image. Keep the registered parent stable.
@@ -28,6 +31,18 @@ pub(super) fn helper() {
     print!("{}", std::str::from_utf8(&reply).unwrap());
 }
 
+/// On macOS a brokered command is stopped until `on_spawn` returns, so it cannot
+/// have run any of its program yet.
+#[cfg(target_os = "macos")]
+fn assert_suspended(process: &BrokerProcess) {
+    // `SSTOP` from `<sys/proc.h>`.
+    const SSTOP: u32 = 4;
+    let pid = i32::try_from(process.process_id).unwrap();
+    let info: libproc::libproc::bsd_info::BSDInfo =
+        libproc::libproc::proc_pid::pidinfo(pid, 0).unwrap();
+    assert_eq!(info.pbi_status, SSTOP, "command ran before registration");
+}
+
 #[derive(Default)]
 struct Observed {
     prepared: bool,
@@ -46,6 +61,8 @@ impl BrokerSession for Policy {
     fn on_spawn(&self, process: &BrokerProcess, control: &BrokerControl) -> ToolResult<()> {
         control.check()?;
         assert_eq!(process.executable, std::fs::canonicalize(SHELL)?);
+        #[cfg(target_os = "macos")]
+        assert_suspended(process);
         self.0.lock().unwrap().child = Some(process.process_id);
         Ok(())
     }
@@ -102,7 +119,8 @@ impl CommandBroker for Prepare {
 }
 
 /// A prepared command that exits at once must still report its exit code.
-struct FastPrepare;
+#[derive(Default)]
+struct FastPrepare(Arc<AtomicUsize>);
 impl CommandBroker for FastPrepare {
     fn prepare(
         &self,
@@ -115,17 +133,19 @@ impl CommandBroker for FastPrepare {
             expected_process_image: None,
             env: Vec::new(),
             target_fd: ENDPOINT,
-            session: Arc::new(FastPolicy),
+            session: Arc::new(FastPolicy(self.0.clone())),
         }))
     }
 }
 
-/// Whether the child has exited by the time the broker handles its spawn is up
-/// to the scheduler. A child still running registers, and one that already
-/// exited is acknowledged unregistered: either way the run reports its code.
-struct FastPolicy;
+/// On Linux, whether the child has exited by the time the broker handles its
+/// spawn is up to the scheduler. A child still running registers, and one that
+/// already exited is acknowledged unregistered: either way the run reports its
+/// code. On macOS the child waits, so every one registers.
+struct FastPolicy(Arc<AtomicUsize>);
 impl BrokerSession for FastPolicy {
     fn on_spawn(&self, _: &BrokerProcess, _: &BrokerControl) -> ToolResult<()> {
+        self.0.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
     fn request(&self, _: &BrokerPeer, _: &[u8], _: &BrokerControl) -> ToolResult<Vec<u8>> {
@@ -136,8 +156,10 @@ impl BrokerSession for FastPolicy {
 /// Every one of 20 runs of a fast-exiting prepared command returns its exit
 /// code; the run must never terminate on the registration path.
 pub(super) async fn fast_exiting_command_reports_its_exit_code() {
+    let registered = Arc::new(AtomicUsize::new(0));
     for attempt in 1..=20 {
-        let tool = BrushShellTool::new().with_command_broker(Arc::new(FastPrepare));
+        let broker = FastPrepare(registered.clone());
+        let tool = BrushShellTool::new().with_command_broker(Arc::new(broker));
         let context = Gate::new(0).authorize(&tool, &Caveats::top()).unwrap();
         let result = tool
             .invoke(
@@ -151,6 +173,76 @@ pub(super) async fn fast_exiting_command_reports_its_exit_code() {
             "fast-exit run {attempt}/20: {result}"
         );
     }
+    #[cfg(target_os = "macos")]
+    assert_eq!(registered.load(Ordering::Relaxed), 20);
+}
+
+/// Holds the registration of its command until the invocation is cancelled.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Default)]
+struct Hold(Arc<Mutex<Option<u32>>>);
+#[cfg(target_os = "macos")]
+impl CommandBroker for Hold {
+    fn prepare(
+        &self,
+        _: &BrokerCommand,
+        _: &ToolContext,
+        _: &BrokerControl,
+    ) -> ToolResult<Option<PreparedBrokerCommand>> {
+        Ok(Some(PreparedBrokerCommand {
+            args: None,
+            expected_process_image: None,
+            env: Vec::new(),
+            target_fd: ENDPOINT,
+            session: Arc::new(self.clone()),
+        }))
+    }
+}
+#[cfg(target_os = "macos")]
+impl BrokerSession for Hold {
+    fn on_spawn(&self, process: &BrokerProcess, control: &BrokerControl) -> ToolResult<()> {
+        assert_suspended(process);
+        *self.0.lock().unwrap() = Some(process.process_id);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !control.is_cancelled() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        control.check()
+    }
+    fn request(&self, _: &BrokerPeer, _: &[u8], _: &BrokerControl) -> ToolResult<Vec<u8>> {
+        panic!("the command was never registered")
+    }
+}
+
+/// A command still suspended when its invocation times out is killed. It neither
+/// runs nor stays behind stopped.
+#[cfg(target_os = "macos")]
+pub(super) async fn timeout_kills_a_suspended_command() {
+    let marker = std::env::temp_dir().join(format!("ab-suspended-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    let hold = Hold::default();
+    let tool = BrushShellTool::new()
+        .with_command_broker(Arc::new(hold.clone()))
+        .with_timeout(Duration::from_secs(2));
+    let context = Gate::new(0).authorize(&tool, &Caveats::top()).unwrap();
+    let command = format!("/usr/bin/touch '{}'", marker.display());
+    let result = tool
+        .invoke(serde_json::json!({ "cmd": command }), &context)
+        .await;
+    let pid = hold.0.lock().unwrap().expect("the command was started");
+    if let Ok(result) = &result {
+        assert_eq!(result["timed_out"], true, "{result}");
+    }
+    let pid = i32::try_from(pid).unwrap();
+    let alive = || {
+        libproc::libproc::proc_pid::pidinfo::<libproc::libproc::bsd_info::BSDInfo>(pid, 0).is_ok()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!alive(), "a suspended command outlived its invocation");
+    assert!(!marker.exists(), "a command ran without being registered");
 }
 
 /// Ground the mocked broker lifecycle in a real worker, command and helper.
