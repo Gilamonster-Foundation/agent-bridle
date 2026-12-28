@@ -12,6 +12,24 @@ A capability-confined family of shell engines for agent-bridle:
 - `HostShellTool` (`host-shell`): full host-shell semantics when the OS sandbox
   can carry the confinement guarantee.
 
+### Running scripts in Brush
+
+The Brush worker registers a `bash` builtin for two noninteractive forms.
+It resolves before an external command search and leaves the host PATH alone.
+
+- `bash [--] script [args...]` reads a file through the worker's file filter.
+- `bash -c 'commands' [name [args...]]` uses `name` as `$0` (default `bash`).
+
+Each invocation creates fresh Brush language state in the same worker. It
+inherits the current directory, exported variables, redirections and the
+existing command and file filters. Its exit status becomes the command's
+status. Unsupported options, interactive use and nesting beyond eight calls
+return status 2. Brush syntax and builtins apply throughout. There is no
+automatic fallback to host Bash. An explicitly named executable path still
+goes through ordinary external command authorization.
+
+### Command broker
+
 The `brush` feature exports the command broker callback contracts. On Linux and
 macOS it also exports `BrokerClient`. A helper can open a client from an
 explicitly delegated Unix socket and exchange up to 512 KiB of request bytes
