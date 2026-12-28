@@ -33,6 +33,11 @@ boundary.
   is inert off its own OS
 - `--no-default-features` yields a valid but empty registry
 
+When the server uses Brush, a `shell` call can run `bash script.sh` or
+`bash -c 'commands'` inside the worker. Both forms keep the session's
+existing grants. Unsupported options return status 2 without falling back
+to host Bash.
+
 The default feature set is the release posture: the carried worker-local L2
 interceptor plus the native L3 backend for the target OS. Without a compiled
 backend, an fs-restricted grant is refused, because nothing can meet the

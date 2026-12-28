@@ -103,6 +103,13 @@ construction-time selection. It is a capability probe, not a security override.
 On unsupported targets (currently including Windows), Brush fails closed and
 the facade registry advertises the safe-subset `ShellTool` instead.
 
+In Brush, `bash script.sh` and `bash -c 'commands'` run inside the same
+confined worker. The script and its commands use the existing file and
+execution grants. Unsupported options return status 2 without starting host
+Bash. An explicit path such as `/bin/bash` still requires permission to run
+that executable. See [Running scripts in Brush](agent-bridle-tool-shell/README.md#running-scripts-in-brush)
+for argument handling and limits.
+
 On Linux a worker without extra read resources starts from the running image.
 Installing an update while a session is open leaves that session on the same
 version. Restart the host to use the new binary.
