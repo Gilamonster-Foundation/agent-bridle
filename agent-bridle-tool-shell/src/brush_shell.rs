@@ -46,6 +46,8 @@ use crate::brush_worker::WorkerPayload;
 use crate::caveat_interceptor::CaveatInterceptor;
 use crate::output_observer::{drain_capped, output_session, OutputEmitter};
 
+mod bash;
+
 /// The engine identity stamped on the disclosure (ADR 0005 D2 / ADR 0019 D4).
 const ENGINE_NAME: &str = "brush";
 /// Default cap on captured output bytes for [`BrushShellTool::new`]; see
@@ -1296,30 +1298,9 @@ pub(crate) fn run_in_brush(
         fds.insert(OpenFiles::STDOUT_FD, OpenFile::from(out_writer));
         fds.insert(OpenFiles::STDERR_FD, OpenFile::from(err_writer));
 
-        let mut shell: Shell<LeashedExtensions> =
-            Shell::builder_with_extensions::<LeashedExtensions>()
-                .cmd_exec_filter(interceptor.clone())
-                .file_open_filter(interceptor)
-                .builtins(confined_builtins())
-                .do_not_inherit_env(true)
-                .no_editing(true)
-                .interactive(false)
-                .kill_external_commands_on_drop(true)
-                .fds(fds)
-                .maybe_working_dir(working_dir)
-                .build()
-                .await
-                .map_err(|e| ToolError::Exec(brush_io("build shell", &e)))?;
-
-        // Register the carried coreutils shims (issue #206). They re-exec
-        // `<self> --invoke-bundled <name>`, so they resolve ONLY when
-        // the host binary is dispatch-capable (calls `maybe_dispatch()` in main).
-        // The re-exec still funnels through the `authorize_external_cmd` interceptor.
-        #[cfg(feature = "carried-coreutils")]
-        {
-            crate::coreutils_dispatch::install_default_providers();
-            crate::coreutils_dispatch::register_shims(&mut shell);
-        }
+        let mut shell = worker_shell(interceptor, fds, working_dir, None, None)
+            .await
+            .map_err(|e| ToolError::Exec(brush_io("build shell", &e)))?;
 
         // Every var seeded below MUST be `.export()`ed: `ShellVariable::new`
         // defaults `exported: false` (an ordinary shell variable, visible to
@@ -1375,18 +1356,7 @@ pub(crate) fn run_in_brush(
                 .map_err(|e| ToolError::Exec(brush_io("seed env var", &e)))?;
         }
 
-        // Brush expands PS4 when xtrace is enabled, including a second round of
-        // command substitution when `promptvars` is on. PS4 is not part of the
-        // inspected model command inventory, so allowing model text or imported
-        // env to redefine it would create a hidden execution path:
-        // `PS4='$(hidden-command)'; set -x`. Pin it to a literal readonly value
-        // after every import. Readonly is essential because model text can turn
-        // `promptvars` back on even if an embedder initially disables it.
-        let mut ps4 = ShellVariable::new("+ ");
-        ps4.set_readonly();
-        shell
-            .env_mut()
-            .set_global("PS4", ps4)
+        pin_trace_prompt(&mut shell)
             .map_err(|e| ToolError::Exec(brush_io("pin readonly PS4", &e)))?;
 
         #[cfg(unix)]
@@ -1460,10 +1430,62 @@ fn collect_drained(
 /// confined shell running `exec` gets "command not found", never a spawn).
 fn confined_builtins() -> HashMap<String, Registration<LeashedExtensions>> {
     let mut builtins = default_builtins::<LeashedExtensions>(BuiltinSet::BashMode);
+    builtins.insert("bash".into(), Registration::of::<bash::Bash>());
     for name in REMOVED_BUILTINS {
         builtins.remove(*name);
     }
     builtins
+}
+
+/// Each shell gets fresh language state under the worker's existing filters.
+async fn worker_shell(
+    interceptor: CaveatInterceptor,
+    fds: HashMap<ShellFd, OpenFile>,
+    working_dir: Option<PathBuf>,
+    name: Option<String>,
+    args: Option<Vec<String>>,
+) -> Result<Shell<LeashedExtensions>, brush_core::Error> {
+    let shell = Shell::builder_with_extensions::<LeashedExtensions>()
+        .cmd_exec_filter(interceptor.clone())
+        .file_open_filter(interceptor)
+        .builtins(confined_builtins())
+        .do_not_inherit_env(true)
+        .no_editing(true)
+        .interactive(false)
+        .kill_external_commands_on_drop(true)
+        .fds(fds)
+        .maybe_working_dir(working_dir)
+        .maybe_shell_name(name)
+        .maybe_shell_args(args)
+        .build()
+        .await?;
+
+    // Register the carried coreutils shims (issue #206). They re-exec
+    // `<self> --invoke-bundled <name>`, so they resolve ONLY when
+    // the host binary is dispatch-capable (calls `maybe_dispatch()` in main).
+    // The re-exec still funnels through the `authorize_external_cmd` interceptor.
+    #[cfg(feature = "carried-coreutils")]
+    let shell = {
+        let mut shell = shell;
+        crate::coreutils_dispatch::install_default_providers();
+        crate::coreutils_dispatch::register_shims(&mut shell);
+        shell
+    };
+    Ok(shell)
+}
+
+fn pin_trace_prompt(shell: &mut Shell<LeashedExtensions>) -> Result<(), brush_core::Error> {
+    // Brush expands PS4 when xtrace is enabled, including a second round of
+    // command substitution when `promptvars` is on. PS4 is not part of the
+    // inspected model command inventory, so allowing model text or imported
+    // env to redefine it would create a hidden execution path:
+    // `PS4='$(hidden-command)'; set -x`. Pin it to a literal readonly value
+    // after every import. Readonly is essential because model text can turn
+    // `promptvars` back on even if an embedder initially disables it.
+    let mut ps4 = ShellVariable::new("+ ");
+    ps4.set_readonly();
+    shell.env_mut().set_global("PS4", ps4)?;
+    Ok(())
 }
 
 /// Read a pipe to EOF (capped at `max` bytes), returning lossy UTF-8.
@@ -1837,6 +1859,43 @@ mod cancel_tests {
             matches!(&refused, Err(ToolError::Exec(error)) if error.kind() == std::io::ErrorKind::TimedOut),
             "termination of a live namespace returned {refused:?}"
         );
+    }
+
+    /// The real worker's Bash-shaped entry point must use the same read and
+    /// redirect filters as direct commands, even without a native backend.
+    #[test]
+    fn nested_brush_checks_script_reads_and_redirections() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(source.is_file());
+        let target = std::env::temp_dir().join(format!("nested-brush-{}", std::process::id()));
+        for command in [
+            format!("bash '{}'", source.display()),
+            format!("bash -c 'echo test > \"{}\"'", target.display()),
+        ] {
+            let sink: DenialSink = Arc::default();
+            let interceptor = CaveatInterceptor::new(
+                ctx(Caveats {
+                    fs_read: Scope::none(),
+                    fs_write: Scope::none(),
+                    exec: Scope::none(),
+                    ..Caveats::top()
+                }),
+                sink.clone(),
+            );
+            let _result = run_in_brush(
+                command,
+                None,
+                RESTRICTED_PATH.into(),
+                BTreeMap::new(),
+                interceptor,
+                DEFAULT_MAX_OUTPUT,
+                OutputEmitter::default(),
+            );
+            let recorded = sink.lock().unwrap();
+            assert_eq!(recorded.len(), 1, "{recorded:?}");
+            assert_eq!(recorded[0].kind, DenialKind::Open);
+            assert!(!target.exists());
+        }
     }
 
     /// A pre-tripped flag makes the run abort at the very first external-spawn
