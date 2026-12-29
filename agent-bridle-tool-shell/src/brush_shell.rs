@@ -1246,33 +1246,19 @@ pub(crate) fn run_in_brush(
     let (err_reader, err_writer) =
         std::io::pipe().map_err(|e| ToolError::Exec(brush_io("create stderr pipe", &e)))?;
 
-    // Drain the read ends on background threads so a chatty command cannot
-    // deadlock by filling the pipe buffer before the shell exits. Each thread
-    // reports its captured output over a channel (FIX 4) rather than via
-    // `JoinHandle::join`: a `join` blocks the caller for the ENTIRE lifetime of
-    // any background child that inherited a dup of the write pipe (brush hands
-    // each child a real `dup(2)`), which would pin a
-    // scarce `spawn_blocking` worker — so `collect_drained` bounded-waits then
-    // DETACHES instead.
-    let (out_tx, out_rx) = std::sync::mpsc::channel();
-    let stdout_output = output.clone();
-    std::thread::spawn(move || {
-        let _ = out_tx.send(drain(
-            out_reader,
-            max_output,
-            &stdout_output,
-            crate::ShellOutputStream::Stdout,
-        ));
-    });
-    let (err_tx, err_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = err_tx.send(drain(
-            err_reader,
-            max_output,
-            &output,
-            crate::ShellOutputStream::Stderr,
-        ));
-    });
+    // Drain concurrently so a chatty command cannot fill a pipe and stall.
+    let stdout = PipeDrain::start(
+        out_reader,
+        max_output,
+        output.clone(),
+        crate::ShellOutputStream::Stdout,
+    );
+    let stderr = PipeDrain::start(
+        err_reader,
+        max_output,
+        output,
+        crate::ShellOutputStream::Stderr,
+    );
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1380,8 +1366,8 @@ pub(crate) fn run_in_brush(
     // Still waited on, even though the captured text is discarded: the wait is
     // what synchronizes the drain threads' emission into the framed stream
     // before the worker writes its terminal.
-    let (_, stdout_detached) = collect_drained(&out_rx, "stdout")?;
-    let (_, stderr_detached) = collect_drained(&err_rx, "stderr")?;
+    let (_, stdout_detached) = stdout.collect_drained("stdout")?;
+    let (_, stderr_detached) = stderr.collect_drained("stderr")?;
 
     Ok(Captured {
         exit_code,
@@ -1390,39 +1376,79 @@ pub(crate) fn run_in_brush(
     })
 }
 
-/// Wall-clock ceiling for waiting on a drain thread before DETACHING it (FIX 4).
-/// The drain finishes as soon as every writer — the shell's own clones plus any
-/// dup a background child inherited — is closed; in the common case (no surviving
-/// child) that is immediate after `drop(shell)`, so this bound is only ever hit
-/// when a background child keeps a pipe-writer dup open. It caps how long a single
-/// confined run can hold its `spawn_blocking` worker on drain, well under the
-/// engine's wall-clock timeout.
+/// Limit how long a background child holding a writer can pin a worker.
 const DRAIN_DETACH_DEADLINE: Duration = Duration::from_millis(500);
 
-/// Collect a drain thread's captured output without ever pinning the (scarce)
-/// `spawn_blocking` worker on it (FIX 4 / finding #7). Returns as soon as the
-/// drain finishes; if a background child holds a pipe-writer dup past
-/// [`DRAIN_DETACH_DEADLINE`], DETACHES the drain thread (a cheap leaked OS thread
-/// that self-terminates when the child eventually exits) and returns empty — the
-/// observer already received the live bytes; the worker is freed rather than hung
-/// for the child's whole lifetime.
-fn collect_drained(
-    rx: &std::sync::mpsc::Receiver<ToolResult<String>>,
-    stream: &str,
-) -> ToolResult<(String, bool)> {
-    use std::sync::mpsc::RecvTimeoutError;
-    match rx.recv_timeout(DRAIN_DETACH_DEADLINE) {
-        // The drain finished and reported its captured output (or a drain error).
-        Ok(result) => result.map(|text| (text, false)),
-        // A background child still holds the write pipe: detach, free the worker.
-        // Reported as detached so the caller can record that output was omitted
-        // rather than letting a short transcript read as a complete one.
-        Err(RecvTimeoutError::Timeout) => Ok((String::new(), true)),
-        // The drain thread dropped its sender without reporting — it panicked.
-        Err(RecvTimeoutError::Disconnected) => Err(ToolError::denied(format!(
-            "{stream} reader thread panicked"
-        ))),
+struct PipeDrain {
+    reader: Arc<std::io::PipeReader>,
+    result: std::sync::mpsc::Receiver<ToolResult<String>>,
+}
+
+impl PipeDrain {
+    fn start(
+        reader: std::io::PipeReader,
+        max: usize,
+        output: OutputEmitter,
+        stream: crate::ShellOutputStream,
+    ) -> Self {
+        let reader = Arc::new(reader);
+        let worker = Arc::clone(&reader);
+        let (tx, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(drain(&worker, max, &output, stream));
+        });
+        Self { reader, result }
     }
+
+    fn collect_drained(self, stream: &str) -> ToolResult<(String, bool)> {
+        let result = self.result.recv_timeout(DRAIN_DETACH_DEADLINE);
+        self.finish(stream, result)
+    }
+
+    fn finish(
+        self,
+        stream: &str,
+        mut result: Result<ToolResult<String>, std::sync::mpsc::RecvTimeoutError>,
+    ) -> ToolResult<(String, bool)> {
+        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+        if matches!(result, Err(Timeout)) && writers_closed(&self.reader)? {
+            // EOF is inevitable even if bytes are buffered or the reader
+            // has not been scheduled yet (#592). Wait for its final frame.
+            result = self.result.recv().map_err(|_| Disconnected);
+        }
+        match result {
+            Ok(result) => result.map(|text| (text, false)),
+            Err(Timeout) => Ok((String::new(), true)),
+            Err(Disconnected) => Err(ToolError::denied(format!(
+                "{stream} reader thread panicked"
+            ))),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn writers_closed(reader: &std::io::PipeReader) -> ToolResult<bool> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let mut fds = [PollFd::new(reader, PollFlags::IN)];
+    loop {
+        match poll(&mut fds, Some(&Timespec::default())) {
+            Ok(_) => {
+                let events = fds[0].revents();
+                if events.intersects(PollFlags::ERR | PollFlags::NVAL) {
+                    return Err(ToolError::denied("invalid drain pipe"));
+                }
+                return Ok(events.contains(PollFlags::HUP));
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(ToolError::Exec(brush_io("poll drain pipe", &e))),
+        }
+    }
+}
+
+// Windows pipes lack poll(2). Retain the bounded wait there.
+#[cfg(not(unix))]
+fn writers_closed(_: &std::io::PipeReader) -> ToolResult<bool> {
+    Ok(false)
 }
 
 /// The curated builtin set: the bash-mode default set with [`REMOVED_BUILTINS`]
@@ -1490,7 +1516,7 @@ fn pin_trace_prompt(shell: &mut Shell<LeashedExtensions>) -> Result<(), brush_co
 
 /// Read a pipe to EOF (capped at `max` bytes), returning lossy UTF-8.
 fn drain(
-    reader: std::io::PipeReader,
+    reader: &std::io::PipeReader,
     max: usize,
     output: &OutputEmitter,
     stream: crate::ShellOutputStream,
@@ -2054,6 +2080,57 @@ mod drain_tests {
     use std::io::Write;
     use std::time::Instant;
 
+    /// Ground #592 with a real pipe whose last writer has gone away while the
+    /// reader still has buffered bytes to deliver.
+    #[cfg(unix)]
+    #[test]
+    fn collect_drained_keeps_output_when_a_reader_runs_late() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"3\0one\0two\0three\0").unwrap();
+        drop(writer);
+        assert!(writers_closed(&reader).unwrap());
+        let reader = Arc::new(reader);
+        let (tx, result) = std::sync::mpsc::channel();
+        // Expire the wait before the reader gets to run, regardless of CPU load.
+        let initial = result.recv_timeout(Duration::ZERO);
+        assert!(matches!(
+            initial,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        tx.send(drain(
+            &reader,
+            DEFAULT_MAX_OUTPUT,
+            &OutputEmitter::default(),
+            crate::ShellOutputStream::Stdout,
+        ))
+        .unwrap();
+        assert_eq!(
+            PipeDrain { reader, result }
+                .finish("stdout", initial)
+                .unwrap(),
+            (String::from("3\0one\0two\0three\0"), false)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_drained_reports_reader_failure_after_eof() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(writer);
+        let (tx, result) = std::sync::mpsc::channel();
+        let initial = result.recv_timeout(Duration::ZERO);
+        drop(tx);
+        let drain = PipeDrain {
+            reader: Arc::new(reader),
+            result,
+        };
+        assert!(drain
+            .finish("stderr", initial)
+            .unwrap_err()
+            .to_string()
+            .contains("stderr reader thread panicked"));
+    }
+
     /// A writer kept open (as a surviving background child would keep its dup)
     /// must NOT pin the caller: `collect_drained` bounded-waits to the deadline,
     /// then DETACHES and returns — freeing the worker while a cheap OS drain
@@ -2061,18 +2138,14 @@ mod drain_tests {
     #[test]
     fn collect_drained_detaches_when_a_writer_stays_open() {
         let (reader, writer) = std::io::pipe().expect("pipe");
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(drain(
-                reader,
-                DEFAULT_MAX_OUTPUT,
-                &OutputEmitter::default(),
-                crate::ShellOutputStream::Stdout,
-            ));
-        });
-
+        let drain = PipeDrain::start(
+            reader,
+            DEFAULT_MAX_OUTPUT,
+            OutputEmitter::default(),
+            crate::ShellOutputStream::Stdout,
+        );
         let start = Instant::now();
-        let out = collect_drained(&rx, "stdout").expect("no drain error");
+        let out = drain.collect_drained("stdout").expect("no drain error");
         let elapsed = start.elapsed();
 
         assert!(
@@ -2100,18 +2173,14 @@ mod drain_tests {
         writer.write_all(b"captured-output").expect("write");
         drop(writer); // EOF: no surviving writer dup.
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(drain(
-                reader,
-                DEFAULT_MAX_OUTPUT,
-                &OutputEmitter::default(),
-                crate::ShellOutputStream::Stdout,
-            ));
-        });
-
+        let drain = PipeDrain::start(
+            reader,
+            DEFAULT_MAX_OUTPUT,
+            OutputEmitter::default(),
+            crate::ShellOutputStream::Stdout,
+        );
         let start = Instant::now();
-        let out = collect_drained(&rx, "stdout").expect("no drain error");
+        let out = drain.collect_drained("stdout").expect("no drain error");
         assert_eq!(
             out,
             ("captured-output".to_string(), false),

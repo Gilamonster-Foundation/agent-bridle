@@ -101,7 +101,7 @@ serde_json = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true, optional = true }
 getrandom = { version = "0.2", optional = true }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["event", "process"] }
 # Vendored broker codec foundations; excluded when Brush is not selected.
 content-addressable = { version = "0.1.2", features = ["unstable-merkle"], optional = true }
 serde_bytes = { version = "0.11", optional = true }
