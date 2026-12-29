@@ -1,5 +1,10 @@
 //! `agent-bridle-tool-web` — the capability-confined web tool group.
 //!
+//! Enable the default `web` feature to use the tool. With it disabled,
+//! the crate has no exports or runtime dependencies.
+
+#![cfg(feature = "web")]
+
 //! This crate exercises the **`net`** axis of the leash (DESIGN §7): the axis
 //! no other tool touches. Its headline is [`WebFetchTool`], a `web_fetch(url)`
 //! → structured-markdown tool whose every request — and every redirect hop — is
@@ -24,26 +29,18 @@
 //! Fetched bytes are **data, never instructions**: the result is the structured
 //! envelope `{ url, final_url, status, title, markdown }` — it is never spliced
 //! into a system prompt.
-//!
-//! Heavy deps (`reqwest`+rustls, the readability extractor + HTML→markdown
-//! converter, the DNS resolver, tokio) live **only here**, behind the `web`
-//! feature, so `agent-bridle-core` and a host's default build stay lean. The
-//! crate compiles with `web` off (it then exposes nothing), so the workspace
-//! builds under `--no-default-features`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[cfg(feature = "web")]
 mod net_guard;
-#[cfg(feature = "web")]
 mod web_fetch;
 
-#[cfg(feature = "web")]
 pub use web_fetch::WebFetchTool;
 
 // The net-screening predicates are pure and have no network or gate
 // dependency; expose them so the host (and the CI presence/unit tests) can
 // exercise the SSRF/allowlist logic directly.
-#[cfg(feature = "web")]
 pub use net_guard::{host_may_reach_private_space, ip_is_blocked, screen_host, NetGuardError};
+
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 05:54 EST | Date: 2026-12-29
