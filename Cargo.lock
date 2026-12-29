@@ -69,10 +69,12 @@ dependencies = [
 name = "agent-bridle-fdguard"
 version = "0.8.0-rc.11"
 dependencies = [
+ "cc",
  "libc",
  "linux-raw-sys",
  "mach2",
  "seccompiler",
+ "tempfile",
 ]
 
 [[package]]
@@ -145,6 +147,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

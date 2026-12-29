@@ -3,17 +3,20 @@
 //! comes from the kernel trailer outside that body. No Mach reply, descriptors,
 //! out-of-line data, caller-selected service names or general IPC interface.
 
-use mach2::bootstrap::{bootstrap_look_up, bootstrap_port, bootstrap_register};
-use mach2::mach_port::{
-    mach_port_allocate, mach_port_deallocate, mach_port_destroy, mach_port_insert_right,
-};
+mod handoff;
+pub use handoff::maybe_serve;
+use mach2::mach_port::mach_port_deallocate;
 use mach2::message::*;
-use mach2::port::{mach_port_t, MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE};
+use mach2::port::{mach_port_t, MACH_PORT_NULL};
 use mach2::traps::mach_task_self;
-use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+unsafe extern "C" {
+    fn bridle_port_create(port: *mut mach_port_t) -> i32;
+    fn bridle_port_release(port: mach_port_t) -> i32;
+}
 
 /// A freshness locator, never a credential. Only the host chooses it.
 pub type Locator = [u8; 16];
@@ -93,10 +96,32 @@ impl Sender {
     }
 }
 
-/// Owned receive right, kept alive by the worker's supervisor until teardown.
+/// One atomic construction owns both the receive right and one send uref.
+/// Even a failed publication must retire this pair.
+#[derive(Debug)]
+struct Port(mach_port_t);
+
+impl Port {
+    fn new() -> io::Result<Self> {
+        let mut port = MACH_PORT_NULL;
+        // SAFETY: The kernel writes the new name to this live scalar.
+        check(unsafe { bridle_port_create(&mut port) }, "construct")?;
+        Ok(Self(port))
+    }
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        // SAFETY: This is the unique owner of the constructed pair.
+        unsafe { bridle_port_release(self.0) };
+    }
+}
+
+/// The supervisor owns the service and its receive right until teardown.
 #[derive(Debug)]
 pub struct Inbox {
-    port: mach_port_t,
+    _job: handoff::Job,
+    port: Port,
     locator: Locator,
 }
 
@@ -111,32 +136,18 @@ impl Inbox {
 
     /// Bind the exact locator reserved by the supervisor before admission.
     pub fn bind(locator: Locator) -> io::Result<Self> {
-        let mut port = MACH_PORT_NULL;
-        // SAFETY: the output port is a live writable scalar.
-        unsafe {
-            check(
-                mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &mut port),
-                "allocate",
-            )?;
-        }
-        let inbox = Self { port, locator };
-        let mut name = CString::new(service(&locator))
-            .unwrap()
-            .into_bytes_with_nul();
-        // SAFETY: the receive right is ours. The fixed ASCII service name is
-        // NUL-terminated and shorter than bootstrap's name_t. Any failure drops
-        // the newly owned rights. An existing service is never adopted.
-        unsafe {
-            check(
-                mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND),
-                "make send right",
-            )?;
-            check(
-                bootstrap_register(bootstrap_port, name.as_mut_ptr().cast(), port),
-                "register",
-            )?;
-        }
-        Ok(inbox)
+        Self::bind_with_timeout(locator, handoff::SETUP)
+    }
+
+    /// Publish the right within the remaining invocation budget.
+    pub fn bind_with_timeout(locator: Locator, budget: Duration) -> io::Result<Self> {
+        let port = Port::new()?;
+        let job = handoff::Job::publish(&locator, port.0, budget)?;
+        Ok(Self {
+            _job: job,
+            port,
+            locator,
+        })
     }
 
     /// Sent over the private broker RPC socket after the frame is verified.
@@ -162,7 +173,7 @@ impl Inbox {
                 MACH_RCV_MSG | MACH_RCV_TIMEOUT | AUDIT,
                 0,
                 size_of::<Delivery>() as u32,
-                self.port,
+                self.port.0,
                 timeout_ms,
                 MACH_PORT_NULL,
             )
@@ -191,25 +202,10 @@ impl Inbox {
     }
 }
 
-impl Drop for Inbox {
-    fn drop(&mut self) {
-        // SAFETY: this object owns the receive right and its local send right.
-        // Destroying the port also retires the dynamic bootstrap registration.
-        unsafe { mach_port_destroy(mach_task_self(), self.port) };
-    }
-}
-
 /// Attest one locally computed request ID. The Mach message includes no PID.
 pub fn send(locator: &Locator, id: RequestId, remaining: Duration) -> io::Result<()> {
-    let mut port = MACH_PORT_NULL;
-    let name = CString::new(service(locator)).unwrap();
-    // SAFETY: name is a fixed-size NUL-terminated service name, port is writable.
-    unsafe {
-        check(
-            bootstrap_look_up(bootstrap_port, name.as_ptr(), &mut port),
-            "lookup",
-        )?
-    };
+    let start = Instant::now();
+    let port = handoff::lookup(locator, remaining)?;
     let mut message = Message {
         header: mach_msg_header_t {
             msgh_bits: MACH_MSG_TYPE_COPY_SEND,
@@ -220,10 +216,15 @@ pub fn send(locator: &Locator, id: RequestId, remaining: Duration) -> io::Result
         },
         id,
     };
-    let ms = remaining.as_millis().min(u32::MAX as u128) as u32;
+    let remaining = remaining.saturating_sub(start.elapsed());
     // SAFETY: Message starts with a header and contains no padding or rights.
-    // COPY_SEND retains our lookup reference even on a successful send.
+    // The XPC copy returns one owned send uref. COPY_SEND retains it.
     unsafe {
+        if remaining.is_zero() {
+            mach_port_deallocate(mach_task_self(), port);
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let ms = remaining.as_millis().min(u32::MAX as u128) as u32;
         let result = mach_msg(
             std::ptr::from_mut(&mut message).cast(),
             MACH_SEND_MSG | MACH_SEND_TIMEOUT,
@@ -241,6 +242,99 @@ pub fn send(locator: &Locator, id: RequestId, remaining: Duration) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mach2::port::{MACH_PORT_RIGHT_RECEIVE, MACH_PORT_RIGHT_SEND};
+
+    unsafe extern "C" {
+        fn mach_port_get_refs(
+            task: mach_port_t,
+            name: mach_port_t,
+            right: u32,
+            refs: *mut u32,
+        ) -> i32;
+    }
+
+    fn refs(port: mach_port_t, right: u32) -> u32 {
+        let mut count = 0;
+        // SAFETY: Query our task only, with a writable out parameter.
+        if unsafe { mach_port_get_refs(mach_task_self(), port, right, &mut count) } == 0 {
+            count
+        } else {
+            0 // The retired name no longer exists in this task.
+        }
+    }
+
+    /// Check the actual rights on each side of the RAII boundary, including
+    /// the partially initialized state before a service has been installed.
+    #[test]
+    fn repeated_teardown_retires_exactly_the_constructed_pair() {
+        for _ in 0..64 {
+            let pair = Port::new().unwrap();
+            let name = pair.0;
+            assert_eq!(refs(name, MACH_PORT_RIGHT_RECEIVE), 1);
+            assert_eq!(refs(name, MACH_PORT_RIGHT_SEND), 1);
+            drop(pair);
+            assert_eq!(refs(name, MACH_PORT_RIGHT_RECEIVE), 0);
+            assert_eq!(refs(name, MACH_PORT_RIGHT_SEND), 0);
+        }
+        let inbox = Inbox::new().unwrap();
+        let name = inbox.port.0;
+        let locator = inbox.locator();
+        drop(inbox);
+        assert_eq!(refs(name, MACH_PORT_RIGHT_RECEIVE), 0);
+        assert_eq!(refs(name, MACH_PORT_RIGHT_SEND), 0);
+        let error = Inbox::bind_with_timeout(locator, Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(send(&locator, [0; 36], Duration::from_secs(1)).is_err());
+        let _fresh = Inbox::bind(locator).unwrap();
+    }
+
+    // libtest owns main in this binary. Its filter routes the same private
+    // service argument to the listener that normal embedders call at entry.
+    #[test]
+    fn __agent_bridle_receipt_service() {
+        assert_eq!(maybe_serve(), None);
+    }
+
+    #[test]
+    fn expired_handoff_never_sends_a_receipt() {
+        let inbox = Inbox::new().unwrap();
+        let error = send(&inbox.locator(), [1; 36], Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(inbox.receive(0).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancelling_setup_does_not_leave_a_registered_name() {
+        use std::process::Command;
+        for ms in 1..=15 {
+            let mut locator = [0; 16];
+            // SAFETY: this is a writable buffer of the specified size.
+            unsafe { libc::arc4random_buf(locator.as_mut_ptr().cast(), locator.len()) };
+            let name = service(&locator);
+            // SAFETY: geteuid takes no arguments.
+            let target = format!("user/{}", unsafe { libc::geteuid() });
+            drop(Inbox::bind_with_timeout(locator, Duration::from_millis(ms)));
+            let jobs = Command::new("/bin/launchctl")
+                .args(["print", &target])
+                .output()
+                .unwrap();
+            assert!(jobs.status.success());
+            assert!(
+                !String::from_utf8_lossy(&jobs.stdout).contains(&name),
+                "job left behind after {ms}ms setup budget"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_second_registration_preserves_the_original_job() {
+        let inbox = Inbox::new().unwrap();
+        let locator = inbox.locator();
+        let error = Inbox::bind(locator).unwrap_err();
+        assert!(error.to_string().contains("user launchd domain"), "{error}");
+        send(&locator, [5; 36], Duration::from_secs(2)).unwrap();
+        assert_eq!(inbox.receive(1000).unwrap().unwrap().0, [5; 36]);
+    }
 
     /// Ground the broker's sender and lifetime checks in a live Mach queue.
     #[test]

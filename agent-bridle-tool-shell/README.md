@@ -44,12 +44,12 @@ launch. The invocation owns the broker through worker reaping and joins its
 services before releasing resources. The host supplies callback policy.
 
 Linux checks the writer's kernel PID, UID and GID on each request fragment and
-optional pidfd marker. On macOS the client sends its locally computed request
-CID to the worker's private Mach service. The server verifies the kernel audit
-trailer for that CID, including the live process incarnation, before dispatch.
-This requires macOS 11 or newer and access to dynamic bootstrap registration.
-An unavailable service or missing proof fails closed. See
-[ADR 0015 E10](../docs/adr/0015-macos-seatbelt-net-loopback-and-remote-host-frontier.md)
+optional pidfd marker. On macOS the client copies a Mach send right over XPC
+and sends its locally computed request CID directly to the supervisor. The
+broker verifies the kernel audit trailer for that CID, including the live
+process incarnation, before dispatch. An unavailable service or missing
+proof fails closed. See
+[ADR 0015 E10 and E11](../docs/adr/0015-macos-seatbelt-net-loopback-and-remote-host-frontier.md)
 for the sandbox boundary. Other platforms refuse brokered invocations.
 
 On macOS a brokered command starts suspended. Its program is loaded but runs
@@ -65,8 +65,14 @@ On macOS an embedder also needs to know that:
 
 - `/bin/sh` re-executes another shell, normally `/bin/bash`. Set
   `expected_process_image` to that shell, or the command's helpers are refused.
-- A host whose own sandbox denies `mach-register` cannot start the broker. The
-  invocation fails with `broker Mach register failed (1100)`.
+- On macOS 11 or later, call `maybe_dispatch()` before normal startup and
+  allow the supervisor to run `/bin/launchctl` in its user domain. Bridle
+  starts a single-use job from the current executable. Each invocation
+  gets one exact service name. The job leaves when the invocation ends.
+  No login item or separate install is needed. After upgrading, restart
+  the host so the supervisor and listener use the same build.
+- If the user domain is unavailable or the host cannot bootstrap its job,
+  the worker receives no command. Ordinary Brush needs no launchd job.
 
 The `brush` feature consumes the `brush-ocap-*` prereleases based on the
 upstream static-filter API. Its final command policy checks the transformed

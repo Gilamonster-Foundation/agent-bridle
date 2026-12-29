@@ -460,7 +460,7 @@ Brush therefore requires a Mach receipt for every worker and helper request.
 4. The kernel network witness covers the worker's own network access. The
    broker is a trusted host service. Its policy must separately authorize any
    host action on the supplied data. It cannot infer permission from a valid
-   receipt. If dynamic bootstrap registration is unavailable the invocation
+   receipt. If the handoff described in E11 is unavailable the invocation
    fails closed. The receiver uses macOS 11's `proc_pidpath_audittoken`.
 5. A brokered command starts suspended (brush-ocap-core 0.6.0-rc.3) and is
    continued only after the host has registered it, so it cannot exit or become
@@ -473,6 +473,44 @@ including a denied TCP bind. `broker_transport_real` hands a second live
 process the same socket after the initial identity exchange. That process
 writes the request and supplies its correct CID. Both worker and helper paths
 refuse the receipt before invoking the callback.
+
+## Amendment E11 — hand the send right to the actual Git hook (#595)
+
+On macOS 27.2.1 arm64, two supervisors each created a fresh receive right
+and advertised one on-demand job in their launchd user domain. Each job
+copied the matching send right over XPC. Each supervisor then ran
+`git hook run pre-commit` under Seatbelt with network access denied and
+only its exact service name allowed for Mach lookup. Both real hooks
+received the matching right, both loopback connections were denied, and
+both kernel trailers named the corresponding hook PID. The two sessions
+used distinct payloads and services. Explicit removal retired both names.
+In a second run both single-use jobs disappeared when the services exited.
+
+Use this model for brokered Brush invocations. The embedding executable
+calls `maybe_dispatch()` before normal startup. Bridle supplies the listener
+in that same executable and loads a temporary `LaunchOnlyOnce` job in
+`user/<uid>` for the invocation. This requires a user launchd domain and
+permission to bootstrap a job there. It needs no GUI domain, login item,
+installed agent, root helper or shared registry. The next invocation uses
+the current executable and a fresh name, including after an upgrade or
+restart. On teardown remove the job and retire the supervisor's rights.
+The job has a separate random label so rollback can remove only that
+attempt, including when launchd accepts a job just before a timeout.
+The listener observes the receive right's death if the supervisor exits.
+It also exits if no publisher connects during setup.
+
+The service hands out a copy of one send right. It accepts no commands,
+receives no request bodies, and sends no receipts. The client still sends
+the challenge-bound CID **directly** to the supervisor. All E10 checks
+remain at the broker. Failure to establish the handoff stops the brokered
+call before the worker receives a command. Ordinary Brush needs no job.
+
+`brush_real` tests the linked imports, concurrent Git hooks, an abandoned
+supervisor, restart and refusal when Seatbelt denies the supervisor
+`launchctl`. Both the bare Brush and all-feature executables passed these
+checks when run successively from the same path by a Background job with
+no terminal. This exercises a non-GUI user domain. A machine without a
+user launchd domain cannot run the broker.
 
 ## Question
 

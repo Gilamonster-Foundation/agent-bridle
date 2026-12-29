@@ -61,6 +61,16 @@ request CID. The kernel supplies the sender's audit token. The receiver drops
 its port at teardown. The host checks the live sender and applies its own
 policy before acting on any request. These calls run outside the pre-exec hook.
 
+On macOS 11 and later, the supervisor publishes one send right through a
+temporary, on-demand launchd job in the current user's background domain.
+The XPC listener is part of the same executable. Call
+`mach_receipt::maybe_serve()` before normal startup if you use `Inbox`
+directly. Brush's `maybe_dispatch()` already does this. A worker or helper
+copies the send right and sends the CID directly to the supervisor.
+Dropping the inbox removes the job and releases the rights. If the supervisor
+exits unexpectedly, the listener exits when the kernel reports the lost
+receive right. Building this crate on macOS requires Clang and the macOS SDK.
+
 ## Linux private build startup
 
 The relay uses raw `clone3` to create namespace init and the payload with a

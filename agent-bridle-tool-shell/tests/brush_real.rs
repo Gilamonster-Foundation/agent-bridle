@@ -34,6 +34,10 @@ mod posix_discovery;
 #[path = "support/broker_round_trip.rs"]
 mod broker_round_trip;
 
+#[cfg(target_os = "macos")]
+#[path = "support/mach_handoff.rs"]
+mod mach_handoff;
+
 fn tool() -> BrushShellTool {
     BrushShellTool::new()
 }
@@ -93,6 +97,10 @@ fn main() {
     if let Some(code) = agent_bridle_tool_shell::maybe_dispatch() {
         std::process::exit(code);
     }
+    #[cfg(target_os = "macos")]
+    if mach_handoff::fixture() {
+        return;
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--broker-reply-fixture"))
     {
@@ -104,6 +112,14 @@ fn main() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_platform() {
+    #[cfg(target_os = "macos")]
+    run_case("mach_receipt_imports", mach_handoff::imports);
+    #[cfg(target_os = "macos")]
+    run_case("mach_receipt_git_hooks", mach_handoff::git_hooks);
+    #[cfg(target_os = "macos")]
+    run_case("mach_receipt_restart", mach_handoff::restart);
+    #[cfg(target_os = "macos")]
+    run_case("mach_receipt_unavailable", mach_handoff::unavailable);
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     run_async_case(
         &runtime,

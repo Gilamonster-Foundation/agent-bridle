@@ -245,6 +245,33 @@ pub(super) async fn timeout_kills_a_suspended_command() {
     assert!(!marker.exists(), "a command ran without being registered");
 }
 
+/// Denying launchctl in the supervisor must leave ordinary Brush available
+/// but prevent a brokered command from even reaching prepare.
+#[cfg(target_os = "macos")]
+pub(super) async fn unavailable() {
+    let ordinary = BrushShellTool::new();
+    let context = Gate::new(0).authorize(&ordinary, &Caveats::top()).unwrap();
+    let result = ordinary
+        .invoke(serde_json::json!({"cmd": "printf ready"}), &context)
+        .await
+        .unwrap();
+    assert_eq!(result["stdout"], "ready");
+
+    let observed = Arc::new(Mutex::new(Observed::default()));
+    let tool = ordinary.with_command_broker(Arc::new(Prepare(observed.clone())));
+    let context = Gate::new(0).authorize(&tool, &Caveats::top()).unwrap();
+    let error = tool
+        .invoke(
+            serde_json::json!({"cmd": format!("{SHELL} -c 'exit 7'")}),
+            &context,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("user launchd domain"), "{error}");
+    assert!(!observed.lock().unwrap().prepared);
+}
+
 /// Ground the mocked broker lifecycle in a real worker, command and helper.
 /// The macOS commit path needs an offline Seatbelt worker, even for "allow".
 pub(super) async fn exercise() {

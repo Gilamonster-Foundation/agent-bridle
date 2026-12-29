@@ -127,7 +127,16 @@ pub fn install_default_providers() {
     install(commands);
 }
 
-/// Run the bundled-command fast path if the process was invoked for it.
+// libtest owns main for the library tests. Its filter enters the same
+// single-use launchd listener as the dispatch-capable executables.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn __agent_bridle_receipt_service() {
+    assert_eq!(maybe_dispatch(), None);
+}
+
+/// Run the private fast path if the process was invoked for it.
+/// On macOS this includes the single-use receipt handoff service.
 ///
 /// If invoked as the private Brush worker, serves its single request and
 /// returns `Some(code)`. With `carried-coreutils`, an invocation shaped as
@@ -136,6 +145,10 @@ pub fn install_default_providers() {
 /// embedder's usual startup proceeds.
 #[must_use]
 pub fn maybe_dispatch() -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = agent_bridle_fdguard::mach_receipt::maybe_serve() {
+        return Some(code);
+    }
     let mut raw = std::env::args_os();
     let _argv0 = raw.next();
     let first = raw.next()?;
