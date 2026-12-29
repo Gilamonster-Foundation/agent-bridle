@@ -94,9 +94,11 @@ async fn async_main() -> anyhow::Result<()> {
 
 On Linux and macOS, the default engine is the carried bash-in-Rust
 `BrushShellTool`. Each invocation runs in a fresh worker created through the
-L3-aware spawn funnel. Its parent-created private socket authenticates the real
-parent PID and exact executable image; core supplies the effective caveats in a
-take-once envelope. The hidden argv, nonce, and readable challenge are not
+L3-aware spawn funnel. Its private socket authenticates the parent using
+kernel credentials. The worker compares executable images when visible.
+Access restrictions or a Linux PID namespace can hide the parent image.
+Core supplies the effective caveats in a take-once envelope.
+The hidden argv, nonce, and readable challenge are not
 authority, and direct worker or `--invoke-bundled` invocation is refused.
 `brush_private_control_supported()` lets an embedder make the same
 construction-time selection. It is a capability probe, not a security override.

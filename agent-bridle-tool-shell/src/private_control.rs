@@ -4,8 +4,9 @@
 //! authentication. On Linux the authority frame must carry `SCM_CREDENTIALS`
 //! from the worker's real parent. On macOS a pre/post snapshot of
 //! `LOCAL_PEERPID` + the full `LOCAL_PEERTOKEN` + the live process image must
-//! remain stable across the challenge exchange. Both paths also require the
-//! peer image to be this exact executable. Other targets fail closed.
+//! remain stable across the challenge exchange. A visible peer image must
+//! match this executable. An access-denied lookup or a Linux parent outside
+//! the PID namespace leaves the image unknown. Other targets fail closed.
 
 #[cfg(feature = "carried-coreutils")]
 use std::ffi::{OsStr, OsString};
@@ -66,11 +67,24 @@ enum ImageIdentityState {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn same_image(left: &ImageIdentityState, right: &ImageIdentityState) -> bool {
-    match (left, right) {
+fn same_peer(left: &ParentSnapshot, right: &ParentSnapshot) -> bool {
+    if left.ppid != right.ppid || left.peer_pid != right.peer_pid {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if left.token != right.token {
+        return false;
+    }
+    match (&left.image, &right.image) {
         (ImageIdentityState::Known(a), ImageIdentityState::Known(b)) => a == b,
         _ => true,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn audit_matches_peer(token: &nix::sys::socket::audit_token_t, pid: i32) -> bool {
+    // audit_token: auid,euid,egid,ruid,rgid,pid,asid,pidversion.
+    token.val[1] == nix::unistd::geteuid().as_raw() && token.val[5] == pid as u32
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -431,8 +445,7 @@ pub(crate) fn read_broker_peer(
             .map_err(|error| crate::broker_codec::broker_io("LOCAL_PEERPID", error.into()))?;
         let token = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerToken)
             .map_err(|error| crate::broker_codec::broker_io("LOCAL_PEERTOKEN", error.into()))?;
-        // audit_token: auid,euid,egid,ruid,rgid,pid,asid,pidversion.
-        if token.val[1] != nix::unistd::geteuid().as_raw() || token.val[5] != pid as u32 {
+        if !audit_matches_peer(&token, pid) {
             return Err(ToolError::denied("broker writer audit identity mismatch"));
         }
         pid
@@ -541,10 +554,7 @@ fn verify_parent_with(
 ) -> Result<(), String> {
     let pre = pre?;
     let post = post?;
-    if pre.ppid != post.ppid
-        || pre.peer_pid != post.peer_pid
-        || !same_image(&pre.image, &post.image)
-    {
+    if !same_peer(&pre, &post) {
         return Err("worker-control peer identity changed during authentication".to_string());
     }
     if pre.peer_pid != pre.ppid {
@@ -565,7 +575,12 @@ fn verify_parent_with(
         }
     }
     #[cfg(target_os = "macos")]
-    let _ = frame;
+    {
+        let _ = frame;
+        if !audit_matches_peer(&pre.token, pre.peer_pid) {
+            return Err("worker-control parent audit identity mismatch".into());
+        }
+    }
     Ok(())
 }
 
@@ -648,16 +663,16 @@ fn verify_child_macos(
             hello.peer_pid
         ));
     }
+    if !audit_matches_peer(&hello.token, child_pid) {
+        return Err("carried-child audit identity mismatch".into());
+    }
     if let ImageIdentityState::Known(peer_image) = &hello.image {
         if &current_image()? != peer_image {
             return Err("carried-child image is not this executable".to_string());
         }
     }
     if let Some(reverify) = reverify {
-        if hello.peer_pid != reverify.peer_pid
-            || hello.ppid != reverify.ppid
-            || !same_image(&hello.image, &reverify.image)
-        {
+        if !same_peer(hello, reverify) {
             return Err("carried-child identity changed during authentication".to_string());
         }
     }
@@ -675,11 +690,7 @@ fn verify_child(
     let pre = pre?;
     let post = post?;
     let child_pid = i32::try_from(child_pid).map_err(|_| "child PID does not fit i32")?;
-    if pre.peer_pid != post.peer_pid
-        || pre.peer_pid != child_pid
-        || pre.ppid != post.ppid
-        || !same_image(&pre.image, &post.image)
-    {
+    if pre.peer_pid != child_pid || !same_peer(&pre, &post) {
         return Err("carried-child identity changed during authentication".to_string());
     }
     if let ImageIdentityState::Known(peer_image) = pre.image {
@@ -722,10 +733,7 @@ fn verify_child_after_ack(
     // An `Err` snapshot is benign here: the kernel-credentialed ACK completed
     // the handshake and the child has already exited (see the doc above).
     if let Ok(post) = after_ack {
-        if hello.peer_pid != post.peer_pid
-            || hello.ppid != post.ppid
-            || !same_image(&hello.image, &post.image)
-        {
+        if !same_peer(&hello, &post) {
             return Err("carried-child identity changed during authentication".to_string());
         }
     }
@@ -1034,6 +1042,33 @@ mod macos_auth_tests {
     fn direct_child_authenticates() {
         let (_p, _c, hello) = live_snapshot();
         verify_child_macos(&hello, Some(&hello), std::process::id()).expect("direct child ok");
+    }
+
+    /// Start with the kernel's actual socketpair identity. Keep the PID and
+    /// image fixed so only the audit token distinguishes the two snapshots.
+    #[test]
+    fn a_changed_audit_token_refuses_both_handshakes() {
+        let (_p, _c, hello) = live_snapshot();
+        let mut changed = hello.clone();
+        changed.token.val[7] ^= 1;
+        let parent = |post| verify_parent(Ok(hello.clone()), Ok(post), FrameCredentials {});
+        parent(hello.clone()).expect("matching parent snapshots");
+        assert!(parent(changed.clone()).is_err());
+        assert!(verify_child_macos(&hello, Some(&changed), std::process::id()).is_err());
+    }
+
+    /// A stable token must still identify our user and the socket's peer.
+    #[test]
+    fn a_mismatched_audit_identity_refuses_both_handshakes() {
+        let (_p, _c, hello) = live_snapshot();
+        for field in [1, 5] {
+            let mut wrong = hello.clone();
+            wrong.token.val[field] ^= 1;
+            assert!(
+                verify_parent(Ok(wrong.clone()), Ok(wrong.clone()), FrameCredentials {}).is_err()
+            );
+            assert!(verify_child_macos(&wrong, None, std::process::id()).is_err());
+        }
     }
 
     /// A kernel peer PID that is not the spawned child is rejected — the kernel
