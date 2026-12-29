@@ -9,8 +9,17 @@ This crate loads the `[bridle]` settings into types from `agent-bridle-core`.
 The loader, core policy files and the MCP `[caveats]` table use the same TOML
 parser. Changing a setting cannot grant a permission.
 
-The MCP server depends on this internal crate. Its API follows the server
-release and has no independent support commitment.
+The crate is published as a dependency of the MCP server. Its API follows
+the server release and has no independent support commitment.
+
+In 0.8, set the enforcement floor with a table. The loader rejects a scalar
+`default_strength_floor`. Both filesystem axes always require the kernel.
+
+```toml
+[bridle.gate.default_strength_floor]
+exec = "interceptor"
+net = "kernel"
+```
 
 Part of [Agent Bridle](https://github.com/Gilamonster-Foundation/agent-bridle).
 

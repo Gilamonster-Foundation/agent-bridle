@@ -14,6 +14,36 @@ export CARGO_TERM_COLOR=never
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
 
 if (( $# == 0 )); then
+    # The 0.8.0 preflight must include every public crate together, even a
+    # new one, and leave tagging and uploads entirely to the release workflow.
+    (
+        bin="$tmp/commands"
+        mkdir "$bin"
+        cat > "$bin/command" <<'SH'
+#!/usr/bin/env bash
+set -eu
+case "${0##*/} $1" in
+    'git status') exit 0 ;;
+    'just check'|'just publish-check') exit 0 ;;
+    'cargo metadata')
+        printf '{"packages":[{"name":"first","version":"0.8.0","publish":null},{"name":"private","version":"0.1.0","publish":[]},{"name":"added","version":"%s","publish":["crates-io"]}]}\n' "${ADDED_VERSION:-0.8.0}" ;;
+    'cargo package') echo "$*" >> "$CALLS" ;;
+    *) echo "unexpected command ${0##*/} $*" >&2; exit 1 ;;
+esac
+SH
+        chmod +x "$bin/command"
+        for name in git cargo just gh; do ln -s command "$bin/$name"; done
+        export PATH="$bin:$PATH" CALLS="$tmp/packages"
+        bash "$repo/scripts/release-v0.8.0.sh" </dev/null
+        [[ $(cat "$CALLS") == 'package --locked -p first -p added' ]]
+        if ADDED_VERSION=0.8.0-rc.11 bash "$repo/scripts/release-v0.8.0.sh" </dev/null 2>"$tmp/refusal"; then
+            echo "accepted a mixed release" >&2
+            exit 1
+        fi
+        grep -q 'Expected all public crates at 0.8.0' "$tmp/refusal"
+        [[ $(wc -l < "$CALLS") -eq 1 ]]
+    )
+
     # Invoke the public script from outside the checkout with a relative TMPDIR
     # and a compiler wrapper that must never run.
     mkdir "$tmp/caller temp"
