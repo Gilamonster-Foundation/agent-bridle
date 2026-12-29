@@ -582,7 +582,10 @@ fn supervise_worker(
                         cancelled.clone(),
                         deadline,
                         host,
-                        agent_bridle_fdguard::mach_receipt::Inbox::bind(locator)?,
+                        agent_bridle_fdguard::mach_receipt::Inbox::bind_with_timeout(
+                            locator,
+                            deadline.saturating_duration_since(Instant::now()),
+                        )?,
                     )?);
                     Ok(())
                 },

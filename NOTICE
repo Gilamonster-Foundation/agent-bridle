@@ -187,4 +187,9 @@ implementation (the serde_bytes dependency is used under Apache-2.0):
 The macOS broker uses mach2 under Apache-2.0 for the Mach IPC bindings.
   mach2                https://github.com/JohnTitor/mach2
 
+The macOS receipt handoff uses tempfile for its transient launchd job
+and cc to compile the XPC block callbacks. Both are used under Apache-2.0.
+  tempfile             https://github.com/Stebalien/tempfile
+  cc                   https://github.com/rust-lang/cc-rs
+
 Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:20 EST | Date: 2026-12-27

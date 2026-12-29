@@ -141,6 +141,9 @@ nix = { version = "0.31.3", features = ["fs", "process", "socket", "uio", "user"
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = { version = "0.14.11", optional = true }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tempfile = "3"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync"] }
 serde_json = { workspace = true }

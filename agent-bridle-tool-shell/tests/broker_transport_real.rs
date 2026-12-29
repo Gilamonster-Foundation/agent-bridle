@@ -34,6 +34,10 @@ use shell::{broker_codec, broker_transport, command_broker, private_control};
 
 fn main() {
     #[cfg(target_os = "macos")]
+    if let Some(code) = agent_bridle_tool_shell::maybe_dispatch() {
+        std::process::exit(code);
+    }
+    #[cfg(target_os = "macos")]
     if std::env::args().nth(1).as_deref() == Some("--receipt-child") {
         receipt_child();
         return;
