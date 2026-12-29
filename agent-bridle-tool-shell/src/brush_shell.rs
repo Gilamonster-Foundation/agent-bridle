@@ -1133,7 +1133,9 @@ fn brush_worker_handshake_error_message(
     {
         let response = outcome.response;
         if let Some(reason) = response.error {
-            return reason;
+            // Keep the worker's diagnosis first, but it may only have seen
+            // the supervisor close the socket after a broker setup failure.
+            return format!("{reason} (supervisor: {transport_error})");
         }
         if !response.denials.is_empty() {
             return serde_json::to_string(&response.denials)
@@ -2208,7 +2210,23 @@ mod handshake_error_tests {
         let mut stdout = Vec::new();
         write_pre_start_terminal(&mut stdout, &response).expect("frame terminal response");
         let reason = brush_worker_handshake_error_message("transport failed", &stdout, &[]);
-        assert_eq!(reason, "worker nonce mismatch");
+        assert_eq!(
+            reason,
+            "worker nonce mismatch (supervisor: transport failed)"
+        );
+    }
+
+    #[test]
+    fn worker_eof_cannot_hide_supervisor_setup_failure() {
+        // The supervisor can close the bootstrap socket before terminating
+        // the worker. A worker that reports this EOF saw only the consequence.
+        let response = WorkerResponse::failure("receive authenticated control frame: EOF");
+        let mut stdout = Vec::new();
+        write_pre_start_terminal(&mut stdout, &response).unwrap();
+        let setup = "macOS broker unavailable. Run in a user launchd domain";
+        let reason = brush_worker_handshake_error_message(setup, &stdout, &[]);
+        assert!(reason.contains(setup), "{reason}");
+        assert!(reason.contains("control frame: EOF"), "{reason}");
     }
 
     #[test]
