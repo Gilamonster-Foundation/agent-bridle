@@ -35,3 +35,6 @@ pyo3 = { workspace = true, features = ["extension-module"] }
 # synchronous call boundary (`block_on`). Kept out of `agent-bridle-core`'s dep
 # budget on purpose — it lives here, in a leaf consumer.
 tokio = { workspace = true }
+
+[build-dependencies]
+pyo3-build-config = "0.29"

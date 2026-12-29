@@ -203,10 +203,21 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Link the workspace and import the Cargo-built Python extension
+        run: |
+          PYO3_PYTHON="$(command -v python)" cargo build --locked --workspace
+          module_dir=$(mktemp -d)
+          trap 'rm -f "$module_dir/agent_bridle.so"; rmdir "$module_dir"' EXIT
+          debug=$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)
+          ln -s "$debug/libagent_bridle.dylib" "$module_dir/agent_bridle.so"
+          (cd "$module_dir" && python -ES -c 'import agent_bridle; assert "shell" in agent_bridle.tool_names()')
+
       # `--all-features` turns on `macos-seatbelt` (and `linux-landlock`, which is
       # inert here — its dep is `cfg(target_os = "linux")`). This is the only job
-      # that actually compiles the macOS `seatbelt_impl` module. `agent-bridle-py`
-      # is excluded (its PyO3 arm64 wheel link is handled separately; see justfile).
+      # that actually compiles the macOS `seatbelt_impl` module.
       - name: Clippy (compiles the macOS-only SeatbeltSandbox)
         run: cargo clippy --workspace --exclude agent-bridle-py --all-targets --all-features -- -D warnings
 

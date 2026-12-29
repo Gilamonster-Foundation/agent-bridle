@@ -24,7 +24,7 @@ mach2 = "0.8.1"
 tempfile = "3"
 
 [build-dependencies]
-cc = "1"
+cc = "1.2.67"
 
 # Linux private build isolation: the seccomp network filter and the Landlock
 # access constants used in the single-threaded fork child.

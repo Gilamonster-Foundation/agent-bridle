@@ -192,4 +192,7 @@ and cc to compile the XPC block callbacks. Both are used under Apache-2.0.
   tempfile             https://github.com/Stebalien/tempfile
   cc                   https://github.com/rust-lang/cc-rs
 
+The Python extension uses PyO3 and pyo3-build-config under Apache-2.0.
+  PyO3                 https://github.com/PyO3/pyo3
+
 Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 10:20 EST | Date: 2026-12-27

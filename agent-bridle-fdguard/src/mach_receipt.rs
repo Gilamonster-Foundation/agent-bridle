@@ -244,6 +244,25 @@ mod tests {
     use super::*;
     use mach2::port::{MACH_PORT_RIGHT_RECEIVE, MACH_PORT_RIGHT_SEND};
 
+    /// Inspect the compiled handoff, since the final executable can report
+    /// macOS 11 even when the C object was built for a much newer SDK.
+    #[test]
+    fn handoff_defaults_to_the_supported_macos_floor() {
+        if option_env!("MACOSX_DEPLOYMENT_TARGET").is_some() {
+            return;
+        }
+        let output = std::process::Command::new("/usr/bin/otool")
+            .args(["-l", concat!(env!("OUT_DIR"), "/libbridle_receipt.a")])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let floor = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("minos "));
+        assert_eq!(floor, Some("11.0"));
+    }
+
     unsafe extern "C" {
         fn mach_port_get_refs(
             task: mach_port_t,
