@@ -121,10 +121,14 @@ kernel confinement and proxy lifetime follow the existing core implementation.
 This option applies to the safe-subset engine's managed proxy only.
 
 The Brush engine creates its worker through the shared confined-spawn funnel.
-Linux and macOS authenticate that private transition over a fresh kernel socket:
-the child verifies that the frame sender is its real parent and the exact same
-executable image, while core freezes the launch nonce, effective caveats, and
-strength floor into a take-once envelope. Knowing the private argv, nonce, or
+Linux and macOS authenticate that private transition over a fresh kernel socket.
+Linux checks the parent PID and user ID on the authority frame. macOS checks
+the peer PID, effective user ID and full audit token across the handshake.
+The worker also compares executable images when it can inspect them. Access
+denied during inspection, or an ancestor outside the worker's Linux PID
+namespace, leaves the image unknown. The credential checks still apply.
+Core freezes the launch nonce, effective caveats and strength floor into
+a take-once envelope. Knowing the private argv, nonce, or
 child-generated challenge is not authority; direct invocation exits 126 before
 Brush runs. The worker replaces its control fd 0 with `/dev/null` after the
 handshake.
