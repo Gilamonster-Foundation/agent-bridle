@@ -43,8 +43,7 @@ visible rather than overclaimed.
 ## Usage
 
 ```rust
-use agent_bridle::registry;
-use agent_bridle_core::{Caveats, CountBound, Scope};
+use agent_bridle::{registry, Caveats, CountBound, Scope};
 
 fn main() -> anyhow::Result<()> {
     // Must run before constructing an async runtime. This handles both the
@@ -61,11 +60,11 @@ async fn async_main() -> anyhow::Result<()> {
     let reg = registry();
 
     // No external executable authority; shell builtins can still run.
-    let granted = Caveats {
+    let grant = reg.mint_grant(Caveats {
         exec: Scope::only([]),
         max_calls: CountBound::AtMost(2),
         ..Caveats::top()
-    };
+    });
 
     // ALLOWED: `echo` is Brush's native builtin, carried with the engine, so it
     // spawns nothing.
@@ -73,7 +72,7 @@ async fn async_main() -> anyhow::Result<()> {
         .dispatch(
             "shell",
             serde_json::json!({ "cmd": "echo hello" }),
-            &granted,
+            &grant,
         )
         .await?;
     println!("{out}"); // -> { "exit_code": 0, "stdout": "hello\n", ... }
@@ -83,7 +82,7 @@ async fn async_main() -> anyhow::Result<()> {
         .dispatch(
             "shell",
             serde_json::json!({ "cmd": "./not-granted" }),
-            &granted,
+            &grant,
         )
         .await?;
     assert_eq!(denied["denied"], true);
@@ -91,6 +90,9 @@ async fn async_main() -> anyhow::Result<()> {
     Ok(())
 }
 ```
+
+Reuse the same grant across calls to share its call budget. For independent
+calls, `dispatch_oneshot` takes `&Caveats`. See the [0.8 migration guide](docs/releases/0.8.0.md).
 
 On Linux and macOS, the default engine is the carried bash-in-Rust
 `BrushShellTool`. Each invocation runs in a fresh worker created through the
@@ -272,8 +274,9 @@ first request and on every redirect hop*:
    link-local / unique-local address is **rejected** — `127.0.0.0/8`,
    `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`,
    `100.64.0.0/10` (CGNAT), `::1`, `fc00::/7`, `fe80::/10`, IPv4-mapped forms,
-   and more — **unless** that host is explicitly named in the `net` allowlist
-   (the deliberate opt-in for a test loopback or a named internal endpoint).
+   and more. The default registry blocks private addresses even for a host
+   in the `net` allowlist. A custom `WebFetchTool::with_private_hosts` must
+   also name the host to allow private addresses.
 3. **Per-redirect re-check.** Redirects are followed *manually*: every hop's
    host is re-screened by (1) and (2). A 302 to a disallowed or private host is
    denied, never blindly followed.
@@ -288,8 +291,7 @@ markdown }` is **untrusted data** — never spliced into a system prompt.
 ### Usage
 
 ```rust
-use agent_bridle::registry;            // build with --features web
-use agent_bridle_core::{Caveats, CountBound, Scope};
+use agent_bridle::{registry, Caveats, CountBound, Scope}; // enable the web feature
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -297,17 +299,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Confine the net axis to a single host. example.com may be reached;
     // nothing else, and no private/loopback address (it is not opted in).
-    let granted = Caveats {
+    let grant = reg.mint_grant(Caveats {
         net: Scope::only(["example.com".to_string()]),
         max_calls: CountBound::AtMost(5),
         ..Caveats::top()
-    };
+    });
 
     let out = reg
         .dispatch(
             "web_fetch",
             serde_json::json!({ "url": "https://example.com/" }),
-            &granted,
+            &grant,
         )
         .await?;
     println!("{}", out["markdown"]); // extracted page content as markdown
@@ -317,7 +319,7 @@ async fn main() -> anyhow::Result<()> {
         .dispatch(
             "web_fetch",
             serde_json::json!({ "url": "https://not-allowed.test/" }),
-            &granted,
+            &grant,
         )
         .await;
     assert!(denied.is_err());
@@ -334,8 +336,7 @@ host:
 ```bash
 cargo build -p agent-bridle-mcp --features web --release
 
-# net allowlist = only example.com. Note: a private/loopback host would ALSO be
-# SSRF-blocked unless you name it here (e.g. "127.0.0.1" for a local test).
+# Allow only example.com. The default tool also blocks private addresses.
 export AGENT_BRIDLE_CAVEATS='{"fs_read":"all","fs_write":"all","exec":"all","net":{"only":["example.com"]},"max_calls":"unlimited","valid_for_generation":"all"}'
 
 printf '%s\n' \

@@ -7,7 +7,8 @@ whose every request — and every redirect hop — is gated against the effectiv
 structured envelope `{ url, final_url, status, title, markdown }`.
 
 - Host allowlist, default-deny — the URL's host must satisfy the effective `net` scope
-- SSRF block — DNS is resolved and private / loopback / link-local / unique-local addresses are rejected unless the host is explicitly allowlisted
+- Private addresses are blocked by default. A host must be allowed by both
+  the tool's `WebFetchTool::with_private_hosts` setting and the call's `net` scope.
 - Per-redirect re-check — redirects are followed manually; every hop is re-screened before fetch
 - DNS-rebinding pin — the connection is pinned to the exact IP that passed screening
 - Budget honored — `max_calls` caps web fetches like any other tool
