@@ -8,13 +8,15 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-# `web` pulls in the HTTP client (reqwest+rustls), the readability extractor,
-# the HTML->markdown converter, the DNS resolver, and tokio. Off by default so a
-# host that does not want a web tool pays nothing for it. The crate still
-# compiles with the feature off (it then exposes no WebFetchTool) so the
-# workspace builds under `--no-default-features`.
+# Direct users get WebFetchTool by default. Without `web` the crate has
+# no exports and needs no runtime dependencies.
 default = ["web"]
 web = [
+    "dep:agent-bridle-core",
+    "dep:anyhow",
+    "dep:async-trait",
+    "dep:serde",
+    "dep:serde_json",
     "dep:reqwest",
     "dep:tokio",
     "dep:url",
@@ -22,21 +24,17 @@ web = [
     "dep:dom_smoothie",
     "dep:htmd",
 ]
-# Real Landlock ruleset is a P3 TODO; forwarded to core so sandbox_kind plumbs
-# through. (Landlock is port-based, not host-based, so the net leash is enforced
-# in-process here regardless; this only keeps the sandbox_kind plumbing aligned.)
-linux-landlock = ["agent-bridle-core/linux-landlock"]
-# Forwarded to core for sandbox_kind plumbing parity. The web tool makes no
-# subprocess, so Seatbelt (a process wrapper) does not apply; the net leash is
-# enforced in-process here regardless of the OS L3 backend.
-macos-seatbelt = ["agent-bridle-core/macos-seatbelt"]
+# Forward sandbox settings only when `web` enables core. The web tool
+# enforces its network policy in-process on both platforms.
+linux-landlock = ["agent-bridle-core?/linux-landlock"]
+macos-seatbelt = ["agent-bridle-core?/macos-seatbelt"]
 
 [dependencies]
-agent-bridle-core = { workspace = true }
-anyhow = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-async-trait = { workspace = true }
+agent-bridle-core = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
 
 # Web-tool-only heavy deps ("the net"). rustls (NOT openssl) so the binary is
 # portable and builds on Windows without a system OpenSSL. See NOTICE.
@@ -52,3 +50,5 @@ htmd = { workspace = true, optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 httpmock = "0.8"
+
+# Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 05:54 EST | Date: 2026-12-29
