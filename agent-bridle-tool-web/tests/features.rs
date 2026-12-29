@@ -1,38 +1,41 @@
-//! Check the resolved dependency graph, including on Cargo versions that
-//! do not warn about unused dependencies.
+//! Check the resolved dependency graph even on Cargo versions that do not
+//! warn about unused dependencies.
 
-/// An empty web crate used to pull in core and four other dependencies.
-/// Forwarding platform features must also keep the tool optional.
+/// The empty web crate used to pull in core and four other dependencies.
+/// Check only the platform features enabled for this test. Asking offline
+/// Cargo for extra features can require packages absent from a fresh cache.
 #[test]
 fn disabling_web_removes_all_runtime_dependencies() {
-    for features in ["", "linux-landlock,macos-seatbelt"] {
-        let output = std::process::Command::new(env!("CARGO"))
-            .args([
-                "tree",
-                "--offline",
-                "--locked",
-                "--package",
-                env!("CARGO_PKG_NAME"),
-                "--no-default-features",
-                "--features",
-                features,
-                "--edges=normal",
-                "--depth=1",
-            ])
-            .output()
-            .expect("run cargo tree");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let tree = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(
-            tree.lines().count(),
-            1,
-            "unexpected dependencies with features '{features}':\n{tree}"
-        );
+    let mut tree = std::process::Command::new(env!("CARGO"));
+    tree.args([
+        "tree",
+        "--offline",
+        "--locked",
+        "--package",
+        env!("CARGO_PKG_NAME"),
+        "--no-default-features",
+        "--edges=normal",
+        "--depth=1",
+    ]);
+    if cfg!(feature = "linux-landlock") {
+        tree.arg("--features=linux-landlock");
     }
+    if cfg!(feature = "macos-seatbelt") {
+        tree.arg("--features=macos-seatbelt");
+    }
+
+    let output = tree.output().expect("run cargo tree");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let graph = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        graph.lines().count(),
+        1,
+        "unexpected dependencies:\n{graph}"
+    );
 }
 
-// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 05:54 EST | Date: 2026-12-29
+// Model: gpt-6.3-astra | Harness: Codex CLI | Operator: Shawn Hartsock | Time: 06:10 EST | Date: 2026-12-29
